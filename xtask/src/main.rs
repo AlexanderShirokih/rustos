@@ -65,13 +65,16 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         durations: usize,
     },
-    /// Run the userspace filesystem benchmarks in QEMU
+    /// Run the userspace benchmarks in QEMU
     Bench {
         /// Run only the benchmarks whose path contains this substring
         filter: Option<String>,
         /// Timeout in seconds
         #[arg(long, default_value_t = 120)]
         timeout: u64,
+        /// Device spec to run against
+        #[arg(long, default_value = qemu_test::DEFAULT_SPEC)]
+        spec: PathBuf,
     },
     /// Run reproducible userspace stress tests in QEMU
     Stress {
@@ -192,7 +195,11 @@ fn main() -> Result<ExitCode> {
             spec,
             durations,
         } => qemu_test::qemu_test(timeout, &spec, filter.as_deref(), durations)?,
-        Commands::Bench { filter, timeout } => qemu_test::qemu_bench(timeout, filter.as_deref())?,
+        Commands::Bench {
+            filter,
+            timeout,
+            spec,
+        } => qemu_test::qemu_bench(timeout, &spec, filter.as_deref())?,
         Commands::Stress {
             seed,
             seeds,

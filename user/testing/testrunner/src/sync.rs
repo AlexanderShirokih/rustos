@@ -72,6 +72,7 @@ fn bench_thread_round_trip() {
     let arg = (&raw const shared) as usize;
     let thread = spawn(pingpong_worker, arg).expect("spawn worker");
 
+    crate::bench::settle();
     let start = Instant::now();
     for _ in 0..ROUNDS {
         let mut g = shared.m.lock();

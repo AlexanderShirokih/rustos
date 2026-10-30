@@ -9,6 +9,7 @@ pub struct Cpu {
     previous: Option<ThreadId>,
     idle: ThreadId,
     handoff: Option<ThreadId>,
+    armed_deadline_ns: u64,
 }
 
 impl Cpu {
@@ -20,6 +21,7 @@ impl Cpu {
             previous: None,
             idle,
             handoff: None,
+            armed_deadline_ns: 0,
         }
     }
 
@@ -72,5 +74,14 @@ impl Cpu {
     /// CPU исполняет свой idle-поток.
     pub fn is_idle(&self) -> bool {
         self.current == self.idle
+    }
+
+    /// Срок, на который взведён таймер этого CPU. `0` означает, что срок неизвестен.
+    pub fn armed_deadline_ns(&self) -> u64 {
+        self.armed_deadline_ns
+    }
+
+    pub fn set_armed_deadline_ns(&mut self, deadline_ns: u64) {
+        self.armed_deadline_ns = deadline_ns;
     }
 }

@@ -129,6 +129,7 @@ fn start(server: Server) -> (Port, JoinHandle) {
 }
 
 fn measure_wait(port: &Port) -> u64 {
+    crate::bench::settle();
     let start = Instant::now();
     let client = echo_now::Client::new(PortTransport::new(port.as_raw()));
     for _ in 0..ROUNDS {
@@ -140,6 +141,7 @@ fn measure_wait(port: &Port) -> u64 {
 
 fn measure_await(port: &Port) -> u64 {
     let executor = crate::executor::executor();
+    crate::bench::settle();
     let start = Instant::now();
     let client = echo_now::Client::new(PortChannel::new(port.as_raw()));
     executor.block_on(async {

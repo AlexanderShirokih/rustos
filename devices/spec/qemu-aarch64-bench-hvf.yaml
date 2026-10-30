@@ -1,0 +1,10 @@
+device:
+  name: QEMU AArch64 (bench under hvf)
+  arch: aarch64
+
+boot:
+  format: linux_arm64
+  offset: 0x40200000
+
+run:
+  - "qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 1 -m 512M -nographic -no-reboot -nic none -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -device virtio-mouse-device -device virtio-multitouch-device -drive driver=null-co,size=16M,read-zeroes=on,snapshot=on,if=none,id=scratch -device virtio-blk-device,drive=scratch -global virtio-mmio.force-legacy=false -kernel target/build/kernel.bin -initrd target/build/userland.img"

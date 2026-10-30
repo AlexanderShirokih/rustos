@@ -40,6 +40,7 @@ mod answer_exhaustion_protocol;
 mod application;
 mod async_component;
 mod async_component_protocol;
+mod bench;
 mod c_selftest;
 mod child_steps_protocol;
 mod clock;

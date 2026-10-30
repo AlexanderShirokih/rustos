@@ -6,8 +6,8 @@
 
 use kernel_objects::{Error, Port, Process, Resource, Thread, ThreadEntry};
 use runtime::{
-    Priority, Timeout, UserMemFlags, signal_wait_one, spawn_owned, thread_exit, thread_exit_code,
-    thread_terminate,
+    Instant, Priority, Timeout, UserMemFlags, signal_wait_one, spawn_owned, thread_exit,
+    thread_exit_code, thread_terminate, thread_yield,
 };
 use syscall::{Rights, SIGNALED, SyscallError};
 
@@ -50,17 +50,37 @@ fn fixture_with_receiving_sibling() -> Fixture {
     fixture
 }
 
-fn assert_fixture_removed(port: &Port) {
+fn call_probe(port: &Port) -> Result<(), Error> {
     ipc_raw::write_frame(&encode_request(OP_WRITE_SLOT, LIFETIME_PROBE), &[]);
+    port.call(REMOVAL_TIMEOUT)
+}
 
+fn refused_by_removal(outcome: Result<(), Error>) -> bool {
     // До дренажа таблицы снятого процесса запрос паркуется и получает `PeerClosed` на
     // обнулении множества получателей, после дренажа отказ приходит отзывом деривации.
-    test_harness::check!(matches!(
-        port.call(REMOVAL_TIMEOUT).err(),
-        Some(Error::Syscall(
+    matches!(
+        outcome,
+        Err(Error::Syscall(
             SyscallError::Revoked | SyscallError::PeerClosed
         ))
-    ));
+    )
+}
+
+fn assert_fixture_removed(port: &Port) {
+    test_harness::check!(refused_by_removal(call_probe(port)));
+}
+
+fn assert_held_fixture_removed(port: &Port) {
+    // Удержанный процесс завершается дренажом таблицы держателя, который не упорядочен с
+    // `PeerClosed` порта держателя, и до этого отвечает на запрос.
+    let start = Instant::now();
+    let mut outcome = call_probe(port);
+    while outcome.is_ok() && Instant::now().since(start).raw() < REMOVAL_TIMEOUT.raw() {
+        thread_yield();
+        outcome = call_probe(port);
+    }
+
+    test_harness::check!(refused_by_removal(outcome));
 }
 
 extern "C" fn exiting_entry(code: usize) -> ! {
@@ -157,7 +177,7 @@ fn removing_a_holder_removes_the_processes_it_held() {
     drop(holder_process);
 
     assert_fixture_removed(&holder_port);
-    assert_fixture_removed(&child_port);
+    assert_held_fixture_removed(&child_port);
 }
 
 #[test_harness::test]

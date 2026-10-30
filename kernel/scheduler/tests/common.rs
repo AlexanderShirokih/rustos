@@ -53,6 +53,7 @@ pub(crate) struct MockStack;
 pub(crate) struct MockTimer {
     now_ns: std::sync::atomic::AtomicU64,
     scheduled_ns: std::sync::atomic::AtomicU64,
+    programmings: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -63,6 +64,7 @@ impl MockTimer {
         Arc::new(Self {
             now_ns: std::sync::atomic::AtomicU64::new(0),
             scheduled_ns: std::sync::atomic::AtomicU64::new(0),
+            programmings: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -73,6 +75,10 @@ impl MockTimer {
 
     pub(crate) fn scheduled_deadline(&self) -> u64 {
         self.scheduled_ns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn programmings(&self) -> u64 {
+        self.programmings.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -85,6 +91,9 @@ impl TimerSource for MockTimerSource {
         self.0
             .scheduled_ns
             .store(deadline_ns, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .programmings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

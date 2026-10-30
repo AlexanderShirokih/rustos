@@ -97,11 +97,11 @@ pub(crate) fn qemu_test(
     require_match(filter, kernel + userland)
 }
 
-pub(crate) fn qemu_bench(timeout: u64, filter: Option<&str>) -> Result<()> {
+pub(crate) fn qemu_bench(timeout: u64, spec: &Path, filter: Option<&str>) -> Result<()> {
     let filter_file = filter_file(filter)?;
     let ran = qemu_test_pass(QemuPass {
         label: "bench",
-        spec: Path::new(DEFAULT_SPEC),
+        spec,
         machine: None,
         features: None,
         image: Path::new(TESTRUNNER_IMAGE),

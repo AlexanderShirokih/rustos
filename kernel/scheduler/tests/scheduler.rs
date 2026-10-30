@@ -2345,6 +2345,9 @@ fn early_woken_sleeper_that_exits_leaves_no_reusable_aba_entry() {
     running.exit_current_with_code(9);
 
     assert!(running.thread_object_for(victim).is_none());
+
+    // Тик снимает взведённый срок, и новый взвод берёт срок из очереди спящих.
+    with_simulated_irq(|| running.on_tick(0));
     assert_eq!(
         timer.scheduled_deadline(),
         DEFAULT_QUANTUM_NS,
@@ -2363,6 +2366,110 @@ fn early_woken_sleeper_that_exits_leaves_no_reusable_aba_entry() {
     timer.advance_to(100);
     with_simulated_irq(|| running.on_tick(100));
     assert_eq!(running.current(), Some(replacement));
+}
+
+// Ранний выход из сна снимает SleepEntry, иначе запись с прошедшим сроком взводит таймер на
+// немедленное прерывание.
+#[test]
+fn early_woken_sleeper_arms_no_stale_deadline() {
+    reset_switches();
+    let timer = MockTimer::new();
+    let scheduler = TestScheduler::new(MockTimerSource(timer.clone()), TEST_CONFIG)
+        .bootstrap()
+        .ok()
+        .expect("bootstrap must succeed in tests");
+    let sleeper = scheduler
+        .spawn(SpawnConfig::new("sleeper"), || {})
+        .expect("spawn sleeper");
+    let runner = scheduler
+        .spawn(SpawnConfig::new("runner"), || {})
+        .expect("spawn runner");
+
+    let running = scheduler.run();
+    assert_eq!(running.current(), Some(sleeper));
+    running.sleep_ns(100);
+    assert_eq!(running.current(), Some(runner));
+
+    capability::KernelRuntime::unblock(&running.handle(), capability::WaitToken::from(sleeper));
+    running.yield_now();
+    assert_eq!(running.current(), Some(sleeper));
+
+    with_simulated_irq(|| running.on_tick(0));
+    assert_eq!(
+        timer.scheduled_deadline(),
+        DEFAULT_QUANTUM_NS,
+        "early wake must drop the sleep deadline",
+    );
+}
+
+#[test]
+fn early_handoff_of_sleeper_arms_no_stale_deadline() {
+    reset_switches();
+    let timer = MockTimer::new();
+    let scheduler = TestScheduler::new(MockTimerSource(timer.clone()), TEST_CONFIG)
+        .bootstrap()
+        .ok()
+        .expect("bootstrap must succeed in tests");
+    let sleeper = scheduler
+        .spawn(SpawnConfig::new("sleeper"), || {})
+        .expect("spawn sleeper");
+    let runner = scheduler
+        .spawn(SpawnConfig::new("runner"), || {})
+        .expect("spawn runner");
+
+    let running = scheduler.run();
+    assert_eq!(running.current(), Some(sleeper));
+    running.sleep_ns(100);
+    assert_eq!(running.current(), Some(runner));
+
+    capability::KernelRuntime::unblock_handoff(
+        &running.handle(),
+        capability::WaitToken::from(sleeper),
+    );
+    running.yield_now();
+    assert_eq!(running.current(), Some(sleeper));
+
+    with_simulated_irq(|| running.on_tick(0));
+    assert_eq!(
+        timer.scheduled_deadline(),
+        DEFAULT_QUANTUM_NS,
+        "early handoff must drop the sleep deadline",
+    );
+}
+
+// Перевзвод таймера на каждом переключении стоит на hvf десятой доли IPC-круга.
+#[test]
+fn switches_between_running_threads_keep_the_armed_deadline() {
+    reset_switches();
+    let timer = MockTimer::new();
+    let scheduler = TestScheduler::new(MockTimerSource(timer.clone()), TEST_CONFIG)
+        .bootstrap()
+        .ok()
+        .expect("bootstrap must succeed in tests");
+    let first = scheduler
+        .spawn(SpawnConfig::new("first"), || {})
+        .expect("spawn first");
+    scheduler
+        .spawn(SpawnConfig::new("second"), || {})
+        .expect("spawn second");
+
+    let running = scheduler.run();
+    assert_eq!(running.current(), Some(first));
+
+    let armed = timer.programmings();
+    let switches = switch_count();
+    for _ in 0..4 {
+        running.yield_now();
+    }
+
+    assert_eq!(switch_count(), switches + 4);
+    assert_eq!(running.current(), Some(first));
+    assert_eq!(
+        timer.programmings(),
+        armed,
+        "a pending deadline no later than the quantum must stay armed",
+    );
+    assert_eq!(timer.scheduled_deadline(), DEFAULT_QUANTUM_NS);
 }
 
 #[test]

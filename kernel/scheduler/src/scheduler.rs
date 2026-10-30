@@ -1103,7 +1103,10 @@ where
     pub(super) fn on_tick(&mut self, now_ns: u64) -> ScheduleAction<A> {
         self.wake_sleepers(now_ns);
 
-        let Some((current_id, idle_id, highest_ready)) = self.current_cpu().map(|cpu| {
+        let Some((current_id, idle_id, highest_ready)) = self.current_cpu_mut().map(|cpu| {
+            // Сработавший компаратор перевзводится на любом пути из тика.
+            cpu.set_armed_deadline_ns(0);
+
             (
                 cpu.current(),
                 cpu.idle(),
@@ -1234,16 +1237,21 @@ where
         let Some(thread) = self.threads.get_mut(id) else {
             return;
         };
-        match thread.state() {
-            ThreadState::Blocked | ThreadState::Sleeping { .. } => {
-                let priority = thread.priority();
-                let affinity = thread.cpu_affinity();
-                thread.set_state(ThreadState::Ready);
-                thread.set_time_slice_left(self.time_slice_ticks);
-                self.enqueue_ready(id, priority, affinity);
-            }
-            _ => {}
+        let slept = match thread.state() {
+            ThreadState::Blocked => false,
+            ThreadState::Sleeping { .. } => true,
+            _ => return,
+        };
+        let priority = thread.priority();
+        let affinity = thread.cpu_affinity();
+        thread.set_state(ThreadState::Ready);
+        thread.set_time_slice_left(self.time_slice_ticks);
+
+        if slept {
+            self.sleepers.remove_thread(id);
         }
+
+        self.enqueue_ready(id, priority, affinity);
     }
 
     pub(super) fn unblock_thread_handoff(&mut self, id: ThreadId) {
@@ -1255,10 +1263,16 @@ where
             return;
         };
         let priority = thread.priority();
+        let slept = matches!(thread.state(), ThreadState::Sleeping { .. });
         thread.set_state(ThreadState::Ready);
         thread.set_time_slice_left(self.time_slice_ticks);
         // Последующие пробуждения должны ставить получателя в очередь нового CPU.
         thread.set_cpu_affinity(own);
+
+        if slept {
+            self.sleepers.remove_thread(id);
+        }
+
         let Some(cpu) = self.current_cpu_mut() else {
             return;
         };
@@ -2292,20 +2306,37 @@ where
         Some((next_ptr, address_space))
     }
 
-    fn schedule_next_deadline(&self, now_ns: u64) {
+    fn schedule_next_deadline(&mut self, now_ns: u64) {
         let wakeup_deadline = self
             .sleepers
             .peek()
             .map_or(u64::MAX, |entry| entry.wakeup_at_ns);
+        let quantum_deadline = now_ns.saturating_add(self.quantum_ns);
+        let Some(cpu) = self.current_cpu_mut() else {
+            self.timer
+                .schedule_next(wakeup_deadline.min(quantum_deadline));
+            return;
+        };
+
         // Простаивающий CPU кванта не взводит, потому что к работе его будит IPI, а
         // таймер нужен ему только к сроку спящих.
-        let quantum_deadline = if self.current_cpu().is_some_and(Cpu::is_idle) {
-            u64::MAX
+        let idle = cpu.is_idle();
+        let deadline = if idle {
+            wakeup_deadline
         } else {
-            now_ns.saturating_add(self.quantum_ns)
+            wakeup_deadline.min(quantum_deadline)
         };
-        self.timer
-            .schedule_next(wakeup_deadline.min(quantum_deadline));
+
+        // Рабочий CPU не перевзводит компаратор, который сработает не позже нужного срока, потому
+        // что тики и так идут сеткой не реже кванта. Простаивающий CPU взводит таймер точно, чтобы
+        // не просыпаться без причины.
+        let armed = cpu.armed_deadline_ns();
+        if !idle && armed > now_ns && armed <= deadline {
+            return;
+        }
+
+        cpu.set_armed_deadline_ns(deadline);
+        self.timer.schedule_next(deadline);
     }
 
     fn current_cpu(&self) -> Option<&Cpu> {

@@ -22,6 +22,7 @@ fn rounds_for(size: usize) -> u64 {
 }
 
 fn nanos_per_op(rounds: u64, mut operation: impl FnMut()) -> u64 {
+    crate::bench::settle();
     let start = Instant::now();
     for _ in 0..rounds {
         operation();
