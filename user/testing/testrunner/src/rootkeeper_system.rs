@@ -28,7 +28,7 @@ use rootkeeper::{
 };
 use rtc_abi::rtc;
 use runtime::{JoinHandle, PortTransport, Timeout, spawn_owned};
-use syscall::{Handle, ProcessName, Rights, SyscallError, kind};
+use syscall::{HANDLE_TABLE_CAPACITY, Handle, ProcessName, Rights, SyscallError, kind};
 use userland_image::{ComponentSpec, ExportIndex, PlanDecodeError};
 
 use crate::{
@@ -55,6 +55,7 @@ const HELD: &str = "held";
 const STARVED: &str = "starved";
 const FILES: &str = "files";
 const CRASH_FILES: &str = "crash-files";
+const RAM_FILES: &str = "ram-files";
 const ROOT_VIEW: &str = "root";
 const RTC_REQUIREMENT: &str = "rtc";
 pub(crate) const PLATFORM_REQUIREMENT: &str = "platform";
@@ -1591,6 +1592,46 @@ fn a_refused_volume_build_leaves_no_volume_and_the_next_request_builds_it() {
 
     test_harness::check_eq!(refused, Err(CallError::Remote(SessionError::Refused)));
     test_harness::check_eq!(built, Ok(()));
+    finish(composition);
+}
+
+#[test_harness::test(bench)]
+fn bench_ramfs_exchange_capacity() {
+    let composition = scenario(&[RAM_FS]);
+    let importer = composition.importer(&[crate::composition::Import {
+        declaration: RequirementDeclaration::session(RAM_FILES, file_system::Protocol::ID),
+        namespace_root: None,
+    }]);
+    let bytes = query(&[pair("fs", "ram")]);
+    let attributes = Attributes::decode(&bytes).expect("query decodes");
+
+    let mut clients = Vec::new();
+    let mut refused = String::from("none");
+    for _ in 0..HANDLE_TABLE_CAPACITY {
+        let client = match session::<file_system::Protocol>(
+            importer.handle(),
+            RAM_FILES,
+            attributes,
+            COMPONENT_REPLY_TIMEOUT,
+        ) {
+            Ok(session) => session.client(),
+            Err(error) => {
+                refused = format!("session:{error:?}");
+                break;
+            }
+        };
+        if let Err(error) = client.start_io().wait() {
+            refused = format!("start_io:{error:?}");
+            break;
+        }
+        clients.push(client);
+    }
+
+    test_harness::report!(
+        "fs exchange capacity sessions={} refused={refused}",
+        clients.len()
+    );
+    drop(clients);
     finish(composition);
 }
 

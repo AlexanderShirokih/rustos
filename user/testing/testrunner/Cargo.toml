@@ -46,6 +46,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "filesystem-reader-fixture"
+path = "src/filesystem_reader_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "scope-consumer-fixture"
 path = "src/scope_consumer_fixture.rs"
 test = false

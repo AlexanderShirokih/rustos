@@ -1795,7 +1795,8 @@ fn load_user_image_into_keeps_segment_frames_alive_after_caller_drops_arc() {
     let fa: &'static CountingFrameAllocator = Box::leak(Box::new(CountingFrameAllocator::new()));
     let region = Arc::new(
         MemoryRegion::create_virtual(fa, NonZeroUsize::new(2).unwrap(), AccessMask::RW)
-            .expect("region alloc"),
+            .expect("region alloc")
+            .zero(&memory::testing::PageMapper::new()),
     );
 
     let install = capability::UserImageInstall {

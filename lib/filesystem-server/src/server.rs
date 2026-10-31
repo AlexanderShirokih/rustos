@@ -118,7 +118,16 @@ fn run(
         AsyncStartup::new(PortChannel::new(start)),
         shared.service.clone(),
         move |incoming| {
-            let volume = calls.volumes.lock().of(incoming.resources.badge);
+            let badge = incoming.resources.badge;
+            let volume = {
+                let mut volumes = calls.volumes.lock();
+                let volume = volumes.of(badge);
+                // Кадр сессии подтверждает отставку хранилищ, содержимое которых она получила.
+                if let Some(state) = volumes.state(volume) {
+                    state.acknowledge(badge);
+                }
+                volume
+            };
             let control = Control {
                 shared: calls.clone(),
                 volume,

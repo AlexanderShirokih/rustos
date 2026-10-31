@@ -15,16 +15,17 @@ use std::{
     string::String,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     vec::Vec,
 };
 
 use filesystem_abi::{
-    APPEND_OFFSET, AccessMode, DirCursor, DirEntry, FileSystemError, IO_SCRATCH_BYTES, IoBootstrap,
-    IoPhase, IoRecord, Listed, NAME_MAX, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened,
-    PATH_MAX, Path, ResolvedPair, Written, common_directory, file_system, namespace,
+    APPEND_OFFSET, AccessMode, Content, DirCursor, DirEntry, FileSystemError, IO_SCRATCH_BYTES,
+    IoBootstrap, IoPhase, IoRecord, Listed, NAME_MAX, NodeDescriptor, NodeInfo, NodeKind,
+    OpenFlags, Opened, PATH_MAX, Path, ResolvedPair, Written, common_directory, file_system,
+    namespace, node_slot,
 };
 use filesystem_client::{Environment, Failure, FileSystem, IoContext, SharedRegion};
 use ipc::{
@@ -50,6 +51,14 @@ type TestSession = ipc::wire::Session<file_system::Protocol, MockHandle<kind::Po
 enum Node {
     File(Vec<u8>),
     Directory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotSeq {
+    Published,
+    Unpublished,
+    Bracketed,
+    Moving,
 }
 
 struct Filesystem {
@@ -81,6 +90,23 @@ struct World {
     truncates_pair: AtomicBool,
     mappings_allowed: AtomicUsize,
     transfers_allowed: AtomicUsize,
+    slot_seq: Mutex<SlotSeq>,
+    seq_loads: AtomicU64,
+    slots_fail: AtomicBool,
+    stats: AtomicUsize,
+    exchanges: AtomicUsize,
+    store_generation: AtomicU64,
+    pinned: AtomicBool,
+    seq_moves_on_copy: Arc<AtomicBool>,
+    seq_epoch: Arc<AtomicU64>,
+    content_refused: AtomicBool,
+    replaces_on_take: AtomicBool,
+    grows_store: AtomicBool,
+    keeps_empty_store: AtomicBool,
+    content_requests: AtomicUsize,
+    contents_taken: AtomicUsize,
+    mapped_at_take: AtomicUsize,
+    content_mappings: Arc<AtomicUsize>,
 }
 
 impl Filesystem {
@@ -132,6 +158,23 @@ impl World {
             truncates_pair: AtomicBool::new(false),
             mappings_allowed: AtomicUsize::new(usize::MAX),
             transfers_allowed: AtomicUsize::new(usize::MAX),
+            slot_seq: Mutex::new(SlotSeq::Published),
+            seq_loads: AtomicU64::new(0),
+            slots_fail: AtomicBool::new(false),
+            stats: AtomicUsize::new(0),
+            exchanges: AtomicUsize::new(0),
+            store_generation: AtomicU64::new(1),
+            pinned: AtomicBool::new(false),
+            seq_moves_on_copy: Arc::new(AtomicBool::new(false)),
+            seq_epoch: Arc::new(AtomicU64::new(0)),
+            content_refused: AtomicBool::new(false),
+            replaces_on_take: AtomicBool::new(false),
+            grows_store: AtomicBool::new(false),
+            keeps_empty_store: AtomicBool::new(false),
+            content_requests: AtomicUsize::new(0),
+            contents_taken: AtomicUsize::new(0),
+            mapped_at_take: AtomicUsize::new(0),
+            content_mappings: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -192,6 +235,38 @@ impl World {
 
     fn descriptors(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    fn publishes(&self, seq: SlotSeq) {
+        *self.slot_seq.lock().expect("mutex not poisoned") = seq;
+    }
+
+    fn stats(&self) -> usize {
+        self.stats.load(Ordering::SeqCst)
+    }
+
+    fn exchanges(&self) -> usize {
+        self.exchanges.load(Ordering::SeqCst)
+    }
+
+    fn replaces_store(&self) {
+        self.store_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn contents_taken(&self) -> usize {
+        self.contents_taken.load(Ordering::SeqCst)
+    }
+
+    fn content_requests(&self) -> usize {
+        self.content_requests.load(Ordering::SeqCst)
+    }
+
+    fn mapped_contents(&self) -> usize {
+        self.content_mappings.load(Ordering::SeqCst)
     }
 
     fn resolves(&self) -> Vec<String> {
@@ -324,6 +399,106 @@ impl SessionServer {
             .ok_or(FileSystemError::BadDescriptor)
     }
 
+    fn slot_word(&self, index: usize) -> Option<u64> {
+        let relative = index.checked_sub(node_slot::NODE_SLOTS_OFFSET / size_of::<u64>())?;
+        let slot = relative / node_slot::NODE_SLOT_WORDS;
+        if slot >= node_slot::NODE_SLOT_COUNT {
+            return None;
+        }
+
+        // Сервер публикует слот только читаемого дескриптора файла.
+        let readable = self.open.iter().find(|(raw, (_, mode))| {
+            NodeDescriptor::from_raw(**raw).slot() as usize == slot && mode.readable()
+        });
+        let tree = self.filesystem.tree();
+        let Some(Node::File(bytes)) = readable.and_then(|(_, (path, _))| tree.get(path)) else {
+            return Some(0);
+        };
+
+        let word = match relative % node_slot::NODE_SLOT_WORDS {
+            node_slot::SEQ => match *self.world.slot_seq.lock().expect("mutex not poisoned") {
+                SlotSeq::Published => 2 * (1 + self.world.seq_epoch.load(Ordering::SeqCst)),
+                SlotSeq::Unpublished => 0,
+                SlotSeq::Bracketed => 3,
+                SlotSeq::Moving => 2 * (self.world.seq_loads.fetch_add(1, Ordering::SeqCst) + 1),
+            },
+            node_slot::SIZE => bytes.len() as u64,
+            // Пустой файл без хранилища и закреплённый узел прямого пути не имеют.
+            _ if bytes.is_empty() && !self.world.keeps_empty_store.load(Ordering::SeqCst) => 0,
+            _ if self.world.pinned.load(Ordering::SeqCst) => 0,
+            _ => self.world.store_generation.load(Ordering::SeqCst),
+        };
+
+        Some(word)
+    }
+
+    fn content(
+        &self,
+        path: &str,
+    ) -> Result<Content<MockHandle<kind::MemoryRegion>>, FileSystemError> {
+        if self.world.pinned.load(Ordering::SeqCst) {
+            return Err(FileSystemError::NotSupported);
+        }
+        let tree = self.filesystem.tree();
+        let Some(Node::File(bytes)) = tree.get(path) else {
+            return Err(FileSystemError::IsADirectory);
+        };
+        if bytes.is_empty() {
+            return Err(FileSystemError::NotSupported);
+        }
+        let capacity = bytes.len().next_power_of_two().max(4096);
+        drop(tree);
+
+        let region = self.world.cap::<kind::MemoryRegion>();
+        self.world.buffers.lock().expect("regions").insert(
+            region.raw(),
+            TestBuffer {
+                data: TestStorage::Content {
+                    filesystem: Arc::clone(&self.filesystem),
+                    path: String::from(path),
+                    capacity,
+                    moves: Arc::clone(&self.world.seq_moves_on_copy),
+                    epoch: Arc::clone(&self.world.seq_epoch),
+                },
+                writable: false,
+                mapped: None,
+            },
+        );
+
+        Ok(Content {
+            region,
+            generation: self.world.store_generation.load(Ordering::SeqCst),
+        })
+    }
+
+    fn take_content(
+        &self,
+        fd: NodeDescriptor,
+    ) -> Result<Content<MockHandle<kind::MemoryRegion>>, FileSystemError> {
+        self.world.contents_taken.fetch_add(1, Ordering::SeqCst);
+        self.world
+            .mapped_at_take
+            .store(self.world.mapped_contents(), Ordering::SeqCst);
+        let (path, mode) = self
+            .open
+            .get(&fd.raw())
+            .cloned()
+            .ok_or(FileSystemError::BadDescriptor)?;
+        if !mode.readable() {
+            return Err(FileSystemError::WrongMode);
+        }
+        if self.world.content_refused.load(Ordering::SeqCst) {
+            return Err(FileSystemError::NotSupported);
+        }
+
+        let content = self.content(&path);
+        if self.world.replaces_on_take.load(Ordering::SeqCst) {
+            self.world.replaces_store();
+        }
+
+        content
+    }
+
     fn transfer(&self) -> Result<(), FileSystemError> {
         let allowed = self.world.transfers_allowed.load(Ordering::SeqCst);
         if allowed == 0 {
@@ -346,7 +521,7 @@ impl SessionServer {
         path: &str,
         mode: AccessMode,
         flags: OpenFlags,
-    ) -> Result<Opened, FileSystemError> {
+    ) -> Result<Opened<MockHandle<kind::MemoryRegion>>, FileSystemError> {
         let full = self.full(path);
         let mut tree = self.filesystem.tree();
         let node = if let Some(node) = tree.get(&full).cloned() {
@@ -380,6 +555,13 @@ impl SessionServer {
 
         let info = info_of(&tree, &full, &node);
         drop(tree);
+        if flags.contains(OpenFlags::CONTENT) {
+            self.world.content_requests.fetch_add(1, Ordering::SeqCst);
+        }
+        let issued = mode.readable() && !self.world.content_refused.load(Ordering::SeqCst);
+        let content = (flags.contains(OpenFlags::CONTENT) && issued)
+            .then(|| self.content(&full).ok())
+            .flatten();
         let raw = self.next_descriptor;
         self.next_descriptor += 1;
         self.open.insert(raw, (full, mode));
@@ -387,6 +569,7 @@ impl SessionServer {
         Ok(Opened {
             fd: NodeDescriptor::from_raw(raw),
             info,
+            content,
         })
     }
 
@@ -416,6 +599,9 @@ impl SessionServer {
 
         let size = usize::try_from(size).map_err(|_| FileSystemError::NoSpace)?;
         bytes.resize(size, 0);
+        if self.world.grows_store.load(Ordering::SeqCst) {
+            self.world.replaces_store();
+        }
 
         Ok(0)
     }
@@ -425,7 +611,16 @@ impl SessionServer {
         _frame: &MockResources,
         fd: NodeDescriptor,
     ) -> Result<NodeInfo, FileSystemError> {
-        let path = self.path_of(fd)?;
+        let (path, mode) = self
+            .open
+            .get(&fd.raw())
+            .cloned()
+            .ok_or(FileSystemError::BadDescriptor)?;
+        self.world.stats.fetch_add(1, Ordering::SeqCst);
+        if !mode.readable() {
+            return Err(FileSystemError::WrongMode);
+        }
+
         let tree = self.filesystem.tree();
         let node = tree.get(&path).ok_or(FileSystemError::NotFound)?.clone();
         Ok(info_of(&tree, &path, &node))
@@ -543,6 +738,7 @@ struct SessionDispatch(Arc<Mutex<SessionServer>>);
 impl file_system::Service<MockResources> for SessionDispatch {
     fn start_io(&self, _frame: &MockResources, reply: file_system::start_io::Reply<MockReply>) {
         let mut server = self.0.lock().expect("server");
+        server.world.exchanges.fetch_add(1, Ordering::SeqCst);
         if server.io_started {
             let _ = reply.send(Err::<
                 IoBootstrap<MockHandle<kind::MemoryRegion>, MockHandle<kind::Signal>>,
@@ -601,6 +797,7 @@ impl file_system::Service<MockResources> for SessionDispatch {
             TestBuffer {
                 data: TestStorage::Bytes(Arc::clone(&server.scratch)),
                 writable: true,
+                mapped: None,
             },
         );
         Ok(scratch)
@@ -612,11 +809,19 @@ impl file_system::Service<MockResources> for SessionDispatch {
         path: &str,
         mode: AccessMode,
         flags: OpenFlags,
-    ) -> Result<Opened, FileSystemError> {
+    ) -> impl ipc::IntoWireValue<MockResources, Read = Result<Opened, FileSystemError>> {
         self.0
             .lock()
             .expect("server")
             .open(frame, path, mode, flags)
+    }
+
+    fn take_content(
+        &self,
+        _frame: &MockResources,
+        fd: NodeDescriptor,
+    ) -> impl ipc::IntoWireValue<MockResources, Read = Result<Content, FileSystemError>> {
+        self.0.lock().expect("server").take_content(fd)
     }
 
     fn close(&self, frame: &MockResources, fd: NodeDescriptor) -> Result<u32, FileSystemError> {
@@ -790,6 +995,9 @@ impl SessionServer {
             };
             bytes.resize(bytes.len().max(offset + size), 0);
             bytes[offset..offset + size].copy_from_slice(&scratch[..size]);
+            if self.world.grows_store.load(Ordering::SeqCst) {
+                self.world.replaces_store();
+            }
             done.offset = offset as u64;
             done.result = Ok(request.size);
             return Ok(done);
@@ -894,6 +1102,7 @@ impl SessionServer {
                 TestBuffer {
                     data,
                     writable: ready.writable,
+                    mapped: None,
                 },
             );
             self.binding = Some((key.0, key.1, key.2, cap));
@@ -1117,6 +1326,23 @@ impl IoContext<TestEnvironment> for TestIo {
         Ok(&started(&mut self.exchange, &self.world, client)?.scratch)
     }
 
+    fn load_slot_word(
+        &mut self,
+        client: &file_system::Client<TrackedEnd>,
+        index: usize,
+    ) -> filesystem_client::Result<Option<u64>> {
+        if self.world.slots_fail.load(Ordering::SeqCst) {
+            return Err(IpcError::PeerClosed.into());
+        }
+
+        let server = started(&mut self.exchange, &self.world, client)?
+            .server
+            .lock()
+            .expect("server");
+
+        Ok(server.slot_word(index))
+    }
+
     fn map(
         &self,
         region: MockHandle<kind::MemoryRegion>,
@@ -1136,6 +1362,9 @@ impl IoContext<TestEnvironment> for TestIo {
             .cloned()
             .ok_or(FileSystemError::NoBuffer)?;
         buffer.writable = writable;
+        if matches!(buffer.data, TestStorage::Content { .. }) {
+            buffer.mapped = Some(MappedContent::new(&self.world.content_mappings));
+        }
         Ok(buffer)
     }
 }
@@ -1144,6 +1373,7 @@ impl IoContext<TestEnvironment> for TestIo {
 struct TestBuffer {
     data: TestStorage,
     writable: bool,
+    mapped: Option<MappedContent>,
 }
 
 #[derive(Clone)]
@@ -1153,13 +1383,41 @@ enum TestStorage {
         path: String,
         capacity: usize,
     },
+    Content {
+        filesystem: Arc<Filesystem>,
+        path: String,
+        capacity: usize,
+        moves: Arc<AtomicBool>,
+        epoch: Arc<AtomicU64>,
+    },
     Bytes(Shared),
+}
+
+struct MappedContent(Arc<AtomicUsize>);
+
+impl MappedContent {
+    fn new(live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Clone for MappedContent {
+    fn clone(&self) -> Self {
+        Self::new(&self.0)
+    }
+}
+
+impl Drop for MappedContent {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SharedRegion for TestBuffer {
     fn size(&self) -> usize {
         match &self.data {
-            TestStorage::File { capacity, .. } => *capacity,
+            TestStorage::File { capacity, .. } | TestStorage::Content { capacity, .. } => *capacity,
             TestStorage::Bytes(bytes) => bytes.lock().expect("bytes").len(),
         }
     }
@@ -1182,6 +1440,27 @@ impl SharedRegion for TestBuffer {
                         .get(offset..end)
                         .ok_or(FileSystemError::BufferTooSmall)?,
                 );
+            }
+            TestStorage::Content {
+                filesystem,
+                path,
+                moves,
+                epoch,
+                ..
+            } => {
+                let tree = filesystem.tree();
+                let Some(Node::File(bytes)) = tree.get(path) else {
+                    return Err(FileSystemError::NotFound);
+                };
+
+                dst.copy_from_slice(
+                    bytes
+                        .get(offset..end)
+                        .ok_or(FileSystemError::BufferTooSmall)?,
+                );
+                if moves.swap(false, Ordering::SeqCst) {
+                    epoch.fetch_add(1, Ordering::SeqCst);
+                }
             }
             TestStorage::Bytes(bytes) => dst.copy_from_slice(
                 bytes
@@ -1219,6 +1498,7 @@ impl SharedRegion for TestBuffer {
             TestStorage::Bytes(bytes) => {
                 bytes.lock().expect("bytes")[offset..end].copy_from_slice(src);
             }
+            TestStorage::Content { .. } => return Err(FileSystemError::WrongMode),
         }
 
         Ok(())
@@ -1561,6 +1841,7 @@ fn sequential_reads_continue_from_the_position() {
 fn read_beyond_the_transfer_limit_goes_in_parts() {
     let body = "c".repeat(BUFFER_SIZE as usize * 3);
     let world = World::new(&[("/data", Node::Directory), ("/data/first", file(&body))]);
+    world.publishes(SlotSeq::Unpublished);
     let mut filesystem = routed(&world);
 
     let read = read_all(&mut filesystem, "/data/first", body.len());
@@ -1594,6 +1875,7 @@ fn write_beyond_the_transfer_limit_goes_in_parts() {
 fn a_refused_second_read_part_returns_the_first() {
     let body = "f".repeat(BUFFER_SIZE as usize * 2);
     let world = World::new(&[("/data", Node::Directory), ("/data/first", file(&body))]);
+    world.publishes(SlotSeq::Unpublished);
     let mut filesystem = routed(&world);
     let mut node = filesystem
         .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
@@ -1817,7 +2099,8 @@ fn metadata_by_path_matches_the_open_node() {
     let opened = filesystem
         .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
         .expect("open");
-    assert_eq!(opened.metadata().expect("stat"), file);
+    assert_eq!(opened.metadata().expect("metadata"), file);
+    assert_eq!(world.stats(), 0);
     assert_eq!(
         (file.kind, file.size, file.volume),
         (NodeKind::File, 3, VOLUME)
@@ -1826,6 +2109,344 @@ fn metadata_by_path_matches_the_open_node() {
     let directory = filesystem.metadata(path("/data")).expect("metadata");
     assert_eq!((directory.kind, directory.size), (NodeKind::Directory, 1));
     assert_ne!(directory.node, file.node);
+}
+
+#[test]
+fn metadata_of_an_open_file_follows_confirmed_operations_of_its_nodes() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let reader = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open reader");
+    let mut writer = filesystem
+        .open(path("/data/first"), AccessMode::ReadWrite, OpenFlags::NONE)
+        .expect("open writer");
+    assert_eq!(reader.size().expect("size"), 3);
+
+    writer.append(b"two").expect("append");
+    assert_eq!(reader.size().expect("size after append"), 6);
+    writer.set_size(2).expect("cut");
+    assert_eq!(reader.size().expect("size after cut"), 2);
+    writer.seek(2);
+    writer.write(b"tail").expect("write past the end");
+    assert_eq!(writer.size().expect("own size"), 6);
+    assert_eq!(reader.size().expect("size after write"), 6);
+
+    assert_eq!(world.stats(), 0);
+}
+
+#[test]
+fn an_unsteady_slot_sends_metadata_to_stat() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+
+    for (seq, stats) in [
+        (SlotSeq::Unpublished, 1),
+        (SlotSeq::Bracketed, 2),
+        (SlotSeq::Moving, 3),
+    ] {
+        world.publishes(seq);
+        assert_eq!(node.metadata().expect("metadata").size, 3);
+        assert_eq!(world.stats(), stats);
+    }
+}
+
+#[test]
+fn metadata_of_a_write_only_node_is_the_reply_of_stat() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let node = filesystem
+        .open(path("/data/first"), AccessMode::Write, OpenFlags::NONE)
+        .expect("open");
+
+    assert_eq!(
+        node.metadata(),
+        Err(Failure::FileSystem(FileSystemError::WrongMode))
+    );
+    assert_eq!((world.stats(), world.exchanges()), (1, 0));
+}
+
+#[test]
+fn metadata_of_a_directory_is_the_reply_of_stat() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let node = filesystem
+        .open(path("/data"), AccessMode::Read, OpenFlags::DIRECTORY)
+        .expect("open");
+
+    let info = node.metadata().expect("metadata");
+
+    assert_eq!((info.kind, info.size), (NodeKind::Directory, 1));
+    assert_eq!((world.stats(), world.exchanges()), (1, 0));
+}
+
+#[test]
+fn metadata_goes_to_stat_after_a_transport_failure_of_the_exchange() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+
+    world.slots_fail.store(true, Ordering::SeqCst);
+    assert_eq!(node.metadata().expect("metadata").size, 3);
+    world.slots_fail.store(false, Ordering::SeqCst);
+    assert_eq!(node.metadata().expect("metadata").size, 3);
+
+    assert_eq!(world.stats(), 2);
+}
+
+#[test]
+fn metadata_before_the_first_read_starts_the_exchange_once() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let mut node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+
+    assert_eq!(node.metadata().expect("metadata").size, 3);
+    let mut bytes = [0; 8];
+    let count = node.read(&mut bytes).expect("read");
+
+    assert_eq!(&bytes[..count], b"one");
+    assert_eq!((world.stats(), world.exchanges()), (0, 1));
+}
+
+#[test]
+fn a_steady_slot_reads_the_content_without_the_server() {
+    let body = "d".repeat(64);
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file(&body))]);
+    let mut filesystem = routed(&world);
+    let mut node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+    assert_eq!(world.mapped_contents(), 1);
+
+    let mut bytes = [0; 64];
+    for _ in 0..2 {
+        node.seek(0);
+        assert_eq!(node.read(&mut bytes).expect("read"), 64);
+        assert_eq!(&bytes[..], body.as_bytes());
+    }
+    assert_eq!(node.read(&mut bytes).expect("end of file"), 0);
+
+    assert_eq!((world.reads(), world.contents_taken()), (0, 0));
+    drop(node);
+    assert_eq!(world.mapped_contents(), 0);
+}
+
+#[test]
+fn an_unsteady_slot_reads_through_the_exchange_and_keeps_the_content() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("steady"))]);
+    let mut filesystem = routed(&world);
+    let mut node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+
+    let mut bytes = [0; 6];
+    for (reads, lever) in
+        [1, 2, 3]
+            .into_iter()
+            .zip([SlotSeq::Unpublished, SlotSeq::Bracketed, SlotSeq::Published])
+    {
+        world.publishes(lever);
+        world
+            .seq_moves_on_copy
+            .store(lever == SlotSeq::Published, Ordering::SeqCst);
+        node.seek(0);
+        assert_eq!(node.read(&mut bytes).expect("read"), 6);
+        assert_eq!(&bytes, b"steady");
+        assert_eq!(world.reads(), reads);
+    }
+
+    assert_eq!((world.mapped_contents(), world.contents_taken()), (1, 0));
+}
+
+#[test]
+fn a_new_store_renews_the_content_and_an_overgrown_size_reads_through_the_exchange() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let mut node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+    let mut bytes = [0; 3];
+
+    let grown = std::format!("one{}two", "-".repeat(4096));
+    world
+        .tree()
+        .insert(String::from("/data/first"), file(&grown));
+    node.seek(4099);
+    assert_eq!(
+        node.read(&mut bytes)
+            .expect("read past the issued capacity"),
+        3
+    );
+    assert_eq!(&bytes, b"two");
+    assert_eq!((world.reads(), world.contents_taken()), (1, 0));
+
+    world.replaces_store();
+    assert_eq!(node.size().expect("size of the grown file"), 4102);
+    assert_eq!(world.mapped_contents(), 0);
+    node.seek(4099);
+    assert_eq!(node.read(&mut bytes).expect("read of the new store"), 3);
+    assert_eq!(&bytes, b"two");
+    assert_eq!((world.reads(), world.contents_taken()), (1, 1));
+    assert_eq!(world.mapped_contents(), 1);
+
+    let mut writer = filesystem
+        .open(path("/data/first"), AccessMode::ReadWrite, OpenFlags::NONE)
+        .expect("open a writer");
+    assert_eq!(world.mapped_contents(), 2);
+    assert_eq!(writer.size().expect("size"), 4102);
+    assert_eq!(writer.write(b"o").expect("write in place"), 1);
+    writer.seek(0);
+    assert_eq!(writer.read(&mut bytes).expect("direct read"), 3);
+    assert_eq!((world.reads(), world.mapped_contents()), (1, 2));
+
+    world.grows_store.store(true, Ordering::SeqCst);
+    writer.seek(8192);
+    assert_eq!(writer.write(b"o").expect("write past the capacity"), 1);
+    assert_eq!(world.mapped_contents(), 1);
+    writer.seek(0);
+    assert_eq!(writer.read(&mut bytes).expect("read of the new store"), 3);
+    assert_eq!((world.contents_taken(), world.mapped_contents()), (2, 2));
+    writer.set_size(32768).expect("resize past the capacity");
+    assert_eq!(world.mapped_contents(), 1);
+}
+
+#[test]
+fn a_refused_or_absent_content_is_asked_once_per_generation() {
+    let world = World::new(&[
+        ("/data", Node::Directory),
+        ("/data/first", file("one")),
+        ("/data/empty", file("")),
+    ]);
+    let mut filesystem = routed(&world);
+    let mut node = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+    let mut bytes = [0; 3];
+
+    world.content_refused.store(true, Ordering::SeqCst);
+    world.replaces_store();
+    for _ in 0..2 {
+        node.seek(0);
+        assert_eq!(node.read(&mut bytes).expect("read"), 3);
+    }
+    assert_eq!((world.reads(), world.contents_taken()), (2, 1));
+    assert_eq!(world.mapped_contents(), 0);
+
+    // Открытие, которое не выдало содержимое непустого файла, уже запросило его поколение.
+    let mut declined = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open without content");
+    for _ in 0..2 {
+        declined.seek(0);
+        assert_eq!(declined.read(&mut bytes).expect("read"), 3);
+    }
+    assert_eq!((world.reads(), world.contents_taken()), (4, 1));
+    world.content_refused.store(false, Ordering::SeqCst);
+    world.replaces_store();
+    declined.seek(0);
+    assert_eq!(declined.read(&mut bytes).expect("read of the new store"), 3);
+    assert_eq!((world.reads(), world.contents_taken()), (4, 2));
+    assert_eq!(world.mapped_contents(), 1);
+    drop(declined);
+
+    let mut empty = filesystem
+        .open(path("/data/empty"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open an empty file");
+    assert_eq!(world.mapped_contents(), 0);
+    // Пустой файл с хранилищем читать нечего, и содержимое не запрашивается.
+    world.keeps_empty_store.store(true, Ordering::SeqCst);
+    assert_eq!(empty.read(&mut bytes).expect("end of an empty file"), 0);
+    assert_eq!((world.reads(), world.contents_taken()), (5, 2));
+    world
+        .tree()
+        .insert(String::from("/data/empty"), file("now"));
+    assert_eq!(empty.read(&mut bytes).expect("read"), 3);
+    assert_eq!(&bytes, b"now");
+    assert_eq!((world.reads(), world.contents_taken()), (5, 3));
+    assert_eq!(world.mapped_contents(), 1);
+
+    // Хранилище, заменённое сразу после выдачи, вторая попытка не запрашивает.
+    world.replaces_on_take.store(true, Ordering::SeqCst);
+    world.replaces_store();
+    empty.seek(0);
+    assert_eq!(empty.read(&mut bytes).expect("read"), 3);
+    assert_eq!((world.reads(), world.contents_taken()), (6, 4));
+    assert_eq!(world.mapped_at_take.load(Ordering::SeqCst), 0);
+    assert_eq!(world.mapped_contents(), 0);
+}
+
+#[test]
+fn a_pinned_node_reads_through_the_exchange() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    let mut early = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open before pinning");
+    assert_eq!(world.mapped_contents(), 1);
+
+    world.pinned.store(true, Ordering::SeqCst);
+    let mut late = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open after pinning");
+    let mut bytes = [0; 3];
+    for node in [&mut early, &mut late] {
+        assert_eq!(node.read(&mut bytes).expect("read"), 3);
+        assert_eq!(&bytes, b"one");
+    }
+
+    assert_eq!((world.reads(), world.contents_taken()), (2, 0));
+    assert_eq!(world.mapped_contents(), 0);
+}
+
+#[test]
+fn content_skips_cache_sessions_and_leaves_with_a_failed_mapping_or_transport() {
+    let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+    let mut filesystem = routed(&world);
+    filesystem.metadata(path("/data/first")).expect("metadata");
+    filesystem
+        .create_directory(path("/data/made"))
+        .expect("create directory");
+    filesystem
+        .remove_tree(path("/data/made"))
+        .expect("remove tree");
+    assert_eq!(world.content_requests(), 0);
+    let listing = filesystem.read_directory(path("/data")).expect("listing");
+    assert_eq!(world.mapped_contents(), 0);
+    drop(listing);
+
+    world.mappings_allowed.store(0, Ordering::SeqCst);
+    let mut unmapped = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open without a mapping");
+    let mut bytes = [0; 3];
+    assert_eq!(unmapped.read(&mut bytes).expect("read"), 3);
+    assert_eq!((world.mapped_contents(), world.contents_taken()), (0, 0));
+    world.mappings_allowed.store(usize::MAX, Ordering::SeqCst);
+
+    let mut failing = filesystem
+        .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)
+        .expect("open");
+    assert_eq!(world.mapped_contents(), 1);
+    world.slots_fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        failing.read(&mut bytes),
+        Err(Failure::Transport(_))
+    ));
+    assert_eq!(world.mapped_contents(), 0);
+    world.slots_fail.store(false, Ordering::SeqCst);
+    world.replaces_store();
+    assert!(matches!(
+        failing.read(&mut bytes),
+        Err(Failure::Transport(IpcError::PeerClosed))
+    ));
+    assert_eq!((world.mapped_contents(), world.contents_taken()), (0, 0));
 }
 
 #[test]
@@ -2041,6 +2662,7 @@ fn copy_carries_the_bytes_across_mounts_in_parts() {
         ),
         ("/tmp", &[]),
     ]);
+    world.publishes(SlotSeq::Unpublished);
     let mut filesystem = routed(&world);
 
     let copied = filesystem
@@ -2361,6 +2983,7 @@ fn rename_refuses_a_pair_reply_that_does_not_decode() {
 fn malformed_ready_does_not_touch_the_destination_and_aborts_the_window() {
     for defect in [1, 2, 3] {
         let world = World::new(&[("/data", Node::Directory), ("/data/first", file("one"))]);
+        world.publishes(SlotSeq::Unpublished);
         let mut filesystem = routed(&world);
         let mut node = filesystem
             .open(path("/data/first"), AccessMode::Read, OpenFlags::NONE)

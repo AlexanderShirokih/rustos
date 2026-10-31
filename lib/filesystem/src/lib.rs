@@ -17,15 +17,19 @@ extern crate alloc;
 extern crate std;
 
 mod backend;
+mod content;
 mod image;
 mod node;
 mod ram;
 mod session;
+mod slots;
 mod store;
 
 pub use backend::{DirBatch, FileSystemBackend, NodeMetadata};
+pub use content::ContentHolders;
 pub use image::{ImageFileSystem, ImageFileSystemError};
 pub use node::{NodeId, Window};
 pub use ram::RamFileSystem;
 pub use session::{ClientId, OpenNode, Session, SessionTable};
+pub use slots::{ClientSlot, Reader, SlotIndex};
 pub use store::{ByteStore, HeapByteStore, StoreId, insert_store};

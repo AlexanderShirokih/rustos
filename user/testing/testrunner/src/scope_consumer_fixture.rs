@@ -87,5 +87,8 @@ fn escapes(
     text: &str,
     refused: FileSystemError,
 ) -> bool {
-    client.open(text, AccessMode::Read, OpenFlags::NONE).wait() != Err(CallError::Remote(refused))
+    !matches!(
+        client.open(text, AccessMode::Read, OpenFlags::NONE).wait(),
+        Err(CallError::Remote(error)) if error == refused
+    )
 }

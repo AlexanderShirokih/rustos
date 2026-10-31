@@ -104,6 +104,16 @@ fn leak_fa() -> &'static MockFrameAllocator {
     Box::leak(Box::new(MockFrameAllocator::new()))
 }
 
+fn zeroed_virtual(
+    fa: &'static MockFrameAllocator,
+    pages: NonZeroUsize,
+    access: AccessMask,
+) -> MemoryRegion {
+    MemoryRegion::create_virtual(fa, pages, access)
+        .unwrap()
+        .zero(&PageMapper::new())
+}
+
 #[test]
 fn access_mask_allows_all_combinations() {
     assert!(AccessMask::RW.allows(AccessMask::R));
@@ -128,8 +138,7 @@ fn access_mask_from_bits_truncates_unknown() {
 #[test]
 fn virtual_drop_returns_frames_to_allocator() {
     let fa = leak_fa();
-    let region =
-        MemoryRegion::create_virtual(fa, nz(3), AccessMask::RW).expect("alloc must succeed");
+    let region = zeroed_virtual(fa, nz(3), AccessMask::RW);
     assert_eq!(region.size_bytes().get(), 3 * PAGE_SIZE);
     assert_eq!(region.kind_tag(), 1);
     assert_eq!(fa.deallocated().len(), 0);
@@ -210,7 +219,7 @@ fn write_combining_slice_retypes_a_device_window() {
 fn write_combining_slice_refuses_cacheable_sources() {
     let physical =
         MemoryRegion::create_physical_normal(aligned_pa(0x4000_0000), nz(PAGE_SIZE), AccessMask::R);
-    let virt = MemoryRegion::create_virtual(leak_fa(), nz(1), AccessMask::R).unwrap();
+    let virt = zeroed_virtual(leak_fa(), nz(1), AccessMask::R);
 
     for source in [&physical, &virt] {
         assert!(matches!(
@@ -247,7 +256,7 @@ fn install_physical_forwards_flags_to_map_exact() {
 #[test]
 fn virtual_region_is_cached_profile() {
     let fa = Box::leak(Box::new(MockFrameAllocator::with_limit(1)));
-    let region = MemoryRegion::create_virtual(fa, nz(1), AccessMask::RW).expect("alloc");
+    let region = zeroed_virtual(fa, nz(1), AccessMask::RW);
     assert_eq!(region.profile(), MemoryProfile::Cached);
 }
 
@@ -284,7 +293,7 @@ fn slice_rejects_misaligned_offset() {
 #[test]
 fn slice_of_virtual_maps_the_selected_frames() {
     let fa = leak_fa();
-    let region = MemoryRegion::create_virtual(fa, nz(2), AccessMask::RW).unwrap();
+    let region = zeroed_virtual(fa, nz(2), AccessMask::RW);
     let frames = fa.allocated();
     let sub = region
         .slice(
@@ -328,7 +337,7 @@ fn physical_base_some_for_physical_none_for_virtual() {
     );
 
     let fa = leak_fa();
-    let virt = MemoryRegion::create_virtual(fa, nz(1), AccessMask::RW).unwrap();
+    let virt = zeroed_virtual(fa, nz(1), AccessMask::RW);
     assert_eq!(virt.physical_base(), None);
 }
 
@@ -337,7 +346,9 @@ fn contiguous_region_reports_the_physical_base_of_each_slice() {
     let fa: &'static PhysicalFrameAllocator<MutexCell<FrameBitmap>> = Box::leak(Box::new(
         PhysicalFrameAllocator::new([make_range(0, 16)].into_iter()).unwrap(),
     ));
-    let region = MemoryRegion::create_contiguous(fa, nz(4), AccessMask::RW).unwrap();
+    let region = MemoryRegion::create_contiguous(fa, nz(4), AccessMask::RW)
+        .unwrap()
+        .zero(&PageMapper::new());
     let sub = region
         .slice(
             PAGE_SIZE,
@@ -387,9 +398,7 @@ fn metered_physical_drop_refunds_exactly_once() {
 fn metered_virtual_drop_refunds_and_returns_frames() {
     let fa = leak_fa();
     let refund = Arc::new(CountingRefund(AtomicUsize::new(0)));
-    let region = MemoryRegion::create_virtual(fa, nz(2), AccessMask::RW)
-        .expect("alloc must succeed")
-        .with_refund(refund.clone());
+    let region = zeroed_virtual(fa, nz(2), AccessMask::RW).with_refund(refund.clone());
     assert_eq!(refund.0.load(Ordering::Acquire), 0);
     assert_eq!(fa.deallocated().len(), 0);
 
@@ -402,9 +411,7 @@ fn metered_virtual_drop_refunds_and_returns_frames() {
 fn virtual_slice_keeps_frames_and_refund_alive() {
     let fa = leak_fa();
     let refund = Arc::new(CountingRefund(AtomicUsize::new(0)));
-    let region = MemoryRegion::create_virtual(fa, nz(2), AccessMask::RW)
-        .expect("alloc must succeed")
-        .with_refund(refund.clone());
+    let region = zeroed_virtual(fa, nz(2), AccessMask::RW).with_refund(refund.clone());
     let sub = region
         .slice(
             PAGE_SIZE,
@@ -425,8 +432,7 @@ fn virtual_slice_keeps_frames_and_refund_alive() {
 #[test]
 fn install_uninstall_round_trip_virtual() {
     let fa = leak_fa();
-    let region =
-        MemoryRegion::create_virtual(fa, nz(2), AccessMask::RW).expect("alloc must succeed");
+    let region = zeroed_virtual(fa, nz(2), AccessMask::RW);
     let mapper = PageMapper::new();
     let va = aligned_va(0x4000_0000);
     region
@@ -468,8 +474,7 @@ fn install_uninstall_round_trip_physical() {
 #[test]
 fn install_rolls_back_on_failure() {
     let fa = leak_fa();
-    let region =
-        MemoryRegion::create_virtual(fa, nz(4), AccessMask::RW).expect("alloc must succeed");
+    let region = zeroed_virtual(fa, nz(4), AccessMask::RW);
     let mapper = PageMapper::new();
     mapper.fail_map_exact_after(2);
     let va = aligned_va(0x5000_0000);
@@ -485,47 +490,30 @@ fn install_rolls_back_on_failure() {
 #[test]
 fn access_mask_preserved() {
     let fa = leak_fa();
-    let region = MemoryRegion::create_virtual(fa, nz(1), AccessMask::RX).unwrap();
+    let region = zeroed_virtual(fa, nz(1), AccessMask::RX);
     assert_eq!(region.access_mask().bits(), AccessMask::RX.bits());
 }
 
 #[test]
-fn install_zeroes_each_frame_on_first_install() {
-    let fa = leak_fa();
-    let region = MemoryRegion::create_virtual(fa, nz(3), AccessMask::RW).unwrap();
+fn zero_writes_each_frame_once() {
     let mapper = PageMapper::new();
-    let va = aligned_va(0x4000_0000);
-    region
-        .install(&mapper, va, MemFlags::user_rw())
-        .expect("install must succeed");
+    let _region = MemoryRegion::create_virtual(leak_fa(), nz(3), AccessMask::RW)
+        .unwrap()
+        .zero(&mapper);
     assert_eq!(mapper.zeroed_frames().len(), 3);
 }
 
+// `install` не пишет в кадры, и `MemoryMap` другого процесса сохраняет записи первого.
 #[test]
-fn install_after_uninstall_does_not_rezero() {
-    let fa = leak_fa();
-    let region = MemoryRegion::create_virtual(fa, nz(2), AccessMask::RW).unwrap();
-    let mapper = PageMapper::new();
+fn install_does_not_write_frames() {
+    let region = zeroed_virtual(leak_fa(), nz(2), AccessMask::RW);
     let va = aligned_va(0x4000_0000);
-    region.install(&mapper, va, MemFlags::user_rw()).unwrap();
-    region.uninstall(&mapper, va).unwrap();
-    region.install(&mapper, va, MemFlags::user_rw()).unwrap();
-    assert_eq!(mapper.zeroed_frames().len(), 2);
-}
-
-#[test]
-fn install_zeroes_before_mapping_on_partial_oom() {
-    let fa = leak_fa();
-    let region = MemoryRegion::create_virtual(fa, nz(4), AccessMask::RW).unwrap();
-    let mapper = PageMapper::new();
-    mapper.fail_map_exact_after(2);
-    let va = aligned_va(0x5000_0000);
-    let _ = region.install(&mapper, va, MemFlags::user_rw());
-    assert_eq!(mapper.zeroed_frames().len(), 4);
-
-    let mapper2 = PageMapper::new();
-    region.install(&mapper2, va, MemFlags::user_rw()).unwrap();
-    assert_eq!(mapper2.zeroed_frames().len(), 0);
+    let first = PageMapper::new();
+    let second = PageMapper::new();
+    region.install(&first, va, MemFlags::user_rw()).unwrap();
+    region.install(&second, va, MemFlags::user_rw()).unwrap();
+    assert_eq!(first.zeroed_frames().len(), 0);
+    assert_eq!(second.zeroed_frames().len(), 0);
 }
 
 #[test]

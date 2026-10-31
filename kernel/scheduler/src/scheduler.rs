@@ -1584,7 +1584,8 @@ where
             .with_lock(|alloc| alloc.ensure_free_slot())
             .map_err(ipc_buffer_allocate_err)?;
         let region = MemoryRegion::create_virtual(fa, IPC_BUFFER_PAGES, AccessMask::RW)
-            .map_err(|_| SpawnError::IpcBufferAllocationFailed)?;
+            .map_err(|_| SpawnError::IpcBufferAllocationFailed)?
+            .zero(&*mapper_arc);
         let region = Arc::new(region);
         let flags = MemFlags::user_rw();
         let grant = region.access_mask();

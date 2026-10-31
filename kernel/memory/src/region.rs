@@ -1,10 +1,7 @@
 //! Регион памяти, хранимый в CapabilityTarget::Memory.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    num::NonZeroUsize,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::num::NonZeroUsize;
 
 use spin::Mutex;
 use syscall::MemoryProfile;
@@ -78,7 +75,6 @@ pub struct VirtualBacking {
     frames: Vec<Frame>,
     fa: &'static (dyn FrameAllocator + Send + Sync),
     contiguous: bool,
-    zeroed: AtomicBool,
     refund: Mutex<Option<Arc<dyn BudgetRefund>>>,
 }
 
@@ -114,11 +110,38 @@ pub enum SliceProfile {
     WriteCombining,
 }
 
+/// Virtual-регион с выделенными кадрами, которые хранят содержимое прежнего владельца.
+/// Отображаемый [`MemoryRegion`] из него получает только [`zero`](Self::zero).
+pub struct UnzeroedRegion {
+    owner: Arc<VirtualBacking>,
+    size_bytes: NonZeroUsize,
+    access_mask: AccessMask,
+}
+
 pub struct MemoryRegion {
     backing: MemoryBacking,
     size_bytes: NonZeroUsize,
     access_mask: AccessMask,
     refund: Option<Arc<dyn BudgetRefund>>,
+}
+
+impl UnzeroedRegion {
+    /// Обнуляет кадры через `mapper`. Вызывающий код проверяет бюджет до этого вызова.
+    pub fn zero(self, mapper: &dyn MemoryMapper) -> MemoryRegion {
+        for frame in &self.owner.frames {
+            mapper.zero_owned_frame(frame.page_address());
+        }
+
+        MemoryRegion {
+            backing: MemoryBacking::Virtual {
+                owner: self.owner,
+                first: 0,
+            },
+            size_bytes: self.size_bytes,
+            access_mask: self.access_mask,
+            refund: None,
+        }
+    }
 }
 
 impl MemoryRegion {
@@ -128,7 +151,7 @@ impl MemoryRegion {
         fa: &'static (dyn FrameAllocator + Send + Sync),
         pages: NonZeroUsize,
         access: AccessMask,
-    ) -> Result<Self, RegionCreateError> {
+    ) -> Result<UnzeroedRegion, RegionCreateError> {
         let mut frames = reserve_frame_list(pages)?;
         for _ in 0..pages.get() {
             if let Some(frame) = fa.allocate_frame() {
@@ -150,7 +173,7 @@ impl MemoryRegion {
         fa: &'static (dyn FrameAllocator + Send + Sync),
         pages: NonZeroUsize,
         access: AccessMask,
-    ) -> Result<Self, RegionCreateError> {
+    ) -> Result<UnzeroedRegion, RegionCreateError> {
         let mut frames = reserve_frame_list(pages)?;
         let first = fa
             .allocate_frames(pages)
@@ -165,22 +188,16 @@ impl MemoryRegion {
         pages: NonZeroUsize,
         contiguous: bool,
         access: AccessMask,
-    ) -> Self {
-        let size_bytes = pages.saturating_mul(crate::PAGE_SIZE);
-        Self {
-            backing: MemoryBacking::Virtual {
-                owner: Arc::new(VirtualBacking {
-                    frames,
-                    fa,
-                    contiguous,
-                    zeroed: AtomicBool::new(false),
-                    refund: Mutex::new(None),
-                }),
-                first: 0,
-            },
-            size_bytes,
+    ) -> UnzeroedRegion {
+        UnzeroedRegion {
+            owner: Arc::new(VirtualBacking {
+                frames,
+                fa,
+                contiguous,
+                refund: Mutex::new(None),
+            }),
+            size_bytes: pages.saturating_mul(crate::PAGE_SIZE),
             access_mask: access,
-            refund: None,
         }
     }
 
@@ -376,11 +393,6 @@ impl MemoryRegion {
     ) -> Result<(), MemoryMappingError> {
         match &self.backing {
             MemoryBacking::Virtual { owner, first } => {
-                if !owner.zeroed.swap(true, Ordering::AcqRel) {
-                    for frame in &owner.frames {
-                        mapper.zero_owned_frame(frame.page_address());
-                    }
-                }
                 let pages = self.size_bytes.get() / PAGE_SIZE;
                 let frames = owner
                     .frames

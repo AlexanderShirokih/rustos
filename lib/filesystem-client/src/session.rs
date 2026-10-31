@@ -1,12 +1,22 @@
-//! Сессия владеет управляющим клиентом, обменом и отображением зарегистрированного региона.
+//! Сессия владеет управляющим клиентом, обменом, отображением зарегистрированного региона и
+//! отображением содержимого узла.
+//!
+//! Чтение копирует байты из отображения содержимого без сервера, пока слот узла подтверждает
+//! размер и поколение хранилища до и после копии. Иначе чтение идёт через обмен.
 
-use core::cell::RefCell;
+use core::{
+    cell::RefCell,
+    sync::atomic::{Ordering, fence},
+};
 
 use filesystem_abi::{
-    APPEND_OFFSET, DirCursor, IO_TRANSFER_MAX, IoPhase, IoRecord, Listed, NodeDescriptor, Written,
-    file_system, fits_scratch, scratch_room,
+    APPEND_OFFSET, Content, DirCursor, IO_TRANSFER_MAX, IoPhase, IoRecord, Listed, NodeDescriptor,
+    Written, file_system, fits_scratch,
+    node_slot::{self, GENERATION, NodeState, SEQ, SIZE},
+    scratch_room,
 };
 use ipc::{Timeout, wire::IpcError};
+use syscall::kind;
 
 use crate::{
     environment::{Environment, IoContext, SharedRegion},
@@ -19,11 +29,40 @@ pub(crate) struct Session<E: Environment> {
     wait: Timeout,
 }
 
+const DIRECT_ATTEMPTS: usize = 2;
+
 struct State<E: Environment> {
     context: E::Io,
     binding: Option<(u64, E::Region)>,
+    content: Option<Held<E>>,
+    asked: Asked,
     sequence: u64,
     failed: bool,
+}
+
+struct Held<E: Environment> {
+    fd: NodeDescriptor,
+    generation: u64,
+    region: E::Region,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Nothing,
+    AtOpen,
+    Generation(u64),
+}
+
+enum Attempt {
+    Done(usize),
+    Stale(u64),
+    Exchange,
+}
+
+struct Opening {
+    seq_word: usize,
+    seq: u64,
+    state: NodeState,
 }
 
 impl<E: Environment> Session<E> {
@@ -38,6 +77,8 @@ impl<E: Environment> Session<E> {
             io: RefCell::new(State {
                 context: environment.io(),
                 binding: None,
+                content: None,
+                asked: Asked::Nothing,
                 sequence: 0,
                 failed: false,
             }),
@@ -49,7 +90,28 @@ impl<E: Environment> Session<E> {
         &self.client
     }
 
+    pub(crate) fn adopt(
+        &self,
+        fd: NodeDescriptor,
+        content: Option<Content<E::Handle<kind::MemoryRegion>>>,
+        size: u64,
+    ) {
+        let Ok(mut state) = self.io.try_borrow_mut() else {
+            return;
+        };
+        match content {
+            Some(content) => state.adopt(fd, content),
+            // Открытие непустого файла с запросом содержимого запросило его текущее поколение.
+            None if size != 0 => state.asked = Asked::AtOpen,
+            None => {}
+        }
+    }
+
     pub(crate) fn read(&self, fd: NodeDescriptor, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if let Some(count) = self.direct(fd, offset, dst) {
+            return Ok(count);
+        }
+
         let request = Self::request(IoPhase::Read, fd, offset, dst.len());
         let completed = if fits_scratch(dst.len()) {
             self.staged(request, &[], dst)?
@@ -65,17 +127,44 @@ impl<E: Environment> Session<E> {
     pub(crate) fn write(&self, fd: NodeDescriptor, offset: u64, src: &[u8]) -> Result<Written> {
         let request = Self::request(IoPhase::Write, fd, offset, src.len());
         let completed = if fits_scratch(src.len()) {
-            self.staged(request, src, &mut [])?
+            self.staged(request, src, &mut [])
         } else {
             self.transfer(request, true, |region, start, count| {
                 region.write_at(start, src.get(..count).ok_or(IpcError::InvalidValue)?)?;
                 Ok(())
-            })?
+            })
         };
+        // Хранилище заменяет и запись, завершённая отказом.
+        let end = completed
+            .as_ref()
+            .ok()
+            .and_then(|done| done.result.as_ref().ok().map(|count| (done.offset, *count)))
+            .map_or(u64::MAX, |(offset, count)| {
+                offset.saturating_add(u64::from(count))
+            });
+        self.release_stale(fd, end);
+        let completed = completed?;
+
         Ok(Written {
             count: completed.result?,
             offset: completed.offset,
         })
+    }
+
+    pub(crate) fn release_stale(&self, fd: NodeDescriptor, end: u64) {
+        // Своя операция заменяет хранилище, только выходя за его ёмкость, то есть за отображение.
+        let outgrown = self.io.try_borrow().is_ok_and(|state| {
+            state.content.as_ref().is_some_and(|held| {
+                held.fd == fd && u64::try_from(held.region.size()).is_ok_and(|size| end > size)
+            })
+        });
+        if outgrown {
+            self.published(fd);
+        }
+    }
+
+    pub(crate) fn published_size(&self, fd: NodeDescriptor) -> Option<u64> {
+        self.published(fd).map(|published| published.size)
     }
 
     pub(crate) fn list(
@@ -89,6 +178,58 @@ impl<E: Environment> Session<E> {
         let completed = self.staged(request, &[], dst)?;
         let count = usize::try_from(completed.result?).map_err(|_| IpcError::InvalidValue)?;
         Ok((completed.listed, count))
+    }
+
+    fn published(&self, fd: NodeDescriptor) -> Option<NodeState> {
+        let mut state = self.io.try_borrow_mut().ok()?;
+        if state.failed {
+            return None;
+        }
+
+        let loaded = steady_state::<E>(&mut state.context, &self.client, fd);
+        state.settle(&loaded);
+        let published = loaded.ok().flatten()?;
+        // Устаревшее содержимое снимается при первом расхождении поколений.
+        if state
+            .content
+            .as_ref()
+            .is_some_and(|held| held.fd == fd && held.generation != published.generation)
+        {
+            state.content = None;
+        }
+
+        Some(published)
+    }
+
+    fn direct(&self, fd: NodeDescriptor, offset: u64, dst: &mut [u8]) -> Option<usize> {
+        let mut state = self.io.try_borrow_mut().ok()?;
+        if state.failed {
+            return None;
+        }
+
+        for tried in 0..DIRECT_ATTEMPTS {
+            let attempt = attempt::<E>(&mut state, &self.client, fd, offset, dst);
+            state.settle(&attempt);
+            match attempt.ok()? {
+                Attempt::Done(count) => return Some(count),
+                Attempt::Exchange => return None,
+                Attempt::Stale(generation) => {
+                    // Отображение прежнего хранилища снимается до запроса нового.
+                    state.content = None;
+                    if tried != 0 || generation == 0 || state.asked == Asked::Generation(generation)
+                    {
+                        return None;
+                    }
+
+                    state.asked = Asked::Generation(generation);
+                    let taken = self.client.take_content(fd).wait().map_err(Failure::from);
+                    state.settle(&taken);
+                    state.adopt(fd, taken.ok()?);
+                }
+            }
+        }
+
+        None
     }
 
     fn request(phase: IoPhase, fd: NodeDescriptor, offset: u64, len: usize) -> IoRecord {
@@ -140,17 +281,35 @@ impl<E: Environment> Session<E> {
         request.id = state.sequence;
 
         let outcome = run(&mut state, request);
-
-        if matches!(outcome, Err(Failure::Transport(_))) {
-            state.failed = true;
-            state.binding = None;
-        }
+        state.settle(&outcome);
 
         outcome
     }
 }
 
 impl<E: Environment> State<E> {
+    fn settle<T>(&mut self, outcome: &Result<T>) {
+        if matches!(outcome, Err(Failure::Transport(_))) {
+            self.failed = true;
+            self.binding = None;
+            self.content = None;
+        }
+    }
+
+    fn adopt(&mut self, fd: NodeDescriptor, content: Content<E::Handle<kind::MemoryRegion>>) {
+        // Отказ отображения оставляет узел на обмене до следующего поколения.
+        self.asked = Asked::Generation(content.generation);
+        self.content = self
+            .context
+            .map(content.region, false)
+            .ok()
+            .map(|region| Held {
+                fd,
+                generation: content.generation,
+                region,
+            });
+    }
+
     fn transfer(
         &mut self,
         client: &file_system::Client<E::Transport>,
@@ -217,6 +376,10 @@ impl<E: Environment> State<E> {
                 return Err(IpcError::InvalidValue.into());
             }
 
+            if writable {
+                // Сервер сделал seq слота нечётным до Ready, и запись в окно идёт после него.
+                fence(Ordering::Release);
+            }
             copy(region, start, count)?;
             Ok(count)
         })();
@@ -276,6 +439,109 @@ pub fn staged<E: Environment>(
     }
 
     Ok(done)
+}
+
+fn steady_state<E: Environment>(
+    context: &mut E::Io,
+    client: &file_system::Client<E::Transport>,
+    fd: NodeDescriptor,
+) -> Result<Option<NodeState>> {
+    let Some(opening) = opening::<E>(context, client, fd)? else {
+        return Ok(None);
+    };
+
+    Ok(steady::<E>(context, client, &opening)?.then_some(opening.state))
+}
+
+fn attempt<E: Environment>(
+    state: &mut State<E>,
+    client: &file_system::Client<E::Transport>,
+    fd: NodeDescriptor,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<Attempt> {
+    let Some(opening) = opening::<E>(&mut state.context, client, fd)? else {
+        return Ok(Attempt::Exchange);
+    };
+    // Поколение живого узла только растёт, поэтому несовпадение значит устаревшее содержимое.
+    let generation = opening.state.generation;
+    let held = match &state.content {
+        Some(held) if held.fd != fd => return Ok(Attempt::Exchange),
+        Some(held) if held.generation == generation => held,
+        None if generation == 0
+            || opening.state.size == 0
+            || state.asked == Asked::Generation(generation) =>
+        {
+            return Ok(Attempt::Exchange);
+        }
+        None if state.asked == Asked::AtOpen => {
+            state.asked = Asked::Generation(generation);
+            return Ok(Attempt::Exchange);
+        }
+        Some(_) | None => return Ok(Attempt::Stale(generation)),
+    };
+
+    let left = opening.state.size.saturating_sub(offset);
+    let count = usize::try_from(left).unwrap_or(usize::MAX).min(dst.len());
+    // Размер за отображением бывает у рваного размера, и чтение уходит в обмен.
+    let start = usize::try_from(offset).ok().filter(|start| {
+        start
+            .checked_add(count)
+            .is_some_and(|end| end <= held.region.size())
+    });
+    let (Some(start), Some(target)) = (start, dst.get_mut(..count)) else {
+        return Ok(Attempt::Exchange);
+    };
+    if held.region.read_at(start, target).is_err() {
+        return Ok(Attempt::Exchange);
+    }
+
+    Ok(if steady::<E>(&mut state.context, client, &opening)? {
+        Attempt::Done(count)
+    } else {
+        Attempt::Exchange
+    })
+}
+
+fn opening<E: Environment>(
+    context: &mut E::Io,
+    client: &file_system::Client<E::Transport>,
+    fd: NodeDescriptor,
+) -> Result<Option<Opening>> {
+    let word = |field| node_slot::word(fd.slot(), field);
+    let (Some(seq_word), Some(size_word), Some(generation_word)) =
+        (word(SEQ), word(SIZE), word(GENERATION))
+    else {
+        return Ok(None);
+    };
+    // Нулевой seq у неопубликованного слота, нечётный у открытой скобки сервера.
+    let seq = context.load_slot_word(client, seq_word)?;
+    let Some(seq) = seq.filter(|seq| *seq != 0 && seq.is_multiple_of(2)) else {
+        return Ok(None);
+    };
+    fence(Ordering::Acquire);
+    let size = context.load_slot_word(client, size_word)?;
+    let generation = context.load_slot_word(client, generation_word)?;
+    let (Some(size), Some(generation)) = (size, generation) else {
+        return Ok(None);
+    };
+
+    Ok(Some(Opening {
+        seq_word,
+        seq,
+        state: NodeState { size, generation },
+    }))
+}
+
+fn steady<E: Environment>(
+    context: &mut E::Io,
+    client: &file_system::Client<E::Transport>,
+    opening: &Opening,
+) -> Result<bool> {
+    fence(Ordering::Acquire);
+    let end = context.load_slot_word(client, opening.seq_word)?;
+
+    Ok(end == Some(opening.seq))
 }
 
 fn exchange<E: Environment>(

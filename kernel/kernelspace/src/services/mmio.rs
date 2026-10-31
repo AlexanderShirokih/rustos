@@ -34,6 +34,10 @@ impl MmioServiceImpl {
         }
     }
 
+    pub(crate) fn memory_mapper(&self) -> &'static (dyn MemoryMapper + Send + Sync) {
+        self.memory_mapper
+    }
+
     pub(crate) fn map_cached(
         &self,
         region: &MemoryRegion,

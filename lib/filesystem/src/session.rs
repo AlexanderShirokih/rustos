@@ -6,11 +6,9 @@ use alloc::{
 };
 use core::num::NonZeroU16;
 
-use filesystem_abi::{AccessMode, FileSystemError, NodeDescriptor};
+use filesystem_abi::{AccessMode, FileSystemError, NodeDescriptor, node_slot::NODE_SLOT_COUNT};
 
 use crate::node::NodeId;
-
-const OPEN_NODE_LIMIT: usize = 64;
 
 /// Ключ клиента в таблице сессий. Значение назначает сервер при выдаче
 /// клиенту capability его сессии.
@@ -100,7 +98,7 @@ impl<A> Session<A> {
                 .ok_or(FileSystemError::TooManyOpenFiles)?;
             return Ok(descriptor.occupy(index, open_node));
         }
-        if self.open_nodes.len() >= OPEN_NODE_LIMIT {
+        if self.open_nodes.len() >= NODE_SLOT_COUNT {
             return Err(FileSystemError::TooManyOpenFiles);
         }
         self.open_nodes.push(DescriptorSlot::fresh());
@@ -200,7 +198,7 @@ impl<A> Default for SessionTable<A> {
 mod tests {
     use filesystem_abi::{AccessMode, FileSystemError, NodeDescriptor};
 
-    use super::{ClientId, OPEN_NODE_LIMIT, OpenNode, Session, SessionTable};
+    use super::{ClientId, NODE_SLOT_COUNT, OpenNode, Session, SessionTable};
     use crate::node::NodeId;
 
     const ALICE: ClientId = ClientId::from_raw(1);
@@ -321,7 +319,7 @@ mod tests {
         let mut sessions = table();
         let session = sessions.open(ALICE).expect("open");
         let first = session.open(open_node(7)).expect("open within the limit");
-        for _ in 1..OPEN_NODE_LIMIT {
+        for _ in 1..NODE_SLOT_COUNT {
             session.open(open_node(7)).expect("open within the limit");
         }
         assert_eq!(

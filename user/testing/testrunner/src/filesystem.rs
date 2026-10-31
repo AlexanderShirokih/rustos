@@ -5,7 +5,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use filesystem_abi::{
     APPEND_OFFSET, AccessMode, DirCursor, DirEntry, FILE_SYSTEM_OPEN_ROOT_TIMEOUT, FileSystemError,
     NAME_MAX, NodeDescriptor, NodeKind, OpenFlags, Opened, Path, file_system, file_system_mount,
-    namespace,
+    namespace, node_slot,
 };
 use filesystem_client::{Failure, FileSystem};
 use ipc::{
@@ -15,12 +15,16 @@ use ipc::{
     },
 };
 use kernel_objects::{
-    Delivery, Mapping, MemoryRegion, OwnedHandle, Port, Resource, Session, SessionTransport, Signal,
+    Delivery, IssuedHandle, Mapping, MemoryRegion, OwnedHandle, Port, Resource, Session,
+    SessionTransport, Signal,
 };
+use log_abi::WordLoad;
 use rootkeeper::relay::{ComponentNames, LogSources};
-use runtime::{PortTransport, Timeout, UserMemFlags, port_send, spawn_owned};
+use runtime::{
+    Instant, PortTransport, Timeout, UserMemFlags, port_send, spawn_owned, thread_yield,
+};
 use spin::Once;
-use syscall::Rights;
+use syscall::{Rights, SyscallError};
 use userland::USERLAND_PAGE_SIZE;
 use userland_image::ExportIndex;
 
@@ -33,6 +37,8 @@ use crate::{
 };
 
 pub(crate) const FILE_SYSTEM_REPLY_TIMEOUT: Timeout = Timeout::from_secs(2);
+
+type OpenReply = Opened<IssuedHandle<syscall::kind::MemoryRegion>>;
 
 const NAMESPACE_REPLY_TIMEOUT: Timeout = Timeout::from_secs(5);
 const MOUNT_END_TIMEOUT: Timeout = Timeout::from_secs(5);
@@ -106,6 +112,7 @@ const UNANSWERED_PATH: &str = "/unanswered";
 pub(crate) const LEAK_ROUNDS: usize = syscall::HANDLE_TABLE_CAPACITY as usize + 128;
 
 const REAP_SESSIONS: usize = 40;
+const REAPED_WRITE_TIMEOUT: Timeout = Timeout::from_secs(3);
 
 struct Namespace {
     importer: Importer,
@@ -307,6 +314,74 @@ impl Channel for Tampered {
     }
 }
 
+struct SlotObserver {
+    client: file_system::Client<SessionTransport>,
+    responses: Mapping,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ObservedSlot {
+    seq: u64,
+    size: u64,
+    generation: u64,
+}
+
+impl SlotObserver {
+    fn start(client: file_system::Client<SessionTransport>) -> Self {
+        let exchange = client.start_io().wait().expect("exchange granted");
+        let responses = Mapping::full(
+            MemoryRegion::from(exchange.responses),
+            UserMemFlags::ReadOnly,
+        )
+        .expect("response page mapping");
+
+        Self { client, responses }
+    }
+
+    fn open(&self, text: &str, mode: AccessMode, flags: OpenFlags) -> OpenReply {
+        open(&self.client, text, mode, flags)
+    }
+
+    fn slot(&self, fd: NodeDescriptor) -> ObservedSlot {
+        let words = self.responses.load_words();
+        let field = |field| {
+            node_slot::word(fd.slot(), field)
+                .and_then(|index| words.load(index))
+                .expect("slot word")
+        };
+
+        ObservedSlot {
+            seq: field(node_slot::SEQ),
+            size: field(node_slot::SIZE),
+            generation: field(node_slot::GENERATION),
+        }
+    }
+}
+
+impl ObservedSlot {
+    fn published(self) -> bool {
+        self.seq != 0 && self.seq.is_multiple_of(2)
+    }
+
+    fn of(client: &IoClient, fd: NodeDescriptor) -> Self {
+        let field = |field| {
+            node_slot::word(fd.slot(), field)
+                .and_then(|index| client.slot_word(index).expect("slot word load"))
+                .expect("slot word")
+        };
+
+        Self {
+            seq: field(node_slot::SEQ),
+            size: field(node_slot::SIZE),
+            generation: field(node_slot::GENERATION),
+        }
+    }
+}
+
+fn revoked(region: &MemoryRegion) -> bool {
+    region.inspect().err() == Some(kernel_objects::Error::Syscall(SyscallError::Revoked))
+}
+
 fn connect_tampered(client: IoClient, tamper: Tamper) -> file_system::Client<Tampered> {
     file_system::Client::new(Tampered {
         port: client.into_channel(),
@@ -329,15 +404,15 @@ pub(crate) fn open(
     text: &str,
     mode: AccessMode,
     flags: OpenFlags,
-) -> Opened {
+) -> OpenReply {
     client.open(text, mode, flags).wait().expect("open ok")
 }
 
-fn close(client: &file_system::Client<SessionTransport>, opened: &Opened) {
+fn close(client: &file_system::Client<SessionTransport>, opened: &OpenReply) {
     client.close(opened.fd).wait().expect("close ok");
 }
 
-pub(crate) fn write_all(client: &IoClient, opened: &Opened, offset: u64, payload: &[u8]) -> u32 {
+pub(crate) fn write_all(client: &IoClient, opened: &OpenReply, offset: u64, payload: &[u8]) -> u32 {
     let written = client.write(opened.fd, offset, payload).expect("write ok");
     written.count
 }
@@ -412,8 +487,8 @@ fn filesystem_creates_and_writes_a_file() {
         )
         .wait();
     test_harness::check_eq!(
-        again,
-        Err(CallError::Remote(FileSystemError::AlreadyExists))
+        again.err(),
+        Some(CallError::Remote(FileSystemError::AlreadyExists))
     );
 }
 
@@ -576,7 +651,10 @@ fn filesystem_unlinks_a_file() {
     let reopened = client
         .open("/removed", AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(reopened, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        reopened.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
     let again = client.unlink("/removed", NodeKind::File).wait();
     test_harness::check_eq!(again, Err(CallError::Remote(FileSystemError::NotFound)));
 }
@@ -597,8 +675,8 @@ fn filesystem_rejects_write_through_a_read_only_descriptor() {
         .open("/read-only", AccessMode::Read, OpenFlags::TRUNCATE)
         .wait();
     test_harness::check_eq!(
-        truncated,
-        Err(CallError::Remote(FileSystemError::WrongMode))
+        truncated.err(),
+        Some(CallError::Remote(FileSystemError::WrongMode))
     );
 }
 
@@ -730,7 +808,10 @@ fn namespace_grafts_the_session_it_is_handed() {
     let absent = connect(image_session())
         .open(GRAFT_ENTRY, AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(absent, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        absent.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 }
 
 #[test_harness::test]
@@ -1094,11 +1175,17 @@ fn filesystem_mounts_hold_separate_trees() {
     let absent = image
         .open("/only-in-ram", AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(absent, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        absent.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
     let foreign = ram
         .open(IMAGE_FILE, AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(foreign, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        foreign.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 }
 
 #[test_harness::test]
@@ -1215,6 +1302,20 @@ fn filesystem_ramfs_accepts_a_client_region_without_copying() {
     write_all(&reader, &opened, 0, b"server");
     test_harness::check_eq!(mapped_head(&mapped, 6), b"server");
 
+    let backed = open(
+        &reader,
+        "/client-region",
+        AccessMode::Read,
+        OpenFlags::CONTENT,
+    );
+    test_harness::check!(backed.content.is_none());
+
+    let observer = SlotObserver::start(ram_session().client());
+    let watched = observer.open("/client-region", AccessMode::Read, OpenFlags::NONE);
+    let slot = observer.slot(watched.fd);
+    test_harness::check!(slot.published());
+    test_harness::check_eq!((slot.size, slot.generation), (6, 0));
+
     let shared = MemoryRegion::from(
         reader
             .backing_memory(opened.fd)
@@ -1284,20 +1385,26 @@ fn filesystem_refuses_to_change_the_image() {
     let writable = client
         .open(IMAGE_FILE, AccessMode::ReadWrite, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(writable, Err(CallError::Remote(FileSystemError::ReadOnly)));
+    test_harness::check_eq!(
+        writable.err(),
+        Some(CallError::Remote(FileSystemError::ReadOnly))
+    );
 
     let truncated = client
         .open(IMAGE_FILE, AccessMode::Read, OpenFlags::TRUNCATE)
         .wait();
     test_harness::check_eq!(
-        truncated,
-        Err(CallError::Remote(FileSystemError::WrongMode))
+        truncated.err(),
+        Some(CallError::Remote(FileSystemError::WrongMode))
     );
 
     let created = client
         .open("/fresh", AccessMode::Write, OpenFlags::CREATE)
         .wait();
-    test_harness::check_eq!(created, Err(CallError::Remote(FileSystemError::ReadOnly)));
+    test_harness::check_eq!(
+        created.err(),
+        Some(CallError::Remote(FileSystemError::ReadOnly))
+    );
 
     let removed = client.unlink(IMAGE_FILE, NodeKind::File).wait();
     test_harness::check_eq!(removed, Err(CallError::Remote(FileSystemError::ReadOnly)));
@@ -1498,6 +1605,9 @@ fn filesystem_does_not_pin_a_backing_for_a_call_without_a_reply_channel() {
     let opened = open(&client, BACKED, AccessMode::ReadWrite, OpenFlags::CREATE);
     write_all(&client, &opened, 0, b"body");
 
+    let observer = SlotObserver::start(ram_session().client());
+    let watched = observer.open(BACKED, AccessMode::Read, OpenFlags::NONE);
+
     let second = connect(ram_session());
     let reopened = open(&second, BACKED, AccessMode::ReadWrite, OpenFlags::NONE);
     let without_reply = connect_without_reply(second);
@@ -1507,6 +1617,14 @@ fn filesystem_does_not_pin_a_backing_for_a_call_without_a_reply_channel() {
         .write(opened.fd, USERLAND_PAGE_SIZE, b"x")
         .expect("a call without a reply channel does not pin");
     test_harness::check_eq!(grown.count, 1);
+    let unpinned = observer.slot(watched.fd);
+    test_harness::check!(unpinned.published());
+    test_harness::check!(unpinned.generation != 0);
+    let content = client
+        .take_content(opened.fd)
+        .wait()
+        .expect("content of an unpinned file");
+    test_harness::check_eq!(content.generation, unpinned.generation);
 
     let backing = MemoryRegion::from(
         client
@@ -1514,9 +1632,15 @@ fn filesystem_does_not_pin_a_backing_for_a_call_without_a_reply_channel() {
             .wait()
             .expect("backing granted"),
     );
+    // Ответ `backing_memory` уходит до закрепления, и следующий вызов сессии застаёт слот
+    // опубликованным после него.
+    client.stat(opened.fd).wait().expect("stat ok");
+    let pinned = observer.slot(watched.fd);
+    test_harness::check!(pinned.published());
+    test_harness::check_eq!((pinned.size, pinned.generation), (unpinned.size, 0));
     let capacity = backing.inspect().expect("inspect backing").size_bytes;
-    let pinned = client.write(opened.fd, capacity, b"y");
-    test_harness::check_eq!(pinned, Err(CallError::Remote(FileSystemError::NoSpace)));
+    let refused = client.write(opened.fd, capacity, b"y");
+    test_harness::check_eq!(refused, Err(CallError::Remote(FileSystemError::NoSpace)));
 
     let growing = open(
         &client,
@@ -1550,8 +1674,20 @@ fn run_client_fixture() {
 
 #[test_harness::test]
 fn filesystem_reaps_the_session_of_a_terminated_client() {
+    let observer = SlotObserver::start(ram_session().client());
+    let watched = observer.open("/fixture", AccessMode::Read, OpenFlags::CREATE);
     for _ in 0..REAP_SESSIONS {
         run_client_fixture();
+
+        // Фикстура уходит с незавершённой записью. Её скобку закрывает уборка сессии, которая
+        // идёт асинхронно.
+        let start = Instant::now();
+        let mut slot = observer.slot(watched.fd);
+        while !slot.published() && Instant::now().since(start).raw() < REAPED_WRITE_TIMEOUT.raw() {
+            thread_yield();
+            slot = observer.slot(watched.fd);
+        }
+        test_harness::check!(slot.published());
     }
 }
 
@@ -1620,6 +1756,391 @@ fn filesystem_windows_alias_the_file_for_read_and_write() {
         .expect("finish direct read");
     test_harness::check_eq!(&from_window, b"live");
     close(&client, &opened);
+}
+
+#[test_harness::test]
+fn filesystem_brackets_a_window_write_in_the_slots_of_the_readers() {
+    use filesystem_abi::IoPhase;
+    use filesystem_client::SharedRegion as _;
+    const BRACKETED: &str = "/bracketed-write";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, BRACKETED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"seed");
+    let reader = SlotObserver::start(ram_session().client());
+    let read = reader.open(BRACKETED, AccessMode::Read, OpenFlags::NONE);
+    let before = reader.slot(read.fd);
+    test_harness::check!(before.published());
+    test_harness::check_eq!(before.size, 4);
+    test_harness::check!(before.generation != 0);
+
+    let late = SlotObserver::start(ram_session().client());
+    let mut during = None;
+    writer
+        .with_window(IoPhase::Write, written.fd, 0, 8, |region, start, count| {
+            region.write_at(start, b"brackets")?;
+            let late_read = late.open(BRACKETED, AccessMode::Read, OpenFlags::NONE);
+            let late_slot = late.slot(late_read.fd);
+            during = Some((reader.slot(read.fd), late_read, late_slot));
+            Ok(count as u32)
+        })
+        .expect("commit window write");
+    let (reader_during, late_read, late_during) = during.expect("window copy ran");
+    test_harness::check!(!reader_during.seq.is_multiple_of(2));
+    test_harness::check!(!late_during.seq.is_multiple_of(2));
+
+    let after = reader.slot(read.fd);
+    test_harness::check!(after.published());
+    test_harness::check!(after.seq > reader_during.seq);
+    test_harness::check_eq!(after.size, 8);
+    test_harness::check_eq!(late.slot(late_read.fd), after);
+
+    writer
+        .write(written.fd, USERLAND_PAGE_SIZE, b"x")
+        .expect("write past the capacity");
+    let grown = reader.slot(read.fd);
+    test_harness::check!(grown.published());
+    test_harness::check_eq!(grown.size, USERLAND_PAGE_SIZE + 1);
+    test_harness::check!(grown.generation != 0 && grown.generation != after.generation);
+}
+
+#[test_harness::test]
+fn filesystem_brackets_a_resize_and_a_truncating_open() {
+    const RESIZED: &str = "/bracketed-resize";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, RESIZED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"contents");
+    let reader = SlotObserver::start(ram_session().client());
+    let read = reader.open(RESIZED, AccessMode::Read, OpenFlags::NONE);
+    let before = reader.slot(read.fd);
+    test_harness::check!(before.published());
+    test_harness::check_eq!(before.size, 8);
+
+    writer.set_size(written.fd, 3).wait().expect("cut");
+    let cut = reader.slot(read.fd);
+    test_harness::check!(cut.published() && cut.seq > before.seq);
+    test_harness::check_eq!(cut.size, 3);
+
+    let truncated = open(&writer, RESIZED, AccessMode::ReadWrite, OpenFlags::TRUNCATE);
+    let emptied = reader.slot(read.fd);
+    test_harness::check!(emptied.published() && emptied.seq > cut.seq);
+    test_harness::check_eq!(emptied.size, 0);
+    close(&writer, &truncated);
+}
+
+#[test_harness::test]
+fn filesystem_publishes_the_backend_state_after_an_aborted_growth() {
+    use filesystem_abi::IoPhase;
+    const ABORTED: &str = "/aborted-growth";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, ABORTED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"seed");
+    let reader = SlotObserver::start(ram_session().client());
+    let read = reader.open(ABORTED, AccessMode::Read, OpenFlags::NONE);
+    let before = reader.slot(read.fd);
+
+    // Окно за ёмкостью файла заменяет хранилище до Ready, и Abort не возвращает прежнее.
+    let aborted = writer.with_window(
+        IoPhase::Write,
+        written.fd,
+        USERLAND_PAGE_SIZE,
+        4,
+        |_, _, _| Err(FileSystemError::NotSupported),
+    );
+    test_harness::check_eq!(
+        aborted.err(),
+        Some(CallError::Remote(FileSystemError::NotSupported))
+    );
+
+    let after = reader.slot(read.fd);
+    test_harness::check!(after.published() && after.seq > before.seq);
+    test_harness::check_eq!(after.size, before.size);
+    test_harness::check!(after.generation != 0 && after.generation != before.generation);
+}
+
+#[test_harness::test]
+fn filesystem_publishes_an_own_write_in_the_slot_of_its_session() {
+    const OWN: &str = "/own-write";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, OWN, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"own");
+    let first = ObservedSlot::of(&writer, written.fd);
+    test_harness::check!(first.published());
+    test_harness::check_eq!(first.size, 3);
+
+    write_all(&writer, &written, 3, b" write");
+    let second = ObservedSlot::of(&writer, written.fd);
+    test_harness::check!(second.published() && second.seq > first.seq);
+    test_harness::check_eq!(second.size, 9);
+}
+
+#[test_harness::test]
+fn filesystem_hands_out_the_content_of_a_readable_file() {
+    const SHARED: &str = "/content-shared";
+    const EMPTY: &str = "/content-empty";
+    const DIRECTORY: &str = "/content-directory";
+
+    let client = connect(ram_session());
+    let written = open(&client, SHARED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&client, &written, 0, b"payload");
+    close(
+        &client,
+        &open(&client, EMPTY, AccessMode::ReadWrite, OpenFlags::CREATE),
+    );
+    close(
+        &client,
+        &open(
+            &client,
+            DIRECTORY,
+            AccessMode::Read,
+            OpenFlags::CREATE | OpenFlags::DIRECTORY,
+        ),
+    );
+
+    let mut opened = open(&client, SHARED, AccessMode::ReadWrite, OpenFlags::CONTENT);
+    let content = opened.content.take().expect("content of a readable file");
+    test_harness::check!(content.generation != 0);
+    let region = MemoryRegion::from(content.region);
+    test_harness::check!(
+        region
+            .duplicate(Rights::READ | Rights::TRANSFER, None)
+            .is_err()
+    );
+    test_harness::check!(Mapping::full(&region, UserMemFlags::ReadWrite).is_err());
+    let mapped = Mapping::full(&region, UserMemFlags::ReadOnly).expect("read-only content");
+    test_harness::check_eq!(mapped_head(&mapped, 7), b"payload");
+    drop(mapped);
+    let grown = client
+        .write(opened.fd, USERLAND_PAGE_SIZE, b"x")
+        .expect("content does not pin the capacity");
+    test_harness::check_eq!(grown.count, 1);
+    // Запрос, принятый до замены хранилища, её не подтверждает.
+    test_harness::check!(!revoked(&region));
+    client.stat(opened.fd).wait().expect("stat");
+    test_harness::check!(revoked(&region));
+
+    for (text, mode, flags, refusal) in [
+        (SHARED, AccessMode::ReadWrite, OpenFlags::NONE, None),
+        (
+            SHARED,
+            AccessMode::Write,
+            OpenFlags::CONTENT,
+            Some(FileSystemError::WrongMode),
+        ),
+        (
+            EMPTY,
+            AccessMode::Read,
+            OpenFlags::CONTENT,
+            Some(FileSystemError::NotSupported),
+        ),
+        (
+            DIRECTORY,
+            AccessMode::Read,
+            OpenFlags::CONTENT | OpenFlags::DIRECTORY,
+            Some(FileSystemError::IsADirectory),
+        ),
+    ] {
+        let without = open(&client, text, mode, flags);
+        test_harness::check!(without.content.is_none());
+        if let Some(refusal) = refusal {
+            test_harness::check_eq!(
+                client.take_content(without.fd).wait().err(),
+                Some(CallError::Remote(refusal))
+            );
+        }
+        close(&client, &without);
+        test_harness::check_eq!(
+            client.take_content(without.fd).wait().err(),
+            Some(CallError::Remote(FileSystemError::BadDescriptor))
+        );
+    }
+    let image = connect(image_session());
+    let from_image = open(&image, IMAGE_FILE, AccessMode::Read, OpenFlags::CONTENT);
+    test_harness::check!(from_image.content.is_none());
+    test_harness::check_eq!(
+        image.take_content(from_image.fd).wait().err(),
+        Some(CallError::Remote(FileSystemError::NotSupported))
+    );
+}
+
+#[test_harness::test]
+fn filesystem_retires_a_grown_store_until_its_holders_ask_again() {
+    const RETIRED: &str = "/content-retired";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, RETIRED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"first");
+    // Обмен устанавливается до роста, потому что `start_io` тоже подтверждает отставку.
+    let holder = |client: &IoClient| {
+        let mut opened = open(client, RETIRED, AccessMode::Read, OpenFlags::CONTENT);
+        let content = opened.content.take().expect("content");
+        let mut head = [0; 5];
+        client
+            .read(opened.fd, 0, &mut head)
+            .expect("read through the exchange");
+        (
+            opened,
+            content.generation,
+            MemoryRegion::from(content.region),
+        )
+    };
+    let first = connect(ram_session());
+    let (first_opened, first_generation, first_region) = holder(&first);
+    let second = connect(ram_session());
+    let (second_opened, _, second_region) = holder(&second);
+
+    writer
+        .write(written.fd, USERLAND_PAGE_SIZE, b"x")
+        .expect("growth past the capacity");
+    writer
+        .stat(written.fd)
+        .wait()
+        .expect("stat of a session without content");
+    test_harness::check!(!revoked(&first_region) && !revoked(&second_region));
+
+    let mut head = [0; 5];
+    first
+        .read(first_opened.fd, 0, &mut head)
+        .expect("ring record of the first holder");
+    test_harness::check!(!revoked(&first_region) && !revoked(&second_region));
+
+    second.stat(second_opened.fd).wait().expect("stat");
+    test_harness::check!(revoked(&first_region) && revoked(&second_region));
+
+    let renewed = first
+        .take_content(first_opened.fd)
+        .wait()
+        .expect("content of the grown store");
+    test_harness::check!(renewed.generation != 0 && renewed.generation != first_generation);
+}
+
+#[test_harness::test]
+fn filesystem_closes_the_store_of_a_closed_or_departed_holder() {
+    const DEPARTED: &str = "/content-departed";
+    const UNLINKED: &str = "/content-unlinked";
+
+    let writer = connect(ram_session());
+    let written = open(&writer, DEPARTED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &written, 0, b"first");
+
+    let closer = connect(ram_session());
+    let mut dropped = open(&closer, DEPARTED, AccessMode::Read, OpenFlags::CONTENT);
+    let closed_region = MemoryRegion::from(dropped.content.take().expect("content").region);
+    close(&closer, &dropped);
+    writer
+        .write(written.fd, USERLAND_PAGE_SIZE, b"x")
+        .expect("first growth");
+    test_harness::check!(revoked(&closed_region));
+
+    let leaving = connect(ram_session());
+    let mut held = open(&leaving, DEPARTED, AccessMode::Read, OpenFlags::CONTENT);
+    let held_region = MemoryRegion::from(held.content.take().expect("content").region);
+    writer
+        .write(written.fd, 2 * USERLAND_PAGE_SIZE, b"x")
+        .expect("second growth");
+    test_harness::check!(!revoked(&held_region));
+
+    drop(leaving);
+    // Уход сессии и кадры писателя сервер принимает в любом порядке.
+    let start = Instant::now();
+    while !revoked(&held_region) && Instant::now().since(start).raw() < REAPED_WRITE_TIMEOUT.raw() {
+        writer.stat(written.fd).wait().expect("stat");
+        thread_yield();
+    }
+    test_harness::check!(revoked(&held_region));
+
+    // Закрытие последнего дескриптора снятого узла снимает держание раньше освобождения
+    // хранилища, и корень закрывается без отставки.
+    let unlinked = open(&writer, UNLINKED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&writer, &unlinked, 0, b"last");
+    let last = connect(ram_session());
+    let mut kept = open(&last, UNLINKED, AccessMode::Read, OpenFlags::CONTENT);
+    let kept_region = MemoryRegion::from(kept.content.take().expect("content").region);
+    close(&writer, &unlinked);
+    writer
+        .unlink(UNLINKED, NodeKind::File)
+        .wait()
+        .expect("unlink of a held file");
+    test_harness::check!(!revoked(&kept_region));
+    close(&last, &kept);
+    test_harness::check!(revoked(&kept_region));
+}
+
+#[test_harness::test]
+fn filesystem_refuses_the_content_of_a_pinned_file_and_keeps_the_issued_one() {
+    const PINNED: &str = "/content-pinned";
+
+    let owner = connect(ram_session());
+    let written = open(&owner, PINNED, AccessMode::ReadWrite, OpenFlags::CREATE);
+    write_all(&owner, &written, 0, b"body");
+    let reader = connect(ram_session());
+    let mut read = open(&reader, PINNED, AccessMode::Read, OpenFlags::CONTENT);
+    let region = MemoryRegion::from(read.content.take().expect("content").region);
+
+    let _backing = MemoryRegion::from(
+        owner
+            .backing_memory(written.fd)
+            .wait()
+            .expect("backing granted"),
+    );
+
+    test_harness::check_eq!(
+        reader.take_content(read.fd).wait().err(),
+        Some(CallError::Remote(FileSystemError::NotSupported))
+    );
+    test_harness::check!(!revoked(&region));
+}
+
+#[test_harness::test]
+fn filesystem_publishes_slots_of_readable_files_only() {
+    const EMPTY: &str = "/slot-empty";
+    const DIRECTORY: &str = "/slot-directory";
+    const CLOSED: &str = "/slot-closed";
+
+    let creator = connect(ram_session());
+    close(
+        &creator,
+        &open(&creator, EMPTY, AccessMode::ReadWrite, OpenFlags::CREATE),
+    );
+    close(
+        &creator,
+        &open(
+            &creator,
+            DIRECTORY,
+            AccessMode::Read,
+            OpenFlags::CREATE | OpenFlags::DIRECTORY,
+        ),
+    );
+
+    let client = ram_session().client();
+    let early = open(&client, EMPTY, AccessMode::Read, OpenFlags::NONE);
+    let observer = SlotObserver::start(client);
+    let empty = observer.slot(early.fd);
+    test_harness::check!(empty.published());
+    test_harness::check_eq!((empty.size, empty.generation), (0, 0));
+
+    let write_only = observer.open(EMPTY, AccessMode::Write, OpenFlags::NONE);
+    test_harness::check_eq!(observer.slot(write_only.fd).seq, 0);
+    let directory = observer.open(DIRECTORY, AccessMode::Read, OpenFlags::DIRECTORY);
+    test_harness::check_eq!(observer.slot(directory.fd).seq, 0);
+
+    close(&observer.client, &early);
+    test_harness::check_eq!(observer.slot(early.fd), ObservedSlot::default());
+
+    write_all(
+        &creator,
+        &open(&creator, CLOSED, AccessMode::ReadWrite, OpenFlags::CREATE),
+        0,
+        b"body",
+    );
+    let closed = observer.open(CLOSED, AccessMode::Read, OpenFlags::NONE);
+    let before = observer.slot(closed.fd);
+    test_harness::check!(before.published() && before.size == 4 && before.generation != 0);
+    close(&observer.client, &closed);
+    test_harness::check_eq!(observer.slot(closed.fd), ObservedSlot::default());
 }
 
 #[test_harness::test]
@@ -1787,6 +2308,73 @@ fn filesystem_node_maps_new_regions_after_facade_is_dropped() {
     let mut bytes = [0; 4];
     test_harness::check_eq!(node.read(&mut bytes).expect("read grown file"), 4);
     test_harness::check_eq!(&bytes, b"tail");
+}
+
+#[test_harness::test]
+fn filesystem_node_reads_while_another_session_holds_a_read_window() {
+    use filesystem_abi::IoPhase;
+    const HELD: &str = "/held-window";
+
+    let writer = connect(ram_session());
+    let written = open(
+        &writer,
+        HELD,
+        AccessMode::ReadWrite,
+        OpenFlags::CREATE | OpenFlags::TRUNCATE,
+    );
+    write_all(&writer, &written, 0, b"held bytes");
+    let mut filesystem = FileSystem::new(Session::from_handle(root_view()));
+    let mut node = filesystem
+        .open(
+            Path::new("/tmp/held-window").expect("path"),
+            AccessMode::Read,
+            OpenFlags::NONE,
+        )
+        .expect("open");
+    let holder = connect(ram_session());
+    let held = open(&holder, HELD, AccessMode::Read, OpenFlags::NONE);
+
+    // Окно Read держит замок узла, и чтение через сервер ждало бы его до срока окна.
+    let mut direct = [0; 10];
+    let mut count = 0;
+    let window = holder.with_window(IoPhase::Read, held.fd, 0, 10, |_, _, len| {
+        count = node.read(&mut direct).expect("read beside the window");
+        Ok(len as u32)
+    });
+
+    test_harness::check!(window.is_ok());
+    test_harness::check_eq!(count, 10);
+    test_harness::check_eq!(&direct, b"held bytes");
+}
+
+#[test_harness::test]
+fn filesystem_node_reads_a_file_grown_by_another_session() {
+    let mut growing = FileSystem::new(Session::from_handle(root_view()));
+    let mut reading = FileSystem::new(Session::from_handle(root_view()));
+    let grown = Path::new("/tmp/grown-elsewhere").expect("path");
+    let mut writer = growing
+        .open(
+            grown,
+            AccessMode::ReadWrite,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        )
+        .expect("open writer");
+    test_harness::check_eq!(writer.write(b"head").expect("first write"), 4);
+    let mut reader = reading
+        .open(grown, AccessMode::Read, OpenFlags::NONE)
+        .expect("open reader");
+    let mut bytes = [0; 4];
+    test_harness::check_eq!(reader.read(&mut bytes).expect("read before growth"), 4);
+
+    writer.seek(USERLAND_PAGE_SIZE);
+    test_harness::check_eq!(writer.write(b"tail").expect("growth past the capacity"), 4);
+    reader.seek(0);
+    test_harness::check_eq!(reader.read(&mut bytes).expect("read of the old range"), 4);
+    test_harness::check_eq!(&bytes, b"head");
+    reader.seek(USERLAND_PAGE_SIZE);
+    test_harness::check_eq!(reader.read(&mut bytes).expect("read of the new range"), 4);
+    test_harness::check_eq!(&bytes, b"tail");
+    test_harness::check_eq!(reader.read(&mut bytes).expect("end of file"), 0);
 }
 
 #[test_harness::test]

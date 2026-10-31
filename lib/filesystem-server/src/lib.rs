@@ -10,6 +10,7 @@ mod io;
 mod server;
 mod service;
 mod session;
+mod slots;
 mod store;
 mod volume;
 

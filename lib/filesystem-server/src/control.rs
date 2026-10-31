@@ -4,16 +4,17 @@ use alloc::rc::Rc;
 
 use filesystem::NodeId;
 use filesystem_abi::{
-    AccessMode, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened, PATH_MAX,
-    file_system,
+    AccessMode, Content, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened,
+    PATH_MAX, file_system,
 };
 use ipc::{IntoWireValue, ServiceOwner};
-use kernel_objects::{Delivery, IssuedHandle, kind};
+use kernel_objects::{Delivery, IssuedHandle, MemoryRegion, kind};
 
 use crate::{
     io::{Exchange, Lease},
     server::Shared,
     service::{Serving, client_of, scoped},
+    slots::Bracket,
 };
 
 type Debt = IssuedHandle<kind::Reply>;
@@ -61,6 +62,32 @@ impl Control {
                 Err(error) => Err(error),
             }
         })
+    }
+
+    async fn opened(
+        &self,
+        delivery: &Delivery,
+        path: &str,
+        mode: AccessMode,
+        flags: OpenFlags,
+    ) -> Result<Opened<MemoryRegion>, FileSystemError> {
+        if !flags.contains(OpenFlags::TRUNCATE) {
+            return self.serve(|service| service.open(delivery, path, mode, flags));
+        }
+
+        loop {
+            let Some(node) = self.path_node(delivery, path)? else {
+                return self.serve(|service| service.open(delivery, path, mode, flags));
+            };
+
+            let lease = Lease::node(self.shared.clone(), self.volume, node)?;
+            let _locked = lease.lock.lock().await;
+
+            if self.path_node(delivery, path)? == Some(node) {
+                let _bracket = Bracket::open(&self.shared, self.volume, node)?;
+                return self.serve(|service| service.open(delivery, path, mode, flags));
+            }
+        }
     }
 
     fn exchange<T>(
@@ -128,23 +155,8 @@ impl file_system::Service<Delivery> for Control {
         path: &str,
         mode: AccessMode,
         flags: OpenFlags,
-    ) -> Result<Opened, FileSystemError> {
-        if !flags.contains(OpenFlags::TRUNCATE) {
-            return self.serve(|service| service.open(delivery, path, mode, flags));
-        }
-
-        loop {
-            let Some(node) = self.path_node(delivery, path)? else {
-                return self.serve(|service| service.open(delivery, path, mode, flags));
-            };
-
-            let lease = Lease::node(self.shared.clone(), self.volume, node)?;
-            let _locked = lease.lock.lock().await;
-
-            if self.path_node(delivery, path)? == Some(node) {
-                return self.serve(|service| service.open(delivery, path, mode, flags));
-            }
-        }
+    ) -> impl IntoWireValue<Delivery, Read = Result<Opened, FileSystemError>> {
+        self.opened(delivery, path, mode, flags).await
     }
 
     fn close(&self, delivery: &Delivery, fd: NodeDescriptor) -> Result<u32, FileSystemError> {
@@ -159,6 +171,7 @@ impl file_system::Service<Delivery> for Control {
     ) -> Result<u32, FileSystemError> {
         let lease = Lease::descriptor(self.shared.clone(), self.volume, client_of(delivery)?, fd)?;
         let _locked = lease.lock.lock().await;
+        let _bracket = Bracket::open(&self.shared, self.volume, lease.node)?;
         self.serve(|service| service.set_size(delivery, fd, size))
     }
 
@@ -195,13 +208,23 @@ impl file_system::Service<Delivery> for Control {
         fd: NodeDescriptor,
         reply: file_system::backing_memory::Reply<Debt>,
     ) {
-        let backing = async {
-            let lease =
-                Lease::descriptor(self.shared.clone(), self.volume, client_of(delivery)?, fd)?;
-            let _locked = lease.lock.lock().await;
-            self.serve(|service| service.backing_memory(delivery, fd))
-        }
-        .await;
+        let lease = client_of(delivery)
+            .and_then(|client| Lease::descriptor(self.shared.clone(), self.volume, client, fd));
+        let lease = match lease {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = reply.send(Err::<MemoryRegion, _>(error));
+                return;
+            }
+        };
+        // Ответ и `pin` идут под замком узла и внутри скобки, и закрытие скобки публикует
+        // закреплённый узел.
+        let _locked = lease.lock.lock().await;
+        let bracket = Bracket::open(&self.shared, self.volume, lease.node);
+        let backing = bracket
+            .as_ref()
+            .map_err(|&error| error)
+            .and_then(|_| self.serve(|service| service.backing_memory(delivery, fd)));
         let node = backing.as_ref().ok().map(|backing| backing.node);
 
         if reply.send(backing.map(|backing| backing.region)).is_ok()
@@ -224,5 +247,13 @@ impl file_system::Service<Delivery> for Control {
         Read = Result<ipc::wire::Session<file_system::Protocol>, FileSystemError>,
     > {
         self.serve(|service| service.open_root(delivery, path))
+    }
+
+    fn take_content(
+        &self,
+        delivery: &Delivery,
+        fd: NodeDescriptor,
+    ) -> impl IntoWireValue<Delivery, Read = Result<Content, FileSystemError>> {
+        self.serve(|service| service.take_content(delivery, fd))
     }
 }

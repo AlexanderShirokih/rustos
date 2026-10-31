@@ -144,7 +144,8 @@ mod tests {
                 next: AtomicUsize::new(0x1000),
             }));
         let region = MemoryRegion::create_virtual(fa, NonZeroUsize::new(1).unwrap(), access)
-            .expect("stub frame allocator never runs out");
+            .expect("stub frame allocator never runs out")
+            .zero(&memory::testing::PageMapper::new());
         CapabilityTarget::Memory(alloc::sync::Arc::new(region))
     }
 

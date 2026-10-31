@@ -37,6 +37,11 @@ path = "/filesystem-client-fixture"
 
 [[programs]]
 package = "testrunner"
+bin = "filesystem-reader-fixture"
+path = "/filesystem-reader-fixture"
+
+[[programs]]
+package = "testrunner"
 bin = "scope-consumer-fixture"
 path = "/scope-consumer-fixture"
 

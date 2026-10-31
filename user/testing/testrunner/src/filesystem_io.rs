@@ -46,6 +46,17 @@ impl IoClient {
         self.control.into_channel()
     }
 
+    pub(crate) fn slot_word(
+        &self,
+        index: usize,
+    ) -> Result<Option<u64>, CallError<FileSystemError>> {
+        self.state
+            .borrow_mut()
+            .context
+            .load_slot_word(&self.control, index)
+            .map_err(call_error)
+    }
+
     pub(crate) fn read(
         &self,
         fd: NodeDescriptor,

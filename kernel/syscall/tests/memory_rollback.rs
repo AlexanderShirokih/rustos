@@ -187,6 +187,44 @@ fn metered_alloc_does_not_leak_budget_on_frame_oom() {
     );
 }
 
+// Запрос сверх бюджета отвергается до записи в кадры, и процесс без бюджета не занимает CPU
+// обнулением.
+#[test]
+fn memory_create_virtual_zeroes_frames_only_within_budget() {
+    let _g = test_lock();
+    let (table, allocator, _fa) = setup();
+    let (_, stub) = runtimes();
+    let mapper = Arc::new(PageMapper::new());
+    stub.set_user_vm(mapper.clone(), allocator.clone());
+    let (resource_h, resource) = insert_metering_resource(&table);
+    let create = |pages: u64| {
+        dispatch(
+            SyscallOp::MemoryCreateVirtual,
+            [
+                resource_h,
+                pages * PAGE as u64,
+                u64::from(AccessMask::RW.bits()),
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+
+    let over_budget = create(resource.remaining_budget() + 1);
+    let zeroed_over_budget = mapper.zeroed_frames().len();
+    let within_budget = create(2);
+    stub.set_user_vm(failing_mapper(), allocator.clone());
+
+    assert_eq!(
+        over_budget,
+        Err(SyscallError::ResourceExhausted.as_return_value())
+    );
+    assert_eq!(zeroed_over_budget, 0);
+    assert!(within_budget.is_ok());
+    assert_eq!(mapper.zeroed_frames().len(), 2);
+}
+
 // Заполненная таблица отображений отвергает выделение до кадров и бюджета: при обратном
 // порядке нехватка кадров отдавала `OutOfMemory` вместо `OutOfMappings`.
 #[test]
@@ -196,8 +234,11 @@ fn memory_allocate_refuses_full_mapping_table_before_frames_and_budget() {
     let (resource_h, resource) = insert_metering_resource(&table);
     let budget_before = resource.remaining_budget();
     let size = NonZeroUsize::new(PAGE).unwrap();
-    let filler =
-        Arc::new(MemoryRegion::create_virtual(fa, NonZeroUsize::MIN, AccessMask::RW).unwrap());
+    let filler = Arc::new(
+        MemoryRegion::create_virtual(fa, NonZeroUsize::MIN, AccessMask::RW)
+            .unwrap()
+            .zero(&PageMapper::new()),
+    );
     let occupied: Vec<_> = allocator.with_lock(|alloc| {
         core::iter::from_fn(|| {
             let tag = MappingTag {
@@ -241,7 +282,8 @@ fn memory_map_rolls_back_va_and_keeps_region_frames_on_install_failure() {
             NonZeroUsize::new(1).unwrap(),
             AccessMask::RW,
         )
-        .expect("region create"),
+        .expect("region create")
+        .zero(&PageMapper::new()),
     );
     let frames_after_create = fa.outstanding();
     let region_id: HandleId = table

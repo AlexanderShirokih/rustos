@@ -29,6 +29,8 @@ const CHURNERS: usize = 1;
 
 const CALLERS_MAX: usize = 12;
 
+const BACKGROUND_PRIORITY: Priority = Priority::new(16);
+
 const RECV_TIMEOUT_MS: u64 = 500;
 const POLL_MS: u64 = 100;
 
@@ -233,7 +235,6 @@ fn mapper(arena: &Arena) -> u32 {
             break;
         }
         arena.mappings.fetch_add(1, Relaxed);
-        arena.step_done();
     }
     arena.worker_done();
     0
@@ -263,13 +264,14 @@ fn handle_churn(arena: &Arena) -> u32 {
             arena.mismatched.fetch_add(1, Relaxed);
         }
         arena.duplicates.fetch_add(1, Relaxed);
-        arena.step_done();
     }
     arena.worker_done();
     0
 }
 
 fn await_brigade(arena: &Arena, workers: u64, seed: u64) {
+    // Застой меряется шагами вызывающих и отвечающих. Картограф и оборот хэндлов
+    // работают и при застывших вызовах.
     let mut last = arena.progress.load(Acquire);
     let mut idle_polls = 0;
     while arena.finished.load(Acquire) < workers {
@@ -328,14 +330,25 @@ fn run_brigade(seed: u64, steps: u64, threads: usize) {
         let arena = Arc::clone(&arena);
         workers.push(spawn_owned(move || responder(&arena)).expect("responder thread spawns"));
     }
+    // Картограф и оборот хэндлов не блокируются и способны занять все CPU машины. Их
+    // приоритет ниже вызывающих и потоков ядра обычного приоритета, включая поток журнала.
     for _ in 0..MAPPERS {
         let arena = Arc::clone(&arena);
-        workers.push(spawn_owned(move || mapper(&arena)).expect("mapper thread spawns"));
+        workers.push(
+            Builder::new()
+                .priority(BACKGROUND_PRIORITY)
+                .spawn_owned(move || mapper(&arena))
+                .expect("mapper thread spawns"),
+        );
     }
     for _ in 0..CHURNERS {
         let arena = Arc::clone(&arena);
-        workers
-            .push(spawn_owned(move || handle_churn(&arena)).expect("handle churn thread spawns"));
+        workers.push(
+            Builder::new()
+                .priority(BACKGROUND_PRIORITY)
+                .spawn_owned(move || handle_churn(&arena))
+                .expect("handle churn thread spawns"),
+        );
     }
 
     await_brigade(&arena, brigade as u64, seed);

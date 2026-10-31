@@ -9,8 +9,8 @@ use core::num::NonZeroU64;
 
 use component_startup::{SessionEvent, SessionEvents};
 use filesystem_abi::{
-    AccessMode, FileSystemError, IoBootstrap, NodeDescriptor, NodeInfo, NodeKind, OpenFlags,
-    Opened, file_system,
+    AccessMode, Content, FileSystemError, IoBootstrap, NodeDescriptor, NodeInfo, NodeKind,
+    OpenFlags, Opened, file_system,
 };
 use ipc::{IntoWireValue, OwnedIncoming, wire::Cap};
 use kernel_objects::{Delivery, IssuedHandle, Port, Session, kind};
@@ -107,8 +107,16 @@ impl file_system::Service<Delivery> for Failing<'_> {
         _path: &str,
         _mode: AccessMode,
         _flags: OpenFlags,
-    ) -> Result<Opened, FileSystemError> {
-        Err(error_of(frame))
+    ) -> impl IntoWireValue<Delivery, Read = Result<Opened, FileSystemError>> {
+        Err::<Opened<IssuedHandle<kind::MemoryRegion>>, _>(error_of(frame))
+    }
+
+    fn take_content(
+        &self,
+        frame: &Delivery,
+        _fd: NodeDescriptor,
+    ) -> impl IntoWireValue<Delivery, Read = Result<Content, FileSystemError>> {
+        Err::<Content<IssuedHandle<kind::MemoryRegion>>, _>(error_of(frame))
     }
 
     fn close(&self, frame: &Delivery, _fd: NodeDescriptor) -> Result<u32, FileSystemError> {

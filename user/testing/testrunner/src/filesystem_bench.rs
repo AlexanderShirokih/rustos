@@ -7,6 +7,7 @@ use filesystem_abi::{AccessMode, OpenFlags, Path};
 use filesystem_client::FileSystem;
 use kernel_objects::{Mapping, Resource, Session};
 use runtime::{Instant, MemoryAccess, UserMemFlags};
+use syscall::Rights;
 use userland::USERLAND_PAGE_SIZE;
 
 use crate::filesystem::{connect, open, ram_session, root_view};
@@ -80,10 +81,16 @@ fn bench_ramfs_canonical_io() {
             node.seek(0);
             test_harness::check_eq!(node.write(&source).expect("write"), size);
         });
+        let metadata = nanos_per_op(rounds, || {
+            core::hint::black_box(node.metadata().expect("metadata"));
+        });
         node.seek(0);
         node.read(&mut target).expect("verify");
         test_harness::check_eq!(target, source);
-        test_harness::report!("fs api bytes={size} read_ns_per_op={read} write_ns_per_op={write}");
+        test_harness::report!(
+            "fs api bytes={size} read_ns_per_op={read} write_ns_per_op={write} \
+             metadata_ns_per_op={metadata}"
+        );
     }
 }
 
@@ -111,6 +118,9 @@ fn bench_mapped_memory() {
                 MemoryAccess::RW,
             )
             .expect("region");
+        let readable = region
+            .duplicate(Rights::READ, None)
+            .expect("read-only duplicate");
         let mapping = Mapping::full(region, UserMemFlags::ReadWrite).expect("mapping");
         let source = vec![0x5A; size];
         let mut target = vec![0; size];
@@ -121,5 +131,14 @@ fn bench_mapped_memory() {
         });
         test_harness::check_eq!(source, target);
         test_harness::report!("mem mapped round_trip bytes={size} ns_per_op={copied}");
+
+        let reader = Mapping::full(readable, UserMemFlags::ReadOnly).expect("read-only mapping");
+        let mut read = vec![0; size];
+        let read_only = nanos_per_op(rounds_for(size), || {
+            reader.copy_out_at(0, &mut read).expect("copy out");
+            core::hint::black_box(&read);
+        });
+        test_harness::check_eq!(read, source);
+        test_harness::report!("mem mapped ro_copy_out bytes={size} ns_per_op={read_only}");
     }
 }

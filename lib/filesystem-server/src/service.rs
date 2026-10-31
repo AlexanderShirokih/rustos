@@ -5,18 +5,19 @@ use alloc::{boxed::Box, collections::BTreeMap, rc::Weak, string::String};
 
 use component_startup::{MintedSession, SessionPort};
 use filesystem::{
-    ByteStore, ClientId, FileSystemBackend, NodeId, NodeMetadata, OpenNode, Session, SessionTable,
+    ByteStore, ClientId, FileSystemBackend, NodeId, NodeMetadata, OpenNode, Reader, Session,
+    SessionTable, SlotIndex,
 };
 use filesystem_abi::{
-    AccessMode, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened, PATH_MAX,
-    Path, file_system, rebase,
+    AccessMode, Content, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened,
+    PATH_MAX, Path, file_system, rebase,
 };
 use kernel_objects::{
     Delivery, IssuedHandle, MemoryRegion, OwnedHandle, Port, ReadOnlyMapping, Resource, kind,
 };
 use runtime::{MemoryAccess, random};
 
-use crate::{error::no_space, io::Exchange, store::StoreTable};
+use crate::{error::no_space, io::Exchange, slots, store::StoreTable};
 
 const DONE: u32 = 0;
 
@@ -32,6 +33,7 @@ pub(crate) struct FileSystemState {
     pub(crate) sessions: SessionTable<Attachment>,
     pub(crate) stores: StoreTable,
     pub(crate) locks: BTreeMap<NodeId, Weak<executor::Mutex<()>>>,
+    pub(crate) slots: SlotIndex,
 }
 
 pub(crate) struct Backing {
@@ -81,6 +83,7 @@ impl FileSystemState {
             sessions: SessionTable::new(),
             stores: StoreTable::new(resource, backing),
             locks: BTreeMap::new(),
+            slots: SlotIndex::new(),
         }
     }
 
@@ -104,7 +107,10 @@ impl FileSystemState {
             return None;
         }
 
-        let mut session = self.sessions.remove(ClientId::from_raw(badge))?;
+        let client = ClientId::from_raw(badge);
+        let mut session = self.sessions.remove(client)?;
+        self.slots.forget(client);
+        self.stores.depart(client);
         let exchange = session.attachment_mut().io.take();
         for open_node in session.into_open_nodes() {
             self.backend.release(&mut self.stores, open_node.node);
@@ -119,23 +125,77 @@ impl FileSystemState {
         mode: AccessMode,
     ) -> Result<NodeDescriptor, FileSystemError> {
         self.backend.retain(node)?;
-        match self
+        let fd = match self
             .sessions
             .get_mut(client)
             .and_then(|session| session.open(OpenNode { node, mode }))
         {
-            Ok(fd) => Ok(fd),
+            Ok(fd) => fd,
             Err(error) => {
                 self.backend.release(&mut self.stores, node);
-                Err(error)
+                return Err(error);
             }
+        };
+        if let Err(error) = self.attach_reader(client, node, mode, fd) {
+            let _ = self.close_node(client, fd);
+            return Err(error);
         }
+
+        Ok(fd)
+    }
+
+    fn attach_reader(
+        &mut self,
+        client: ClientId,
+        node: NodeId,
+        mode: AccessMode,
+        fd: NodeDescriptor,
+    ) -> Result<(), FileSystemError> {
+        // Слот получает только дескриптор, читающий байты файла.
+        if !mode.readable() || self.backend.metadata(node)?.kind.is_directory() {
+            return Ok(());
+        }
+
+        let seq = self.slots.attach(node, client, fd.slot())?;
+        let reader = Reader {
+            client,
+            slot: fd.slot(),
+        };
+        slots::show(self, node, seq, &[reader]);
+
+        Ok(())
     }
 
     fn close_node(&mut self, client: ClientId, fd: NodeDescriptor) -> Result<(), FileSystemError> {
         let open_node = self.sessions.get_mut(client)?.close(fd)?;
+        self.slots.detach(open_node.node, client, fd.slot());
+        if let Some(slots) = slots::slots_of(self, client) {
+            slots.clear(fd.slot());
+        }
+        // Хранилище, которое освобождает это закрытие, не уходит в отставку за закрытый
+        // дескриптор.
+        self.stores.forget(client, fd);
         self.backend.release(&mut self.stores, open_node.node);
         Ok(())
+    }
+
+    fn content(
+        &mut self,
+        client: ClientId,
+        fd: NodeDescriptor,
+        open_node: OpenNode,
+    ) -> Result<Content<MemoryRegion>, FileSystemError> {
+        let open_node = readable(open_node)?;
+        if self.backend.is_pinned(open_node.node)? {
+            return Err(FileSystemError::NotSupported);
+        }
+        let window = self.backend.read_window(open_node.node)?;
+
+        self.stores.content(window.store, client, fd)
+    }
+
+    pub(crate) fn acknowledge(&mut self, badge: u64) {
+        self.stores.acknowledge(ClientId::from_raw(badge));
     }
 }
 
@@ -207,7 +267,7 @@ impl Serving<'_> {
         path: &str,
         mode: AccessMode,
         flags: OpenFlags,
-    ) -> Result<Opened, FileSystemError> {
+    ) -> Result<Opened<MemoryRegion>, FileSystemError> {
         let mut full = [0; PATH_MAX];
         let client = client_of(delivery)?;
         let (backend, stores, session) = self.backend_stores_session(client)?;
@@ -238,10 +298,28 @@ impl Serving<'_> {
                 return Err(error);
             }
         };
+        // Отказ выдачи содержимого оставляет открытие в силе.
+        let content = flags
+            .contains(OpenFlags::CONTENT)
+            .then(|| self.state.content(client, fd, OpenNode { node, mode }).ok())
+            .flatten();
+
         Ok(Opened {
             fd,
             info: node_info(self.state.volume, node, metadata),
+            content,
         })
+    }
+
+    pub(crate) fn take_content(
+        &mut self,
+        delivery: &Delivery,
+        fd: NodeDescriptor,
+    ) -> Result<Content<MemoryRegion>, FileSystemError> {
+        let client = client_of(delivery)?;
+        let open_node = self.state.sessions.get_mut(client)?.get(fd)?;
+
+        self.state.content(client, fd, open_node)
     }
 
     pub(crate) fn close(

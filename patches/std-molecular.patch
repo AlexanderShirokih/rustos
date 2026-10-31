@@ -580,7 +580,7 @@ diff -ruN a/std/src/sys/fs/molecular.rs b/std/src/sys/fs/molecular.rs
 +            SeekFrom::Start(offset) => Some(offset),
 +            SeekFrom::Current(delta) => state.node.position().checked_add_signed(delta),
 +            SeekFrom::End(delta) => {
-+                state.node.metadata().map_err(failure)?.size.checked_add_signed(delta)
++                state.node.size().map_err(failure)?.checked_add_signed(delta)
 +            }
 +        };
 +        let position = position.ok_or(io::const_error!(
@@ -593,7 +593,7 @@ diff -ruN a/std/src/sys/fs/molecular.rs b/std/src/sys/fs/molecular.rs
 +    }
 +
 +    pub fn size(&self) -> Option<io::Result<u64>> {
-+        Some(self.file_attr().map(|attr| attr.size))
++        Some(self.0.lock().node.size().map_err(failure))
 +    }
 +
 +    pub fn tell(&self) -> io::Result<u64> {

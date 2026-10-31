@@ -84,7 +84,8 @@ fn image_frames_return_after_the_address_space_is_torn_down() {
     let address_space = AddressSpace::new_user(factory).expect("create user AS");
     let segment = Arc::new(
         MemoryRegion::create_virtual(fa, NonZeroUsize::new(2).expect("non-zero"), AccessMask::RW)
-            .expect("virtual region"),
+            .expect("virtual region")
+            .zero(&memory::testing::PageMapper::new()),
     );
 
     let mut process = Process::empty(

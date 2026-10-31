@@ -91,7 +91,7 @@ impl File {
         } else if whence == c_library_seek_cur {
             self.node.position()
         } else if whence == c_library_seek_end {
-            self.node.metadata()?.size
+            self.node.size()?
         } else {
             return Err(Errno::InvalidArgument);
         };

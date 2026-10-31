@@ -142,6 +142,11 @@ pub trait FileSystemBackend {
     /// `NoSpace`. Если узел хранилища не занимает, возвращает `NotSupported`.
     fn pin(&mut self, node: NodeId) -> Result<(), FileSystemError>;
 
+    /// Сообщает, может ли держатель выданной capability хранилища менять байты узла. Такой узел
+    /// закреплён [`pin`](Self::pin) либо создан [`create_backed`](Self::create_backed). Если
+    /// узел в системе отсутствует, возвращает `NotFound`.
+    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError>;
+
     /// Создаёт файл под `path` поверх хранилища `store`, не копируя его байты. Владение
     /// хранилищем переходит файловой системе, и она освобождает его вместе с узлом. `size`
     /// задаёт начальную длину файла, `capacity` - предел, за который файл не растёт.

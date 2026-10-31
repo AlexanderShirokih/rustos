@@ -50,6 +50,15 @@ pub trait IoContext<E: Environment> {
     /// Отображённый scratch обмена. Первое обращение устанавливает обмен.
     fn scratch(&mut self, client: &file_system::Client<E::Transport>) -> crate::Result<&E::Region>;
 
+    /// Загружает слово `index` страницы ответов сессии с порядком `Relaxed`. Индекс даёт
+    /// [`node_slot::word`](filesystem_abi::node_slot::word). Первое обращение устанавливает
+    /// обмен. `None` - индекс вне слотов.
+    fn load_slot_word(
+        &mut self,
+        client: &file_system::Client<E::Transport>,
+        index: usize,
+    ) -> crate::Result<Option<u64>>;
+
     /// Отображает зарегистрированный регион с правами, разрешёнными сервером.
     fn map(
         &self,

@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
-use filesystem::{ByteStore, StoreId, Window, insert_store};
-use filesystem_abi::{AccessMode, FileSystemError};
+use filesystem::{ByteStore, ClientId, ContentHolders, StoreId, Window, insert_store};
+use filesystem_abi::{AccessMode, Content, FileSystemError, NodeDescriptor};
 use kernel_objects::{MappedPages, Mapping, MemoryRegion, ReadOnlyMapping, RegionKind, Resource};
 use runtime::{MemoryAccess, UserMemFlags};
 use syscall::{Rights, SyscallError};
@@ -25,6 +25,7 @@ pub(crate) struct StoreTable {
     stores: Vec<Option<Stored>>,
     generation: u64,
     resource: Resource,
+    holders: ContentHolders<MemoryRegion>,
 }
 
 impl StoreTable {
@@ -43,6 +44,7 @@ impl StoreTable {
             stores,
             generation,
             resource,
+            holders: ContentHolders::new(),
         }
     }
 
@@ -159,6 +161,42 @@ impl StoreTable {
         )
     }
 
+    pub(crate) fn content(
+        &mut self,
+        store: StoreId,
+        client: ClientId,
+        fd: NodeDescriptor,
+    ) -> Result<Content<MemoryRegion>, FileSystemError> {
+        let stored = self
+            .stores
+            .get(store.raw() as usize)
+            .and_then(Option::as_ref)
+            .ok_or(FileSystemError::NotFound)?;
+        // Хранилище образа содержимым не выдаётся.
+        let Store::Mutable(root) = &stored.bytes else {
+            return Err(FileSystemError::NotSupported);
+        };
+        let region = root
+            .duplicate(window_rights(false, false), None)
+            .map_err(no_space)?;
+        let generation = stored.generation;
+        self.holders.hold(store, client, fd)?;
+
+        Ok(Content { region, generation })
+    }
+
+    pub(crate) fn acknowledge(&mut self, client: ClientId) {
+        self.holders.acknowledge(client);
+    }
+
+    pub(crate) fn forget(&mut self, client: ClientId, fd: NodeDescriptor) {
+        self.holders.forget(client, fd);
+    }
+
+    pub(crate) fn depart(&mut self, client: ClientId) {
+        self.holders.depart(client);
+    }
+
     pub(crate) fn generation(&self, id: StoreId) -> Result<u64, FileSystemError> {
         self.stores
             .get(id.raw() as usize)
@@ -261,8 +299,16 @@ impl ByteStore for StoreTable {
     }
 
     fn release(&mut self, store: StoreId) {
-        if let Some(slot) = self.stores.get_mut(store.raw() as usize) {
-            *slot = None;
+        let released = self
+            .stores
+            .get_mut(store.raw() as usize)
+            .and_then(Option::take);
+        if let Some(Stored {
+            bytes: Store::Mutable(root),
+            ..
+        }) = released
+        {
+            self.holders.release(store, root);
         }
     }
 }

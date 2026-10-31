@@ -7,10 +7,11 @@ use alloc::{
 use core::cell::RefCell;
 
 use executor::{Mutex, TaskHandle};
-use filesystem::{ClientId, NodeId, Window};
+use filesystem::{ClientId, ClientSlot, NodeId, Reader, Window};
 use filesystem_abi::{
     APPEND_OFFSET, AccessMode, DirCursor, FileSystemError, IO_FRAME_BYTES, IO_SCRATCH_BYTES,
     IO_TRANSFER_MAX, IoBootstrap, IoPhase, IoRecord, NodeDescriptor,
+    node_slot::{IO_RESPONSE_RING_BYTES, IO_RING_BYTES, NodeSlotWriter},
 };
 use ipc::{
     Timeout,
@@ -21,10 +22,15 @@ use runtime::{MemoryAccess, UserMemFlags};
 use syscall::Rights;
 use userland::USERLAND_PAGE_SIZE;
 
-use crate::{error::no_space, server::Shared, service::FileSystemState, store::window_rights};
+use crate::{
+    error::no_space,
+    server::Shared,
+    service::FileSystemState,
+    slots::{self, Bracket},
+    store::window_rights,
+};
 
 const OPERATION_TIMEOUT: Timeout = Timeout::from_secs(2);
-const RING_BYTES: u64 = USERLAND_PAGE_SIZE;
 const OPERATIONS_PER_TURN: usize = 16;
 
 pub(crate) struct Lease {
@@ -36,6 +42,7 @@ pub(crate) struct Lease {
 
 pub(crate) struct Exchange {
     registration: Rc<RefCell<Registration>>,
+    responses: Rc<RingProducer>,
     scratch: MemoryRegion,
     _task: TaskHandle,
 }
@@ -73,7 +80,7 @@ struct Worker {
     volume: usize,
     client: ClientId,
     requests: RingConsumer,
-    responses: RingProducer,
+    responses: Rc<RingProducer>,
     registration: Rc<RefCell<Registration>>,
     outgoing: RefCell<MessageBuf>,
     incoming: RefCell<[u8; IO_FRAME_BYTES]>,
@@ -162,11 +169,12 @@ impl Exchange {
 
         let executor = shared.executor.upgrade().ok_or(FileSystemError::NoSpace)?;
         let resource = kernel_objects::Resource::self_resource().map_err(no_space)?;
+        let ring_bytes = IO_RING_BYTES as u64;
         let requests = resource
-            .create_virtual(RING_BYTES, MemoryAccess::RW)
+            .create_virtual(ring_bytes, MemoryAccess::RW)
             .map_err(no_space)?;
         let responses = resource
-            .create_virtual(RING_BYTES, MemoryAccess::RW)
+            .create_virtual(ring_bytes, MemoryAccess::RW)
             .map_err(no_space)?;
         let scratch = resource
             .create_virtual(u64::from(IO_SCRATCH_BYTES), MemoryAccess::RW)
@@ -186,14 +194,22 @@ impl Exchange {
             .map_err(no_space)?;
 
         let registration = Rc::new(RefCell::new(Registration::default()));
+        let responses = Rc::new(
+            RingProducer::new(
+                responses,
+                IO_RESPONSE_RING_BYTES,
+                IO_FRAME_BYTES,
+                response_ready,
+            )
+            .ok_or(FileSystemError::NoSpace)?,
+        );
         let worker = Worker {
             shared: shared.clone(),
             volume,
             client,
-            requests: RingConsumer::new(requests, IO_FRAME_BYTES, request_ready)
+            requests: RingConsumer::new(requests, IO_RING_BYTES, IO_FRAME_BYTES, request_ready)
                 .ok_or(FileSystemError::NoSpace)?,
-            responses: RingProducer::new(responses, IO_FRAME_BYTES, response_ready)
-                .ok_or(FileSystemError::NoSpace)?,
+            responses: responses.clone(),
             registration: registration.clone(),
             outgoing: RefCell::new(MessageBuf::new()),
             incoming: RefCell::new([0; IO_FRAME_BYTES]),
@@ -212,13 +228,22 @@ impl Exchange {
         shared.with_state(volume, |state| {
             state.sessions.get_mut(client)?.attachment_mut().io = Some(Self {
                 registration,
+                responses,
                 scratch: root,
                 _task: task,
             });
+            // Дескрипторы, открытые до обмена, получают слоты вместе с ним.
+            for ClientSlot { node, slot, seq } in state.slots.of_client(client) {
+                slots::show(state, node, seq, &[Reader { client, slot }]);
+            }
             Ok(())
         })?;
 
         Ok(ends)
+    }
+
+    pub(crate) fn slots(&self) -> NodeSlotWriter<'_> {
+        NodeSlotWriter::new(self.responses.trailer())
     }
 
     pub(crate) fn scratch(&self) -> Result<MemoryRegion, FileSystemError> {
@@ -251,6 +276,11 @@ impl Worker {
             {
                 let mut bytes = self.incoming.borrow_mut();
                 if let Some(len) = self.requests.try_pop(&mut *bytes)? {
+                    // Запись кольца подтверждает отставку хранилищ, как кадр управляющего порта.
+                    let _ = self.shared.with_state(self.volume, |state| {
+                        state.stores.acknowledge(self.client);
+                        Ok(())
+                    });
                     return IoRecord::decode(bytes.get(..len).ok_or(IpcError::Truncated)?);
                 }
             }
@@ -316,6 +346,9 @@ impl Worker {
         // берёт тот же замок.
         let _ = self.node_lock.replace(Some(lease.lock.clone()));
         let _locked = lease.lock.lock().await;
+        let _bracket = (request.phase == IoPhase::Write)
+            .then(|| Bracket::open(&self.shared, self.volume, lease.node))
+            .transpose()?;
 
         if (request.phase == IoPhase::List || request.scratch) && request.size > IO_SCRATCH_BYTES {
             return Err(FileSystemError::BufferTooSmall);

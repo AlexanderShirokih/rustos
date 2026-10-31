@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use filesystem_abi::{AccessMode, IO_FRAME_BYTES, IoPhase, IoRecord, OpenFlags, file_system};
+use filesystem_abi::{
+    AccessMode, IO_FRAME_BYTES, IoPhase, IoRecord, OpenFlags, file_system, node_slot,
+};
 use ipc::{Timeout, wire::MessageBuf};
 use kernel_objects::{MemoryRegion, Port, RingConsumer, RingProducer, Signal};
 use runtime::PortTransport;
@@ -19,12 +21,14 @@ fn populate_session(service: &Port) -> Result<(), Failed> {
     let exchange = client.start_io().wait().map_err(|_| Failed)?;
     let requests = RingProducer::new(
         MemoryRegion::from(exchange.requests),
+        node_slot::IO_RING_BYTES,
         IO_FRAME_BYTES,
         Signal::from(exchange.request_ready),
     )
     .ok_or(Failed)?;
     let responses = RingConsumer::new(
         MemoryRegion::from(exchange.responses),
+        node_slot::IO_RESPONSE_RING_BYTES,
         IO_FRAME_BYTES,
         Signal::from(exchange.response_ready),
     )

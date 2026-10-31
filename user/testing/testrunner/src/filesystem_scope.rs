@@ -66,12 +66,18 @@ fn filesystem_scoped_session_stays_inside_its_window() {
     let absolute = scoped
         .open(IMAGE_FILE, AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(absolute, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        absolute.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 
     let escape = scoped
         .open("/../sample", AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(escape, Err(CallError::Remote(FileSystemError::InvalidPath)));
+    test_harness::check_eq!(
+        escape.err(),
+        Some(CallError::Remote(FileSystemError::InvalidPath))
+    );
 
     let mut tail = String::new();
     while tail.len() + COMPONENT_DIRECTORY.len() <= PATH_MAX {
@@ -81,12 +87,15 @@ fn filesystem_scoped_session_stays_inside_its_window() {
     }
     let overflow = scoped.open(&tail, AccessMode::Read, OpenFlags::NONE).wait();
     test_harness::check_eq!(
-        overflow,
-        Err(CallError::Remote(FileSystemError::InvalidPath))
+        overflow.err(),
+        Some(CallError::Remote(FileSystemError::InvalidPath))
     );
 
     let unscoped = parent.open(&tail, AccessMode::Read, OpenFlags::NONE).wait();
-    test_harness::check_eq!(unscoped, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        unscoped.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 }
 
 #[test_harness::test]
@@ -120,7 +129,10 @@ fn filesystem_scoped_windows_narrow_and_compose() {
     let outside = scoped
         .open("/inner/leaf", AccessMode::Read, OpenFlags::NONE)
         .wait();
-    test_harness::check_eq!(outside, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        outside.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 
     drop(scoped);
     drop(first);
@@ -170,7 +182,10 @@ fn filesystem_scoped_session_writes_through_its_window() {
             OpenFlags::NONE,
         )
         .wait();
-    test_harness::check_eq!(removed, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        removed.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 }
 
 #[test_harness::test]
@@ -183,8 +198,9 @@ fn filesystem_open_root_accepts_any_existing_node() {
     test_harness::check_eq!(opened.info.size, IMAGE_FILE_BODY.len() as u64);
     test_harness::check_eq!(
         file.open("/child", AccessMode::Read, OpenFlags::NONE)
-            .wait(),
-        Err(CallError::Remote(FileSystemError::NotADirectory))
+            .wait()
+            .err(),
+        Some(CallError::Remote(FileSystemError::NotADirectory))
     );
     test_harness::check_eq!(
         open_root(&parent, "/absent-window").err(),
@@ -228,5 +244,8 @@ fn filesystem_scoped_session_cannot_name_its_own_root() {
     let recreated = scoped
         .open("/", AccessMode::ReadWrite, OpenFlags::CREATE)
         .wait();
-    test_harness::check_eq!(recreated, Err(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(
+        recreated.err(),
+        Some(CallError::Remote(FileSystemError::NotFound))
+    );
 }

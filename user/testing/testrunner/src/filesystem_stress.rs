@@ -185,7 +185,10 @@ impl Run {
             .wait();
         if known {
             return expect(
-                opened == Err(CallError::Remote(FileSystemError::AlreadyExists)),
+                matches!(
+                    opened,
+                    Err(CallError::Remote(FileSystemError::AlreadyExists))
+                ),
                 "occupied name is opened exclusively",
             );
         }
@@ -210,7 +213,7 @@ impl Run {
             .wait();
         let Some(size) = expected else {
             return expect(
-                opened == Err(CallError::Remote(FileSystemError::NotFound)),
+                matches!(opened, Err(CallError::Remote(FileSystemError::NotFound))),
                 "missing name is opened without CREATE",
             );
         };

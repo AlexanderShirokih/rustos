@@ -106,6 +106,10 @@ impl FileSystemBackend for CrashingFileSystem {
     fn pin(&mut self, node: NodeId) -> Result<(), FileSystemError> {
         self.inner.pin(node)
     }
+
+    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
+        self.inner.is_pinned(node)
+    }
 }
 
 #[allow(unsafe_code)]

@@ -1,5 +1,6 @@
 //! Управляющий порт файлового сервиса открывает дескрипторы, передаёт метаданные
-//! и capability. Чтение, запись и перечисление выполняются через общий обмен IoRecord.
+//! и capability. Чтение файла с действующим содержимым клиент выполняет без обмена,
+//! остальной перенос идёт через общий обмен IoRecord.
 //!
 //! Порт равен монтированию. Путь отсчитывается от корня монтирования, а сервер не отслеживает
 //! собственный префикс и соседей. Префикс снимает клиент по длине, которую отдал маршрутизатор
@@ -46,6 +47,7 @@ ipc::protocol! {
 
         /// Устанавливает единственную пару колец сессии. Повторная установка даёт AlreadyExists.
         /// Корни колец и сигналов удерживает сервер; capability несут только управляющие записи.
+        /// Хвост страницы ответов за кольцом несёт слоты состояния открытых узлов сессии.
         call(defer) fn start_io() -> own Result<crate::IoBootstrap, FileSystemError>;
 
         /// Принимает capability поколения, объявленного записью Register. Другой номер либо
@@ -57,18 +59,20 @@ ipc::protocol! {
         call fn take_io_scratch() -> own Result<ipc::wire::Cap<syscall::kind::MemoryRegion>, FileSystemError>;
 
         /// Открывает узел по пути внутри монтирования. `mode` задаёт режим доступа дескриптора,
-        /// `flags` - действия над деревом имён. Дескриптор держит узел до `close` и адресует тот
-        /// же узел после снятия имени и после переноса узла под другое имя.
+        /// `flags` - действия над деревом имён и запрос содержимого. Дескриптор держит узел до
+        /// `close` и адресует тот же узел после снятия имени и после переноса узла под другое имя.
         ///
         /// Отсутствие узла без `CREATE` - `NotFound`, `CREATE` вместе с `EXCLUSIVE` поверх
         /// существующего узла - `AlreadyExists`, `DIRECTORY` на файле - `NotADirectory`,
         /// `TRUNCATE` без права записи - `WrongMode`. Режим записи в неизменяемом дереве -
         /// `ReadOnly`, исчерпанный потолок дескрипторов сессии - `TooManyOpenFiles`.
+        ///
+        /// Флаг `CONTENT` добавляет к ответу содержимое файла ([`Opened::content`]).
         call async fn open(
             path: &str,
             mode: AccessMode,
             flags: OpenFlags,
-        ) -> Result<Opened, FileSystemError>;
+        ) -> own Result<Opened, FileSystemError>;
 
         /// Закрывает дескриптор сессии, снимая с узла держателя. Файловая система освобождает
         /// узел без имени и без держателей вместе с его байтами. Незнакомый либо уже закрытый
@@ -126,7 +130,8 @@ ipc::protocol! {
         /// права чтения - `WrongMode`.
         ///
         /// Доставленный ответ закрепляет ёмкость узла за регионом. Запись и `set_size` за
-        /// пределом этой ёмкости отвечают `NoSpace`.
+        /// пределом этой ёмкости отвечают `NoSpace`, а содержимое ([`crate::Content`]) узел больше
+        /// не получает.
         call(defer) async fn backing_memory(
             fd: NodeDescriptor,
         ) -> own Result<ipc::wire::Cap<syscall::kind::MemoryRegion>, FileSystemError>;
@@ -139,6 +144,14 @@ ipc::protocol! {
         call fn open_root(
             path: &str,
         ) -> own Result<ipc::wire::Session<crate::file_system::Protocol>, FileSystemError>;
+
+        /// Выдаёт содержимое текущего хранилища файла под дескриптором `fd`, как флаг `CONTENT`
+        /// открытия. Дескриптор без права чтения - `WrongMode`, каталог - `IsADirectory`, файл без
+        /// хранилища, закреплённый узел и файл образа - `NotSupported`, незнакомый дескриптор -
+        /// `BadDescriptor`, нехватка ресурса сервера на выдачу - `NoSpace`.
+        call fn take_content(
+            fd: NodeDescriptor,
+        ) -> own Result<crate::Content, FileSystemError>;
     }
 }
 
@@ -158,6 +171,9 @@ mod tests {
         AccessMode, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened,
         PATH_MAX, file_system,
     };
+    use crate::Content;
+
+    type Region = MockHandle<syscall::kind::MemoryRegion>;
 
     const BUFFER_CAP: MockHandle<syscall::kind::MemoryRegion> = MockHandle::new(0x11);
     const BACKING_CAP: MockHandle<syscall::kind::MemoryRegion> = MockHandle::new(0x22);
@@ -166,9 +182,13 @@ mod tests {
         MockHandle<syscall::kind::Port>,
     > = ipc::wire::Session::from_handle(MockHandle::new(0x33));
     const IMPORT_CAP: MockHandle<syscall::kind::MemoryRegion> = MockHandle::new(0x44);
+    const CONTENT: Content<Region> = Content {
+        region: MockHandle::new(0x55),
+        generation: 5,
+    };
     const DONE: u32 = 0;
     const FD: NodeDescriptor = NodeDescriptor::from_raw(7);
-    const OPENED: Opened = Opened {
+    const OPENED: Opened<Region> = Opened {
         fd: FD,
         info: NodeInfo {
             kind: NodeKind::File,
@@ -176,6 +196,7 @@ mod tests {
             volume: 0x5EED,
             node: 9,
         },
+        content: None,
     };
     const NODE_INFO: NodeInfo = NodeInfo {
         kind: NodeKind::Directory,
@@ -224,6 +245,9 @@ mod tests {
         },
         OpenRoot {
             path: String,
+        },
+        TakeContent {
+            fd: NodeDescriptor,
         },
     }
 
@@ -282,13 +306,16 @@ mod tests {
             path: &str,
             mode: AccessMode,
             flags: OpenFlags,
-        ) -> Result<Opened, FileSystemError> {
+        ) -> impl ipc::IntoWireValue<MockResources, Read = Result<Opened, FileSystemError>>
+        {
             self.record(Call::Open {
                 path: path.to_string(),
                 mode,
                 flags,
             });
-            Ok(OPENED)
+            let content = flags.contains(OpenFlags::CONTENT).then_some(CONTENT);
+
+            Ok::<_, FileSystemError>(Opened { content, ..OPENED })
         }
 
         fn close(
@@ -383,6 +410,16 @@ mod tests {
             });
             Ok(SCOPED_SESSION)
         }
+
+        fn take_content(
+            &self,
+            _frame: &MockResources,
+            fd: NodeDescriptor,
+        ) -> impl ipc::IntoWireValue<MockResources, Read = Result<Content, FileSystemError>>
+        {
+            self.record(Call::TakeContent { fd });
+            Ok(CONTENT)
+        }
     }
 
     fn with_service<R>(
@@ -446,6 +483,10 @@ mod tests {
                     .create_backed(path("/store/shared"), IMPORT_CAP, 123)
                     .wait(),
                 client.open_root(path("/window")).wait().map(|_| 0),
+                client
+                    .take_content(FD)
+                    .wait()
+                    .map(|content| content.generation as u32),
             ]
         });
         assert_eq!(
@@ -462,7 +503,8 @@ mod tests {
                 Ok(DONE),
                 Ok(0),
                 Ok(DONE),
-                Ok(0)
+                Ok(0),
+                Ok(CONTENT.generation as u32)
             ]
         );
         assert_eq!(
@@ -496,6 +538,29 @@ mod tests {
                 Call::OpenRoot {
                     path: "/window".to_string()
                 },
+                Call::TakeContent { fd: FD },
+            ]
+        );
+    }
+
+    #[test]
+    fn opened_carries_content_only_on_request() {
+        let (answers, _) = with_service(|client| {
+            [OpenFlags::NONE, OpenFlags::CONTENT].map(|flags| {
+                client
+                    .open(path("/data/sample"), AccessMode::Read, flags)
+                    .wait()
+            })
+        });
+
+        assert_eq!(
+            answers,
+            [
+                Ok(OPENED),
+                Ok(Opened {
+                    content: Some(CONTENT),
+                    ..OPENED
+                })
             ]
         );
     }

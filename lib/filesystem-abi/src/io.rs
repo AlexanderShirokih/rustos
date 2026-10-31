@@ -104,7 +104,9 @@ ipc::wire_value! {
         pub requests: M,
         /// Уведомление потребителя запросов.
         pub request_ready: S,
-        /// Кольцо ответов, у клиента единственный consumer.
+        /// Кольцо ответов, у клиента единственный consumer. Кольцо занимает префикс страницы
+        /// длиной [`IO_RESPONSE_RING_BYTES`](crate::node_slot::IO_RESPONSE_RING_BYTES), хвост
+        /// несёт слоты состояния узлов ([`node_slot`](crate::node_slot)).
         pub responses: M,
         /// Уведомление потребителя ответов.
         pub response_ready: S,

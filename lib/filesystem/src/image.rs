@@ -388,6 +388,12 @@ impl FileSystemBackend for ImageFileSystem {
         self.locate(node)?;
         Ok(())
     }
+
+    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
+        self.locate(node)?;
+        // Байты образа неизменяемы, и выданная capability их не меняет.
+        Ok(false)
+    }
 }
 
 fn node_id(index: usize, depth: usize) -> NodeId {

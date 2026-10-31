@@ -539,6 +539,10 @@ impl FileSystemBackend for RamFileSystem {
         Ok(())
     }
 
+    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
+        Ok(self.file_node(node)?.pinned)
+    }
+
     fn create_backed(
         &mut self,
         path: Path<'_>,
@@ -1461,5 +1465,19 @@ mod tests {
             fs.write_at(sample, USERLAND_PAGE_SIZE, b"x"),
             Err(FileSystemError::NoSpace)
         );
+        assert_eq!(fs.backend.is_pinned(sample), Ok(true));
+    }
+
+    #[test]
+    fn only_an_issued_backing_pins_a_file() {
+        let mut fs = RamFileSystem::new();
+        let sample = file(&mut fs, "/sample");
+        fs.write_at(sample, 0, b"body").expect("write");
+        assert_eq!(fs.backend.is_pinned(sample), Ok(false));
+
+        fs.backing(sample).expect("backing");
+        fs.pin(sample).expect("pin");
+
+        assert_eq!(fs.backend.is_pinned(sample), Ok(true));
     }
 }

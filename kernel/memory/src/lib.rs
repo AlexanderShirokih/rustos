@@ -53,7 +53,7 @@ pub use frame_bitmap::FrameBitmap;
 pub use mem_flags::MemFlags;
 pub use region::{
     AccessMask, BudgetRefund, MemoryBacking, MemoryRegion, RegionCreateError, RegionSliceError,
-    SliceProfile, VirtualBacking,
+    SliceProfile, UnzeroedRegion, VirtualBacking,
 };
 pub use relocatable_ptr::RelocatablePtr;
 pub use syscall::MemoryProfile;

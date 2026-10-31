@@ -165,6 +165,7 @@ pub(crate) fn sys_memory_create_virtual(
         .with_lock(|tbl| tbl.get_object::<capability::Resource>(resource_id, Rights::WRITE))
         .map_err(map_ipc_error)?;
 
+    let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
     let fa = runtime()
         .frame_allocator()
         .ok_or(SyscallError::OutOfMemory)?;
@@ -180,7 +181,9 @@ pub(crate) fn sys_memory_create_virtual(
     resource
         .try_consume(pages.get() as u64)
         .map_err(map_ipc_error)?;
-    let region = region.with_refund(ResourceBudgetRefund::new(&resource, pages.get() as u64));
+    let region = region
+        .zero(user_vm.mapper())
+        .with_refund(ResourceBudgetRefund::new(&resource, pages.get() as u64));
     let region_arc = Arc::new(region);
     let handle = Capability::new_with_default_rights(region_arc);
     let id = table
@@ -262,10 +265,14 @@ pub(crate) fn sys_memory_allocate(
     resource
         .try_consume(pages_count.get() as u64)
         .map_err(map_ipc_error)?;
-    let region = Arc::new(region.with_refund(ResourceBudgetRefund::new(
-        &resource,
-        pages_count.get() as u64,
-    )));
+    let region = Arc::new(
+        region
+            .zero(user_vm.mapper())
+            .with_refund(ResourceBudgetRefund::new(
+                &resource,
+                pages_count.get() as u64,
+            )),
+    );
 
     // Fastpath без handle: caller владеет полным access_mask нового региона.
     let grant = region.access_mask();

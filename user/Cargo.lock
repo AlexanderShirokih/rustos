@@ -1373,6 +1373,7 @@ dependencies = [
 name = "filesystem-abi"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "syscall",
 ]

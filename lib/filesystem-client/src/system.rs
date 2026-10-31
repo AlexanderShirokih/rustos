@@ -1,7 +1,9 @@
 //! Окружение фасада поверх объектов ядра. Сессия становится транспортом её клиента, а
 //! capability региона - отображением данных сессии.
 
-use filesystem_abi::{FileSystemError, IO_FRAME_BYTES, IoRecord, file_system, namespace};
+use filesystem_abi::{
+    FileSystemError, IO_FRAME_BYTES, IoRecord, file_system, namespace, node_slot,
+};
 use ipc::{
     Timeout,
     wire::{IpcError, MessageBuf},
@@ -120,12 +122,14 @@ fn started<'a>(
     let ends = client.start_io().wait()?;
     let requests = RingProducer::new(
         MemoryRegion::from(ends.requests),
+        node_slot::IO_RING_BYTES,
         IO_FRAME_BYTES,
         Signal::from(ends.request_ready),
     )
     .ok_or(FileSystemError::NoSpace)?;
     let responses = RingConsumer::new(
         MemoryRegion::from(ends.responses),
+        node_slot::IO_RESPONSE_RING_BYTES,
         IO_FRAME_BYTES,
         Signal::from(ends.response_ready),
     )
@@ -159,6 +163,22 @@ impl IoContext<FileSystemEnvironment> for SessionIo {
         client: &file_system::Client<SessionTransport>,
     ) -> crate::Result<&SessionRegion> {
         Ok(&started(&mut self.exchange, client)?.scratch)
+    }
+
+    fn load_slot_word(
+        &mut self,
+        client: &file_system::Client<SessionTransport>,
+        index: usize,
+    ) -> crate::Result<Option<u64>> {
+        let exchange = started(&mut self.exchange, client)?;
+        // Слова кольца ответов загрузке недоступны, только слоты за ним.
+        let slots = node_slot::NODE_SLOTS_OFFSET / size_of::<u64>()
+            ..node_slot::IO_RING_BYTES / size_of::<u64>();
+        let word = slots
+            .contains(&index)
+            .then(|| exchange.responses.load_word(index));
+
+        Ok(word.flatten())
     }
 
     fn map(

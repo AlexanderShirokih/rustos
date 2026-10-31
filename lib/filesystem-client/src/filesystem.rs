@@ -259,8 +259,14 @@ fn open_owned<E: Environment>(
     let (directory, leaf) = route::split_scope(within)?;
     let scoped = session.client().open_root(directory.as_str()).wait()?;
     let scoped = Session::establish(environment, scoped, wait)?;
+    // Узел с правом чтения получает содержимое для чтения без сервера.
+    let flags = if mode.readable() {
+        flags | OpenFlags::CONTENT
+    } else {
+        flags
+    };
     let opened = scoped.client().open(leaf.as_str(), mode, flags).wait()?;
-    Ok(OpenNode::new(scoped, opened))
+    Ok(OpenNode::new(scoped, opened, mode))
 }
 
 fn transfer<E: Environment>(source: &mut OpenNode<E>, target: &mut OpenNode<E>) -> Result<u64> {
@@ -353,7 +359,7 @@ fn open_in<E: Environment>(
     session: &Session<E>,
     path: Path<'_>,
     flags: OpenFlags,
-) -> Result<Opened> {
+) -> Result<Opened<E::Handle<syscall::kind::MemoryRegion>>> {
     Ok(session
         .client()
         .open(path.as_str(), AccessMode::Read, flags)

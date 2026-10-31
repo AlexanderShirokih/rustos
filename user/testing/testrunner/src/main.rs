@@ -56,6 +56,8 @@ mod failing_filesystem;
 mod filesystem;
 mod filesystem_bench;
 mod filesystem_io;
+mod filesystem_read_stress;
+mod filesystem_reader_protocol;
 mod filesystem_scope;
 mod filesystem_stress;
 mod fixture;

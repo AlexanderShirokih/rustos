@@ -43,7 +43,8 @@ fn map_region(
 ) -> Result<(MemoryRegion, PageAlignedVirtualAddress), String> {
     let frames = syscall_bridge::frame_allocator().ok_or("no frame allocator")?;
     let region = MemoryRegion::create_virtual(frames, LOG_RING_PAGES, AccessMask::RW)
-        .map_err(|_| "out of memory")?;
+        .map_err(|_| "out of memory")?
+        .zero(context.kernel_arena().memory_mapper());
     let address = context
         .kernel_arena()
         .map_cached(&region)

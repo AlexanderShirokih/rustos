@@ -1,5 +1,5 @@
-//! Флаги открытия узла: действия над деревом имён. Режим доступа дескриптора передаётся отдельным
-//! обязательным параметром `open` ([`crate::AccessMode`]).
+//! Флаги открытия узла: действия над деревом имён и запрос содержимого. Режим доступа дескриптора
+//! передаётся отдельным обязательным параметром `open` ([`crate::AccessMode`]).
 
 use core::ops::BitOr;
 
@@ -28,6 +28,11 @@ impl OpenFlags {
 
     /// Требует от узла вида каталога. Файл под этим флагом - `NotADirectory`.
     pub const DIRECTORY: Self = Self(1 << 3);
+
+    /// Просит в ответе открытия capability содержимого файла ([`Opened::content`]).
+    ///
+    /// [`Opened::content`]: crate::Opened::content
+    pub const CONTENT: Self = Self(1 << 4);
 
     /// Содержит ли набор все флаги `other`.
     #[must_use]
@@ -76,11 +81,12 @@ mod tests {
 
     const FIELD_ID: u8 = 1;
 
-    const ALL_FLAGS: [OpenFlags; 4] = [
+    const ALL_FLAGS: [OpenFlags; 5] = [
         OpenFlags::CREATE,
         OpenFlags::EXCLUSIVE,
         OpenFlags::TRUNCATE,
         OpenFlags::DIRECTORY,
+        OpenFlags::CONTENT,
     ];
 
     fn round_trip(flags: OpenFlags) -> Result<OpenFlags, IpcError> {

@@ -2,8 +2,8 @@
 //! содержимым.
 
 use filesystem_abi::{
-    APPEND_OFFSET, FileSystemError, IO_TRANSFER_MAX, NodeDescriptor, NodeInfo, NodeKind, Opened,
-    Written,
+    APPEND_OFFSET, AccessMode, FileSystemError, IO_TRANSFER_MAX, NodeDescriptor, NodeInfo,
+    NodeKind, Opened, Written,
 };
 
 use crate::{environment::Environment, error::Result, listing::Listing, session::Session};
@@ -12,30 +12,37 @@ use crate::{environment::Environment, error::Result, listing::Listing, session::
 pub struct OpenNode<E: Environment> {
     session: Session<E>,
     descriptor: NodeDescriptor,
-    kind: NodeKind,
-    size: u64,
+    info: NodeInfo,
+    mode: AccessMode,
     position: u64,
 }
 
 impl<E: Environment> OpenNode<E> {
-    pub(crate) fn new(session: Session<E>, opened: Opened) -> Self {
+    pub(crate) fn new(
+        session: Session<E>,
+        opened: Opened<E::Handle<syscall::kind::MemoryRegion>>,
+        mode: AccessMode,
+    ) -> Self {
+        let Opened { fd, info, content } = opened;
+        session.adopt(fd, content, info.size);
+
         Self {
             session,
-            descriptor: opened.fd,
-            kind: opened.info.kind,
-            size: opened.info.size,
+            descriptor: fd,
+            info,
+            mode,
             position: 0,
         }
     }
 
-    /// Вид узла на момент открытия.
+    /// Вид узла. Вид не меняется, пока узел существует.
     pub fn kind(&self) -> NodeKind {
-        self.kind
+        self.info.kind
     }
 
-    /// Размер узла на момент открытия.
-    pub fn size(&self) -> u64 {
-        self.size
+    /// Текущий размер узла.
+    pub fn size(&self) -> Result<u64> {
+        Ok(self.metadata()?.size)
     }
 
     /// Позиция чтения-записи.
@@ -124,17 +131,29 @@ impl<E: Environment> OpenNode<E> {
     /// Задаёт длину узла. Байты за `size` отбрасываются, расширение дописывает нули. Позиция
     /// чтения-записи остаётся прежней.
     pub fn set_size(&self, size: u64) -> Result<()> {
-        self.session
-            .client()
-            .set_size(self.descriptor, size)
-            .wait()?;
+        let resized = self.session.client().set_size(self.descriptor, size).wait();
+        self.session.release_stale(self.descriptor, size);
+        resized?;
+
         Ok(())
     }
 
-    /// Метаданные узла на сервере сейчас. Значения [`kind`](Self::kind) и [`size`](Self::size)
-    /// остаются от открытия.
+    /// Метаданные узла. Вид, номер тома и номер узла остаются от открытия, размер текущий.
     pub fn metadata(&self) -> Result<NodeInfo> {
+        if let Some(size) = self.published_size() {
+            return Ok(NodeInfo { size, ..self.info });
+        }
+
         Ok(self.session.client().stat(self.descriptor).wait()?)
+    }
+
+    fn published_size(&self) -> Option<u64> {
+        // Слот есть только у файла, открытого с правом чтения.
+        let local = self.mode.readable() && !self.info.kind.is_directory();
+
+        local
+            .then(|| self.session.published_size(self.descriptor))
+            .flatten()
     }
 
     /// Обход каталога с начала перечисления.

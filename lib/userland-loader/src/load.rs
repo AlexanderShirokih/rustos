@@ -181,7 +181,7 @@ fn copy_segment<'a>(
     let dst = mapping.va() as *mut u8;
     // SAFETY: map выдал RW-маппинг размером `mapped` >= `mem_size` >=
     // `bytes.len()` (инвариант валидного образа); пишем в его границах.
-    // Хвост за `bytes` остаётся нулевым (регион зануляется при первом map).
+    // Хвост за `bytes` остаётся нулевым (регион зануляется при создании).
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
     }
