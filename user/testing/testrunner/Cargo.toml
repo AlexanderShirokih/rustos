@@ -232,6 +232,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "no-access-fixture"
+path = "src/no_access_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "display-fixture"
 path = "src/display_fixture.rs"
 test = false

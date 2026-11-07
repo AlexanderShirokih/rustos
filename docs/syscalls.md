@@ -385,14 +385,16 @@ Syscall изменяет регистры возврата согласно ABI.
 | `0x60` | `MemoryCreateVirtual` | `resource_h`, `size_bytes`, `access_mask`, `region_flags`         | `region_h`                                                                                    | `WRITE` на `Resource`; расходует `size/PAGE` бюджета (`ResourceExhausted` при нехватке)                             |
 | `0x62` | `MemorySlice`         | `region_h`, `offset`, `size_bytes`, `access_mask`, `region_flags` | `region_h` (производный)                                                                      | `DUPLICATE` на регионе; окно `[offset, offset+size)` в границах региона, доступ не шире гранта; бюджет не расходует |
 | `0x63` | `MemoryMap`           | `region_h`, `size_bytes`, `flags`                                 | `va`                                                                                          | права по `flags`                                                                                                     |
-| `0x64` | `MemoryRemap`         | `va`, `size_bytes`, `flags`                                       | `0`                                                                                           | grant исходного mapping                                                                                             |
+| `0x64` | `MemoryRemap`         | `va`, `size_bytes`, `flags`                                       | `0`                                                                                           | grant маппинга, который содержит диапазон                                                                           |
 | `0x65` | `MemoryAllocate`      | `resource_h`, `size_bytes`, `flags`                               | `va`                                                                                          | `WRITE` на `Resource`; расходует `size/PAGE` бюджета (`ResourceExhausted` при нехватке)                             |
 | `0x66` | `MemoryFree`          | `va`, `size_bytes`                                                | `0`                                                                                           | —                                                                                                                   |
 | `0x67` | `MemoryRegionInspect` | `region_h`                                                        | primary=`size_bytes`, secondary=`base_pa \| (profile << 5) \| (kind_tag << 3) \| access_bits` | `READ`                                                                                                              |
 
 `access_mask`: `R=1`, `W=2`, `X=4`; ноль — `InvalidArgument`; высокие биты отбрасываются.
 `flags`: `0=ReadWrite`, `1=ReadOnly`, `2=ReadExecute`; `MemoryAllocate` принимает в дополнение
-бит `MEMORY_ALLOCATE_GUARD_PAGE` (`1 << 8`); другие значения — `InvalidArgument`.
+бит `MEMORY_ALLOCATE_GUARD_PAGE` (`1 << 8`), `MemoryRemap` — значение `3=NoAccess`; другие
+значения — `InvalidArgument`. Страница `NoAccess` остаётся отображена и хранит содержимое, а
+обращение процесса к ней вызывает исключение ошибки доступа.
 `region_flags`: `MemoryCreateVirtual` принимает `0` либо `MEMORY_REGION_CONTIGUOUS` (`1 << 0`),
 `MemorySlice` принимает `0` либо `MEMORY_REGION_WRITE_COMBINING` (`1 << 1`); другие значения —
 `InvalidArgument`.
@@ -480,6 +482,12 @@ capability [отзывает](#каскадный-отзыв-при-handleclose)
 Резервирование не удерживает физические страницы и учитывается в лимите отображений.
 `MemoryRemap` отозванного диапазона даёт `Revoked`. Позднее освобождение такого
 диапазона не затрагивает другие отображения.
+
+`MemoryRemap` меняет флаги диапазона внутри одного отображения, а диапазон вне одного
+отображения даёт `NotFound`. `MemoryFree` и отзыв снимают такое отображение только
+целиком, по исходной базе и размеру. После `MemoryRemap` в
+исполняемые флаги процессор выбирает из страниц код, записанный в них до вызова через
+любое отображение процесса.
 
 Память `MemoryAllocate` освобождается через `MemoryFree` или при завершении
 адресного пространства.

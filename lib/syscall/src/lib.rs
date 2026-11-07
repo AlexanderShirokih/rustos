@@ -32,7 +32,7 @@ mod timeout;
 pub use error::{SYSCALL_RETURN_TIMEOUT, SyscallError};
 pub use flags::{
     InvalidUserMemFlags, MEMORY_ALLOCATE_GUARD_PAGE, MEMORY_REGION_CONTIGUOUS,
-    MEMORY_REGION_WRITE_COMBINING, UserMemFlags,
+    MEMORY_REGION_WRITE_COMBINING, RemapFlags, UserMemFlags,
 };
 pub use handle::{HANDLE_TABLE_CAPACITY, Handle, RawHandle, WAIT_MANY_MAX_COUNT, WaitItem};
 pub use ipc_buffer::{

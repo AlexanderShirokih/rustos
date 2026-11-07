@@ -15,7 +15,7 @@ use capability::{
 use kbase::{LockCell, MutexCell};
 use memory::{
     MemoryRegion, UserVmContext,
-    memory_mapper::{MemoryMappingError, UserCopyError},
+    memory_mapper::UserCopyError,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
 use syscall::{
@@ -25,8 +25,8 @@ use syscall::{
 
 use super::{
     bridge::parse_handle_id,
-    error::{map_ipc_error, map_spawn_error},
-    flags::to_mem_flags,
+    error::{map_ipc_error, map_mapping_error, map_spawn_error},
+    flags::{access_mask_for, rights_for_access, to_mem_flags},
     runtime::runtime as syscall_runtime,
 };
 
@@ -354,22 +354,6 @@ fn handle_id_from_raw(raw: u32) -> Result<HandleId, SyscallError> {
     Ok(HandleId::from_raw(nz))
 }
 
-fn rights_for_access(flags: UserMemFlags) -> Rights {
-    match flags {
-        UserMemFlags::ReadOnly => Rights::READ,
-        UserMemFlags::ReadWrite => Rights::READ | Rights::WRITE,
-        UserMemFlags::ReadExecute => Rights::READ | Rights::EXECUTE,
-    }
-}
-
-fn access_mask_for(flags: UserMemFlags) -> memory::AccessMask {
-    match flags {
-        UserMemFlags::ReadOnly => memory::AccessMask::R,
-        UserMemFlags::ReadWrite => memory::AccessMask::RW,
-        UserMemFlags::ReadExecute => memory::AccessMask::RX,
-    }
-}
-
 fn load_image_err_to_syscall(e: LoadImageError) -> SyscallError {
     match e {
         LoadImageError::ProcessNotFound => SyscallError::BadHandle,
@@ -377,16 +361,7 @@ fn load_image_err_to_syscall(e: LoadImageError) -> SyscallError {
         LoadImageError::UserVmRangeOverflow | LoadImageError::InvalidGeometry => {
             SyscallError::InvalidArgument
         }
-        LoadImageError::MappingFailed(m) => mapping_err_to_syscall(&m),
-    }
-}
-
-fn mapping_err_to_syscall(e: &MemoryMappingError) -> SyscallError {
-    match e {
-        MemoryMappingError::OutOfMemory => SyscallError::OutOfMemory,
-        MemoryMappingError::AlreadyMapped
-        | MemoryMappingError::VirtualMappingError
-        | MemoryMappingError::InitExceedsMapping => SyscallError::InvalidArgument,
+        LoadImageError::MappingFailed(m) => map_mapping_error(&m),
     }
 }
 

@@ -38,7 +38,6 @@ fn setup() -> (UserVmContext, Arc<PageMapper>, PageAlignedVirtualAddress) {
         .allocate(
             nz(PAGE),
             MappingTag {
-                flags: MemFlags::user_rw(),
                 backing: Some(MappingBacking {
                     region: region(),
                     revocation: None,
@@ -127,7 +126,6 @@ fn revocation_reserves_va_without_retaining_the_region() {
             .allocate(
                 nz(PAGE),
                 MappingTag {
-                    flags: MemFlags::user_rw(),
                     backing: Some(MappingBacking {
                         region: region(),
                         revocation: None,

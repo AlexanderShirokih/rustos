@@ -685,12 +685,13 @@ pub fn memory_map(handle: Handle<kind::MemoryRegion>, size_bytes: u64, flags_raw
     unsafe { svc!(SyscallOp::MemoryMap, handle, size_bytes, flags_raw) }
 }
 
-/// Меняет флаги существующего маппинга. `va` - page-aligned база маппинга, `flags_raw` -
-/// новые `UserMemFlags`.
+/// Меняет флаги страниц `[va, va + size_bytes)` внутри одного маппинга. `va` выровнен на
+/// страницу, `size_bytes` кратен странице, `flags_raw` - кодировка `RemapFlags`. Вызов не
+/// делит маппинг, и [`memory_free`] снимает его только по исходной базе и размеру.
 ///
 /// Регион остаётся прежним, и handle на этом шаге вызов не проверяет. Расширение доступа
 /// ограничено грантом, снятым при [`memory_map`] либо [`memory_allocate`]. Превышение даёт
-/// `InvalidArgument`, а неизвестный диапазон - `NotFound`.
+/// `InvalidArgument`, а диапазон вне одного маппинга - `NotFound`.
 /// Возврат: 0 либо `-(SyscallError)`.
 pub fn memory_remap(va: u64, size_bytes: u64, flags_raw: u64) -> i64 {
     // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x2. Память не передаётся ядру.

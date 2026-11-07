@@ -1,10 +1,9 @@
 //! Per-process аллокатор виртуального адресного пространства user-процесса.
 //!
-//! Tag действующего отображения хранит флаги доступа, `Arc<MemoryRegion>` -
-//! владельца PA - и `grant`: потолок access-битов, разрешённый caller при
-//! `MemoryMap`. `MemoryRemap` ограничен этим потолком, иначе процесс с
-//! handle на R-only апгрейднет mapping до RW через remap, в
-//! обход capability на handle (на этапе remap handle уже не проверяется).
+//! `MappingTag` действующего отображения хранит регион, которому принадлежат физические
+//! страницы, и `grant` - предел прав, снятый с handle при `MemoryMap` либо с региона при
+//! `MemoryAllocate`. `MemoryRemap` handle не проверяет и не даёт страницам прав сверх
+//! `grant`. Текущие права страниц хранят только PTE.
 //!
 //! Освобождённый регион возвращается в free-list и сливается с соседними.
 //! `Arc` дропается, и когда счётчик ссылок доходит до нуля, регион возвращает свои
@@ -15,14 +14,12 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 use crate::{
-    MemFlags,
     range_allocator::RangeAllocator,
     region::{AccessMask, MemoryRegion},
 };
 
 #[derive(Clone)]
 pub struct MappingTag {
-    pub flags: MemFlags,
     /// Страницы отображения до явного освобождения либо отзыва. После отзыва `None`
     /// сохраняет занятый VA до `MemoryFree`, не удерживая физические страницы.
     pub backing: Option<MappingBacking>,

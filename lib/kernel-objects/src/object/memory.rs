@@ -39,7 +39,7 @@ use io::mmio::Mmio;
 use log_abi::WordLoad;
 use syscall::{
     MEMORY_REGION_CONTIGUOUS, MEMORY_REGION_WRITE_COMBINING, MemoryAccess, MemoryProfile,
-    SyscallError, UserMemFlags, kind,
+    RemapFlags, SyscallError, UserMemFlags, kind,
 };
 
 use crate::{
@@ -698,9 +698,15 @@ impl<R: Borrow<MemoryRegion>> Mapping<R> {
         region
     }
 
-    /// Меняет флаги маппинга на `flags`.
-    pub fn remap(&self, flags: UserMemFlags) -> Result<()> {
-        unit(svc::memory_remap(self.va, self.size_bytes, flags.raw()))
+    /// Переводит в `flags` страницы отображения `[offset, offset + len)`. Смещение и длина
+    /// кратны странице, длина ненулевая, иначе вызов отказывает `InvalidArgument`. Диапазон
+    /// за концом отображения даёт `NotFound`.
+    pub fn remap(&self, offset: u64, len: u64, flags: impl Into<RemapFlags>) -> Result<()> {
+        let va = self
+            .va
+            .checked_add(offset)
+            .ok_or(Error::Syscall(SyscallError::NotFound))?;
+        unit(svc::memory_remap(va, len, flags.into().raw()))
     }
 
     /// Целые слова отображения для атомарных загрузок. Вид заимствует отображение.

@@ -305,6 +305,32 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         self.allocated.get(idx).ok_or(RangeError::NotFound)
     }
 
+    /// Выданный диапазон, который без учёта своих защитных страниц целиком содержит
+    /// `[base, base + size_bytes)`. Размер, не кратный странице, даёт
+    /// [`RangeError::UnalignedSize`], отсутствие такого диапазона - [`RangeError::NotFound`].
+    pub fn lookup_containing(
+        &self,
+        base: PageAlignedVirtualAddress,
+        size_bytes: NonZeroUsize,
+    ) -> Result<&AllocatedRange<Tag>, RangeError> {
+        pages_of(size_bytes).ok_or(RangeError::UnalignedSize)?;
+        let end = base
+            .as_usize()
+            .checked_add(size_bytes.get())
+            .ok_or(RangeError::NotFound)?;
+        let idx = self
+            .allocated
+            .partition_point(|r| r.base.as_usize() <= base.as_usize())
+            .checked_sub(1)
+            .ok_or(RangeError::NotFound)?;
+        let region = self.allocated.get(idx).ok_or(RangeError::NotFound)?;
+        if end > region.end_va().as_usize() {
+            return Err(RangeError::NotFound);
+        }
+
+        Ok(region)
+    }
+
     pub fn set_tag(
         &mut self,
         base: PageAlignedVirtualAddress,
@@ -798,6 +824,47 @@ mod tests {
         let r = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         assert_eq!(
             a.lookup(r.base(), nz(PAGE_SIZE + 1)),
+            Err(RangeError::UnalignedSize)
+        );
+    }
+
+    #[test]
+    fn lookup_containing_finds_subrange_anywhere_in_region() {
+        let mut a = allocator();
+        a.allocate(nz(PAGE_SIZE), 1).unwrap();
+        let r = a.allocate(nz(4 * PAGE_SIZE), 2).unwrap();
+        a.allocate(nz(PAGE_SIZE), 3).unwrap();
+        for (first_page, pages) in [(0, 1), (1, 2), (3, 1), (0, 4)] {
+            let found = a
+                .lookup_containing(r.base().add_blocks(first_page), nz(pages * PAGE_SIZE))
+                .unwrap();
+            assert_eq!(found.base(), r.base());
+            assert_eq!(*found.tag(), 2);
+        }
+    }
+
+    #[test]
+    fn lookup_containing_rejects_range_outside_one_region() {
+        let mut a = allocator();
+        let guarded = a.allocate_guarded(nz(PAGE_SIZE), 1, 0).unwrap();
+        let r = a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
+        let free = r.base().add_blocks(2);
+        assert_eq!(
+            a.lookup_containing(r.base().add_blocks(1), nz(2 * PAGE_SIZE)),
+            Err(RangeError::NotFound)
+        );
+        assert_eq!(
+            a.lookup_containing(free, nz(PAGE_SIZE)),
+            Err(RangeError::NotFound)
+        );
+        let guard_page = PageAlignedVirtualAddress::from_usize(REGION_START).unwrap();
+        assert_eq!(guarded.base(), guard_page.add_blocks(1));
+        assert_eq!(
+            a.lookup_containing(guard_page, nz(PAGE_SIZE)),
+            Err(RangeError::NotFound)
+        );
+        assert_eq!(
+            a.lookup_containing(r.base(), nz(PAGE_SIZE + 1)),
             Err(RangeError::UnalignedSize)
         );
     }

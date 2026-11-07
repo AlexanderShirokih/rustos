@@ -12,6 +12,16 @@ pub enum UserMemFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidUserMemFlags;
 
+/// Права страниц после `MemoryRemap`. Кодировка расширяет [`UserMemFlags`] значением `3`
+/// для [`RemapFlags::NoAccess`], и прочие memory-вызовы это значение отвергают.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemapFlags {
+    /// Доступ процесса к страницам.
+    Access(UserMemFlags),
+    /// Страницы остаются отображены и хранят содержимое, но процесс не имеет к ним доступа.
+    NoAccess,
+}
+
 /// Бит аргумента `flags` у `MemoryAllocate`, который объединяется с [`UserMemFlags`]. Ядро
 /// оставляет под маппингом одну неотображённую страницу и не выдаёт её другим маппингам.
 /// Прочие memory-вызовы отвергают бит как `InvalidArgument`.
@@ -43,6 +53,34 @@ impl UserMemFlags {
     }
 }
 
+impl RemapFlags {
+    const NO_ACCESS_RAW: u64 = 3;
+
+    pub const fn from_raw(raw: u64) -> Result<Self, InvalidUserMemFlags> {
+        if raw == Self::NO_ACCESS_RAW {
+            return Ok(Self::NoAccess);
+        }
+
+        match UserMemFlags::from_raw(raw) {
+            Ok(flags) => Ok(Self::Access(flags)),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub const fn raw(self) -> u64 {
+        match self {
+            Self::Access(flags) => flags.raw(),
+            Self::NoAccess => Self::NO_ACCESS_RAW,
+        }
+    }
+}
+
+impl From<UserMemFlags> for RemapFlags {
+    fn from(flags: UserMemFlags) -> Self {
+        Self::Access(flags)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +106,15 @@ mod tests {
             UserMemFlags::ReadExecute,
         ] {
             assert_eq!(UserMemFlags::from_raw(f.raw()), Ok(f));
+            assert_eq!(RemapFlags::from_raw(f.raw()), Ok(RemapFlags::Access(f)));
         }
+    }
+
+    #[test]
+    fn no_access_is_accepted_only_as_remap_flags() {
+        let raw = RemapFlags::NoAccess.raw();
+        assert_eq!(RemapFlags::from_raw(raw), Ok(RemapFlags::NoAccess));
+        assert_eq!(UserMemFlags::from_raw(raw), Err(InvalidUserMemFlags));
+        assert_eq!(RemapFlags::from_raw(raw + 1), Err(InvalidUserMemFlags));
     }
 }

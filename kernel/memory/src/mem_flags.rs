@@ -120,44 +120,23 @@ impl MemFlags {
     /// user-mapping - для kernel-side доступа используйте линейную карту
     /// higher-half.
     pub const fn user_ro() -> Self {
-        MemFlags::Cached(Owners {
-            kernel: CachedPermission {
-                access: AccessMode::None,
-                executable: Executable::NotAllowed,
-            },
-            user: CachedPermission {
-                access: AccessMode::Readonly,
-                executable: Executable::NotAllowed,
-            },
-        })
+        Self::user(AccessMode::Readonly, Executable::NotAllowed)
     }
 
     /// User read/write, без исполнения.
     pub const fn user_rw() -> Self {
-        MemFlags::Cached(Owners {
-            kernel: CachedPermission {
-                access: AccessMode::None,
-                executable: Executable::NotAllowed,
-            },
-            user: CachedPermission {
-                access: AccessMode::Writable,
-                executable: Executable::NotAllowed,
-            },
-        })
+        Self::user(AccessMode::Writable, Executable::NotAllowed)
     }
 
     /// User read + execute (для исполняемых сегментов user-кода).
     pub const fn user_rx() -> Self {
-        MemFlags::Cached(Owners {
-            kernel: CachedPermission {
-                access: AccessMode::None,
-                executable: Executable::NotAllowed,
-            },
-            user: CachedPermission {
-                access: AccessMode::Readonly,
-                executable: Executable::Allowed,
-            },
-        })
+        Self::user(AccessMode::Readonly, Executable::Allowed)
+    }
+
+    /// Страница процесса без доступа и исполнения. Обращение процесса к ней даёт ошибку
+    /// доступа.
+    pub const fn user_no_access() -> Self {
+        Self::user(AccessMode::None, Executable::NotAllowed)
     }
 
     /// Kernel read/write, без исполнения, без user-доступа. Подходит для kernel-heap:
@@ -172,6 +151,16 @@ impl MemFlags {
                 access: AccessMode::None,
                 executable: Executable::NotAllowed,
             },
+        })
+    }
+
+    const fn user(access: AccessMode, executable: Executable) -> Self {
+        MemFlags::Cached(Owners {
+            kernel: CachedPermission {
+                access: AccessMode::None,
+                executable: Executable::NotAllowed,
+            },
+            user: CachedPermission { access, executable },
         })
     }
 }

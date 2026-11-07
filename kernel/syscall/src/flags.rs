@@ -1,8 +1,44 @@
 use memory::{
-    MemFlags, MemoryProfile,
+    AccessMask, MemFlags, MemoryProfile,
     mem_flags::{Owners, UncachedPermission},
 };
-use syscall::UserMemFlags;
+use syscall::{RemapFlags, Rights, UserMemFlags};
+
+pub(super) fn rights_for_access(flags: UserMemFlags) -> Rights {
+    match flags {
+        UserMemFlags::ReadOnly => Rights::READ,
+        UserMemFlags::ReadWrite => Rights::READ | Rights::WRITE,
+        UserMemFlags::ReadExecute => Rights::READ | Rights::EXECUTE,
+    }
+}
+
+pub(super) fn access_mask_for(flags: UserMemFlags) -> AccessMask {
+    match flags {
+        UserMemFlags::ReadOnly => AccessMask::R,
+        UserMemFlags::ReadWrite => AccessMask::RW,
+        UserMemFlags::ReadExecute => AccessMask::RX,
+    }
+}
+
+pub(super) fn remap_allowed(grant: AccessMask, flags: RemapFlags) -> bool {
+    match flags {
+        RemapFlags::Access(flags) => grant.allows(access_mask_for(flags)),
+        RemapFlags::NoAccess => true,
+    }
+}
+
+pub(super) fn remap_mem_flags(profile: MemoryProfile, flags: RemapFlags) -> MemFlags {
+    match (flags, profile) {
+        (RemapFlags::Access(flags), profile) => mem_flags_for(profile, flags),
+        (RemapFlags::NoAccess, MemoryProfile::Cached) => MemFlags::user_no_access(),
+        (RemapFlags::NoAccess, MemoryProfile::WriteCombining) => {
+            MemFlags::WriteCombining(Owners::kernel(UncachedPermission::default()))
+        }
+        (RemapFlags::NoAccess, MemoryProfile::Device) => {
+            MemFlags::Device(Owners::kernel(UncachedPermission::default()))
+        }
+    }
+}
 
 pub(super) const fn to_mem_flags(flags: UserMemFlags) -> MemFlags {
     match flags {
@@ -58,6 +94,35 @@ mod tests {
                 exec: false,
             },
         }
+    }
+
+    #[test]
+    fn rights_for_access_combinations() {
+        assert_eq!(rights_for_access(UserMemFlags::ReadOnly), Rights::READ);
+        assert_eq!(
+            rights_for_access(UserMemFlags::ReadWrite),
+            Rights::READ | Rights::WRITE
+        );
+        assert_eq!(
+            rights_for_access(UserMemFlags::ReadExecute),
+            Rights::READ | Rights::EXECUTE
+        );
+    }
+
+    #[test]
+    fn access_mask_for_combinations() {
+        assert_eq!(
+            access_mask_for(UserMemFlags::ReadOnly).bits(),
+            AccessMask::R.bits()
+        );
+        assert_eq!(
+            access_mask_for(UserMemFlags::ReadWrite).bits(),
+            AccessMask::RW.bits()
+        );
+        assert_eq!(
+            access_mask_for(UserMemFlags::ReadExecute).bits(),
+            AccessMask::RX.bits()
+        );
     }
 
     #[test]
@@ -131,6 +196,34 @@ mod tests {
             assert!(matches!(
                 uncached_user_access(mem_flags_for(profile, UserMemFlags::ReadExecute)),
                 AccessMode::Readonly
+            ));
+        }
+    }
+
+    #[test]
+    fn no_access_remap_needs_no_grant() {
+        assert!(remap_allowed(AccessMask::NONE, RemapFlags::NoAccess));
+        assert!(!remap_allowed(
+            AccessMask::RW,
+            RemapFlags::Access(UserMemFlags::ReadExecute)
+        ));
+    }
+
+    #[test]
+    fn no_access_remap_keeps_profile_without_user_access() {
+        use memory::mem_flags::AccessMode;
+        assert_eq!(
+            user_rwx(remap_mem_flags(MemoryProfile::Cached, RemapFlags::NoAccess)),
+            UserRwx {
+                read: false,
+                write: false,
+                exec: false,
+            }
+        );
+        for profile in [MemoryProfile::Device, MemoryProfile::WriteCombining] {
+            assert!(matches!(
+                uncached_user_access(remap_mem_flags(profile, RemapFlags::NoAccess)),
+                AccessMode::None
             ));
         }
     }

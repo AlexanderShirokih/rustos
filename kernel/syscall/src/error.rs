@@ -2,6 +2,7 @@
 //! [`SyscallError`].
 
 use capability::{IpcError, SpawnError};
+use memory::memory_mapper::MemoryMappingError;
 use syscall::SyscallError;
 
 pub(super) fn map_ipc_error(e: IpcError) -> SyscallError {
@@ -38,6 +39,15 @@ pub(super) fn map_spawn_error(e: SpawnError) -> SyscallError {
     }
 }
 
+pub(super) fn map_mapping_error(e: &MemoryMappingError) -> SyscallError {
+    match e {
+        MemoryMappingError::OutOfMemory => SyscallError::OutOfMemory,
+        MemoryMappingError::AlreadyMapped
+        | MemoryMappingError::VirtualMappingError
+        | MemoryMappingError::InitExceedsMapping => SyscallError::InvalidArgument,
+    }
+}
+
 pub(super) fn encode_return(r: Result<u64, SyscallError>) -> i64 {
     match r {
         Ok(v) => i64::try_from(v).unwrap_or(i64::MAX),
@@ -48,6 +58,26 @@ pub(super) fn encode_return(r: Result<u64, SyscallError>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_err_mapping() {
+        assert_eq!(
+            map_mapping_error(&MemoryMappingError::OutOfMemory),
+            SyscallError::OutOfMemory
+        );
+        assert_eq!(
+            map_mapping_error(&MemoryMappingError::AlreadyMapped),
+            SyscallError::InvalidArgument
+        );
+        assert_eq!(
+            map_mapping_error(&MemoryMappingError::VirtualMappingError),
+            SyscallError::InvalidArgument
+        );
+        assert_eq!(
+            map_mapping_error(&MemoryMappingError::InitExceedsMapping),
+            SyscallError::InvalidArgument
+        );
+    }
 
     #[test]
     fn ipc_error_maps_to_syscall_error() {

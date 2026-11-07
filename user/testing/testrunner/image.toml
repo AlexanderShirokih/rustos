@@ -172,6 +172,11 @@ path = "/stack-overflow-fixture"
 
 [[programs]]
 package = "testrunner"
+bin = "no-access-fixture"
+path = "/no-access-fixture"
+
+[[programs]]
+package = "testrunner"
 bin = "crash-filesystem"
 path = "/crash-filesystem"
 

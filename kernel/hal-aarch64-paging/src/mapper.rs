@@ -399,11 +399,13 @@ impl<A: TableAlloc> PageMapper<A> {
 
 const LEAF_PA_AND_DESC_MASK: u64 = 0x0000_FFFF_FFFF_F803;
 
-/// Меняет только биты атрибутов в L3-leaf-записи (`table[idx]`), сохраняя PA и desc-type.
+/// Меняет только биты атрибутов в L3-leaf-записи (`table[idx]`), сохраняя PA и desc-type,
+/// и возвращает кадр записи.
 ///
 /// Запись 8-байтового выровненного значения single-copy atomic. Race с MMU-walker
-/// безопасен. Метод корректен только для **расширения** прав (RX->RW, RO->RW). Сужение
-/// требует break-before-make и здесь не реализовано.
+/// безопасен. Смена прав доступа и исполнения, в том числе их сужение, не требует
+/// break-before-make, и после записи вызывающий инвалидирует TLB. Вызывающий не меняет тип
+/// памяти записи.
 ///
 /// # Safety
 ///
@@ -415,7 +417,7 @@ pub unsafe fn update_l3_flags(
     table: *mut PageTable<L3>,
     idx: usize,
     new_flags: Aarch64MemFlags,
-) -> Result<(), WalkError> {
+) -> Result<PageAlignedAddress, WalkError> {
     // SAFETY: см. контракт.
     let raw = unsafe { (*table).get_raw(idx) };
     if raw & DESC_TYPE_MASK != 0b11 {
@@ -431,7 +433,10 @@ pub unsafe fn update_l3_flags(
     let entry = Entry::<L3, Page>::from_raw_unchecked(new_raw);
     // SAFETY: см. контракт.
     unsafe { (*table).set(idx, entry) };
-    Ok(())
+
+    Ok(PageAlignedAddress::aligned_down(PhysicalAddress::new(
+        (raw & OUTPUT_ADDRESS_MASK) as usize,
+    )))
 }
 
 /// Колбэки обхода таблиц. Порядок вызовов определяется операцией обхода.

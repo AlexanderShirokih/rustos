@@ -177,7 +177,8 @@ fn update_l3_flags_preserves_pa_and_changes_ap() {
     assert_eq!((raw_before >> 6) & 0b11, Access::UserRO as u64);
 
     // SAFETY: walk вернул валидный (l3, idx).
-    unsafe { mapper::update_l3_flags(l3, idx, user_rw_flags()) }.unwrap();
+    let frame = unsafe { mapper::update_l3_flags(l3, idx, user_rw_flags()) }.unwrap();
+    assert_eq!(frame.as_usize(), phys.as_usize());
 
     // SAFETY: walk вернул валидный (l3, idx).
     let raw_after = unsafe { (*l3).get_raw(idx) };

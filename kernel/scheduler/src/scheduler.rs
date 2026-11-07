@@ -1596,7 +1596,6 @@ where
                 alloc.allocate(
                     size,
                     MappingTag {
-                        flags,
                         backing: Some(MappingBacking {
                             region: region.clone(),
                             // IPC-буфер не имеет публичной капы - отзывать нечего.

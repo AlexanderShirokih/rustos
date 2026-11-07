@@ -63,7 +63,7 @@ fn mapping_drop_after_revocation_preserves_another_mapping() {
     let revoked = Mapping::full(lease, UserMemFlags::ReadWrite).expect("first mapping");
     drop(source);
     test_harness::check_eq!(
-        revoked.remap(UserMemFlags::ReadOnly),
+        revoked.remap(0, revoked.size_bytes(), UserMemFlags::ReadOnly),
         Err(kernel_objects::Error::Syscall(SyscallError::Revoked))
     );
     let replacement = resource

@@ -72,7 +72,6 @@ impl UserVmContext {
             }
 
             let revoked = MappingTag {
-                flags: range.tag().flags,
                 backing: None,
                 grant: range.tag().grant,
             };

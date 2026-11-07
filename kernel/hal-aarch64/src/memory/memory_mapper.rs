@@ -749,27 +749,36 @@ where
             return Err(MemoryRemappingError::MisalignedRange);
         }
         let aarch64_flags = self.leaf_flags(Aarch64MemFlags::from_memflags(new_flags));
+        let user_exec = is_user_executable(new_flags);
 
         self.mapper.with_lock(|mapper| {
             let mut updated = 0;
-            let mut result = Ok(());
-            while updated != size {
+            let result = (0..size).step_by(page_size).try_for_each(|offset| {
                 let page = PageAlignedVirtualAddress::new_unchecked(
-                    start_address.as_virtual().offset(updated),
+                    start_address.as_virtual().offset(offset),
                 );
-                let update = mapper.walk_to_l3_leaf(page).and_then(|(l3, idx)| {
-                    // SAFETY: walk_to_l3_leaf вернул валидный (l3, idx) для leaf-Page;
-                    // mapper-lock держится этим with_lock - эксклюзивный доступ к таблицам.
-                    unsafe { mapper::update_l3_flags(l3, idx, aarch64_flags) }
-                });
-                if let Err(e) = update {
-                    result = Err(walk_to_remap_err(&e));
-                    break;
+                let frame = mapper
+                    .walk_to_l3_leaf(page)
+                    .and_then(|(l3, idx)| {
+                        // SAFETY: `walk_to_l3_leaf` вернул валидную пару (l3, idx) leaf-записи
+                        // Page. Замок маппера, взятый `with_lock`, даёт эксклюзивный доступ к
+                        // таблицам.
+                        unsafe { mapper::update_l3_flags(l3, idx, aarch64_flags) }
+                    })
+                    .map_err(|e| walk_to_remap_err(&e))?;
+                // Выборка инструкций получает код, записанный через другое отображение кадра,
+                // только после очистки D-cache до точки унификации.
+                if user_exec {
+                    self.clean_for_instruction_fetch(frame, page_size);
                 }
                 updated += page_size;
-            }
+                Ok(())
+            });
             // Отказ на середине оставляет обновлённым префикс диапазона.
             self.invalidate_tlb_range(start_address.as_usize(), updated);
+            if user_exec {
+                invalidate_instruction_cache();
+            }
             result
         })
     }
