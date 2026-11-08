@@ -10,6 +10,7 @@ members = [
     "lib/bootstrap-abi",
     "lib/block-abi",
     "lib/display-abi",
+    "lib/ext4",
     "lib/input-abi",
     "lib/io",
     "lib/ipc",
@@ -102,6 +103,7 @@ application-abi = { path = "lib/application-abi" }
 bootstrap-abi = { path = "lib/bootstrap-abi" }
 block-abi = { path = "lib/block-abi" }
 display-abi = { path = "lib/display-abi" }
+ext4 = { path = "lib/ext4" }
 input-abi = { path = "lib/input-abi" }
 log-abi = { path = "lib/log-abi" }
 platform-abi = { path = "lib/platform-abi" }

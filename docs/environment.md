@@ -25,6 +25,7 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 | `dtc` | Наложение оверлея на дерево платы (`dtc`, `fdtoverlay`, `fdtput`) |
 | `similarity-rs` | Проверка дублирования |
 | `cargo-fuzz` | Сборка и запуск fuzz-целей |
+| e2fsprogs (`mke2fs`, `e2fsck`) | Образы ext4 host-тестов и seeds fuzz-цели |
 
 Для QEMU-разработки на Debian bookworm `qemu-system-arm` ставится из bookworm-backports:
 
@@ -32,7 +33,7 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 cargo install cargo-binutils
 echo "deb http://deb.debian.org/debian bookworm-backports main" | sudo tee /etc/apt/sources.list.d/bookworm-backports.list
 sudo apt-get update
-sudo apt-get install -y gcc g++ libc6-dev meson ninja-build cmake unzip xz-utils
+sudo apt-get install -y gcc g++ libc6-dev meson ninja-build cmake unzip xz-utils e2fsprogs
 sudo apt-get install -y -t bookworm-backports qemu-system-arm
 ```
 
@@ -55,11 +56,13 @@ macOS не поддерживает ELF.
 ### macOS
 
 Пакет `lld` предоставляет `ld.lld`, пакет `llvm` — `clang` и `llvm-ar`.
-Каталог `bin` пакета `llvm` добавляется в `PATH` вручную:
+Каталог `bin` пакета `llvm` и каталог `sbin` пакета `e2fsprogs` добавляются в `PATH`
+вручную:
 
 ```bash
-brew install meson ninja cmake lld llvm dtc
+brew install meson ninja cmake lld llvm dtc e2fsprogs
 export PATH="$(brew --prefix llvm)/bin:$PATH"
+export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 ```
 
 Эта настройка выбирает `clang` из пакета `llvm`. `clang` от Apple также

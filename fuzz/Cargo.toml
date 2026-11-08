@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 component-abi = { path = "../lib/component-abi" }
+ext4 = { path = "../lib/ext4" }
 fdt = { path = "../lib/fdt" }
 filesystem = { path = "../lib/filesystem" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
@@ -53,6 +54,13 @@ bench = false
 [[bin]]
 name = "syscall_arg_decode"
 path = "fuzz_targets/syscall_arg_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext4_volume_walk"
+path = "fuzz_targets/ext4_volume_walk.rs"
 test = false
 doc = false
 bench = false

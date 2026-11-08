@@ -35,6 +35,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4"
+version = "0.1.0"
+
+[[package]]
 name = "fdt"
 version = "0.1.0"
 dependencies = [
@@ -118,6 +122,7 @@ name = "mobile-fuzz"
 version = "0.0.0"
 dependencies = [
  "component-abi",
+ "ext4",
  "fdt",
  "filesystem",
  "filesystem-abi",

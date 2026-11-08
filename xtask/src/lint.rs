@@ -14,6 +14,7 @@ use clap::Args;
 
 use crate::{
     context::project_root,
+    ext4_images,
     layers::{ArchEntry, Profile, Workspace, arch_registry, registered, workspaces},
     race, shell, userland,
 };
@@ -64,10 +65,14 @@ pub(crate) fn clippy(args: &ClippyArgs) -> Result<()> {
 pub(crate) fn test() -> Result<()> {
     let root = project_root();
     let host = race::host_target()?;
+
+    ext4_images::write_test_images(&root)?;
+
     let mut invocations = Vec::new();
     for workspace in workspaces(&root)? {
         invocations.extend(test_commands(&workspace, &root, &host));
     }
+
     run_all(&invocations, "test")
 }
 

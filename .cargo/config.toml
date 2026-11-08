@@ -7,3 +7,6 @@ linker = "rust-lld"
 
 [alias]
 xtask = "run --manifest-path tools/Cargo.toml --package xtask --target-dir target/xtask --"
+
+[env]
+MOLECULAR_EXT4_FIXTURES = { value = "target/ext4-fixtures", relative = true }

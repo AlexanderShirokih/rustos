@@ -88,6 +88,7 @@ jobs:
       matrix:
         target:
           [
+            ext4_volume_walk,
             fdt_parse_walk,
             ipc_wire_decode,
             ramfs_ops,

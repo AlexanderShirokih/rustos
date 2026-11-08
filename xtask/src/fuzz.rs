@@ -7,11 +7,12 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use userland_image_tool::userland_image_seeds;
+use userland_image_tool::{ImageSeed, userland_image_seeds};
 
-use crate::{context::project_root, shell};
+use crate::{context::project_root, ext4_images, shell};
 
 const TARGETS: &[&str] = &[
+    "ext4_volume_walk",
     "fdt_parse_walk",
     "ipc_wire_decode",
     "ramfs_ops",
@@ -65,6 +66,10 @@ pub(crate) fn run(target: &str, seconds: u64) -> Result<()> {
 
 fn write_seeds(fuzz_dir: &Path, target: &str) -> Result<Option<PathBuf>> {
     let seeds = match target {
+        "ext4_volume_walk" => vec![ImageSeed {
+            name: "volume.img",
+            bytes: ext4_images::fuzz_seed(&project_root())?,
+        }],
         "userland_image_decode" => userland_image_seeds()?,
         _ => return Ok(None),
     };

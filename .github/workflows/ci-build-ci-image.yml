@@ -94,6 +94,8 @@ jobs:
         ld.lld --version
         meson --version
         ninja --version
+        mke2fs -V
+        e2fsck -V
         cargo xtask libc-src
         cargo xtask check-layers
 

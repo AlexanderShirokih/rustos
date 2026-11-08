@@ -9,7 +9,7 @@ use log_relay::{LogRelayThread, SourceNames};
 use runtime::Mutex;
 use userland_image::BootPlan;
 
-use crate::system::owned;
+use crate::records::owned;
 
 /// Общий список имён источников. Relay использует его при обработке сообщения.
 #[derive(Clone)]

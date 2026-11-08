@@ -1,10 +1,4 @@
-use alloc::string::String;
-
-use bootstrap_abi::features;
-use component_abi::{
-    ComponentManifest, ManifestExport, ManifestRequirement, RequirementDeclaration,
-};
-use ipc::Protocol as _;
+use component_abi::RequirementDeclaration;
 use syscall::ProcessName;
 use userland::DecodedProgram;
 
@@ -22,40 +16,4 @@ pub struct Component<'a> {
 /// Требование runtime-импортёра.
 pub struct ImporterRequirement {
     pub declaration: RequirementDeclaration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Plan,
-    Index,
-}
-
-pub(crate) struct Record<'a> {
-    pub(crate) name: String,
-    pub(crate) executable: &'a str,
-    pub(crate) origin: Origin,
-    pub(crate) manifest: ComponentManifest<'a>,
-    pub(crate) restarts: u32,
-}
-
-impl<'a> Record<'a> {
-    pub(crate) fn requirement(&self, name: &str) -> Option<ManifestRequirement<'a>> {
-        self.manifest
-            .requirements()
-            .find(|requirement| requirement.name() == name)
-    }
-
-    pub(crate) fn export(&self, protocol: &str) -> Option<ManifestExport<'a>> {
-        self.manifest
-            .exports()
-            .find(|export| export.protocol() == protocol)
-    }
-
-    pub(crate) fn publisher(&self) -> bool {
-        self.origin == Origin::Plan
-            && self
-                .manifest
-                .requirements()
-                .any(|requirement| requirement.protocol() == features::Protocol::ID)
-    }
 }

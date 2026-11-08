@@ -13,7 +13,10 @@ use kernel_objects::{Delivery, IssuedHandle, kind};
 use log_abi::{JournalError, LogRing, journal};
 use runtime::Mutex;
 
-use crate::system::{Holder, RootSystem};
+use crate::{
+    builtin::BuiltIn,
+    system::{Holder, RootSystem},
+};
 
 type Shared = Arc<Mutex<RootSystem<'static>>>;
 type Debt = IssuedHandle<kind::Reply>;
@@ -36,9 +39,15 @@ impl Control {
         let caller = control.system.lock().caller(incoming.resources.badge);
 
         let served = match caller {
-            Some(Holder::Image(_)) => image::dispatch(&**control, incoming).map(|()| None),
-            Some(Holder::Features(_)) => features::dispatch(&**control, incoming).map(|()| None),
-            Some(Holder::Journal(_)) => journal::dispatch(&**control, incoming).map(|()| None),
+            Some(Holder::Served(BuiltIn::Image, _)) => {
+                image::dispatch(&**control, incoming).map(|()| None)
+            }
+            Some(Holder::Served(BuiltIn::Features, _)) => {
+                features::dispatch(&**control, incoming).map(|()| None)
+            }
+            Some(Holder::Served(BuiltIn::Journal, _)) => {
+                journal::dispatch(&**control, incoming).map(|()| None)
+            }
             _ => component_startup::serve(control, incoming),
         };
 

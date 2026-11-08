@@ -9,6 +9,7 @@ mod artifacts;
 mod build;
 mod check;
 mod context;
+mod ext4_images;
 mod fetch;
 mod fmt;
 mod fuzz;

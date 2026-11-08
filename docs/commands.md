@@ -120,6 +120,9 @@ cargo xtask userland doc --no-deps --workspace
 
 Размещение и уровни тестов описаны в [testing.md](testing.md).
 `cargo xtask test` запускает host-тесты профилей `common` и `host`.
+Перед ними команда пересоздаёт в `target/ext4-fixtures` образы ext4 из дерева файлов
+программами e2fsprogs ([environment.md](environment.md#host-зависимости)). Каталог образов
+тесты получают из переменной `MOLECULAR_EXT4_FIXTURES`.
 
 ```text
 cargo xtask qemu-test [--timeout <seconds>] [--spec <path>] [--durations <n>] [<filter>]
