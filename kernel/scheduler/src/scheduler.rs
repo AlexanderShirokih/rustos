@@ -1775,6 +1775,16 @@ where
         }
     }
 
+    pub(super) fn current_thread(&self) -> Option<&Thread<A>> {
+        self.threads.get(self.current()?)
+    }
+
+    pub(super) fn current_thread_mut(&mut self) -> Option<&mut Thread<A>> {
+        let current_id = self.current()?;
+
+        self.threads.get_mut(current_id)
+    }
+
     pub(super) fn current_ipc_buffer_va(&self) -> Option<VirtualAddress> {
         let current_id = self.current_cpu()?.current();
         Some(self.threads.get(current_id)?.ipc_buffer_va()?.as_virtual())

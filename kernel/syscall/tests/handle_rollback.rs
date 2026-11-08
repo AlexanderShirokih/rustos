@@ -22,6 +22,7 @@ use capability::{
 };
 use kbase::{LockCell, MutexCell};
 use memory::{MemFlags, UserVmContext, frame_allocator::FrameAllocator, testing::PageMapper};
+use syscall::UserExceptionHandler;
 use syscall_kernel::{SyscallError, SyscallOp};
 
 use crate::common::{TableRuntime, install, test_lock, user_vm_allocator};
@@ -82,6 +83,15 @@ impl syscall_kernel::SyscallRuntime for StubSyscallRuntime {
     fn current_process_object(&self) -> Option<Arc<ProcessObject>> {
         None
     }
+
+    fn current_exception_handler(&self) -> Option<UserExceptionHandler> {
+        None
+    }
+    fn set_current_exception_handler(&self, _handler: Option<UserExceptionHandler>) {}
+    fn current_handling_exception(&self) -> bool {
+        false
+    }
+    fn set_current_handling_exception(&self, _handling: bool) {}
 
     fn thread_in_current_process(&self, _t: &Arc<ThreadObject>) -> Option<bool> {
         None

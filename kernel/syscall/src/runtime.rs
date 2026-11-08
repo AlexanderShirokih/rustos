@@ -7,6 +7,7 @@ use capability::{
 use kbase::MutexCell;
 use memory::{UserVmContext, frame_allocator::FrameAllocator};
 use spin::Once;
+use syscall::UserExceptionHandler;
 
 /// Снимок IPC-контекста текущего потока: user-VM его процесса, VA IPC-буфера
 /// и handle-таблица.
@@ -45,6 +46,15 @@ pub trait SyscallRuntime: Send + Sync {
     /// `None`, если планировщик ещё не инициализирован и текущий процесс не
     /// определён.
     fn current_process_object(&self) -> Option<Arc<ProcessObject>>;
+
+    fn current_exception_handler(&self) -> Option<UserExceptionHandler>;
+
+    /// Ставит обработчик исключений текущего потока либо снимает его при `None`.
+    fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>);
+
+    fn current_handling_exception(&self) -> bool;
+
+    fn set_current_handling_exception(&self, handling: bool);
 
     /// Принадлежит ли поток процессу текущего потока. `None`, если поток или текущий поток
     /// уже убран из таблицы потоков.

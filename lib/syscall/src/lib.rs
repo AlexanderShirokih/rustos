@@ -4,7 +4,8 @@
 //! [`SyscallOp`] называет номер операции, [`SyscallError`] - код отказа, [`Rights`] - права
 //! capability, [`Handle`] - номер в таблице процесса вместе с меткой вида объекта из
 //! [`kind`]. [`IpcBuffer`] задаёт раскладку буфера IPC потока, [`UserImageDescAbi`] и
-//! [`UserSegmentAbi`] - раскладку образа процесса при запуске.
+//! [`UserSegmentAbi`] - раскладку образа процесса при запуске, [`UserExceptionFrame`] -
+//! кадр исключения на стеке обработчика исключений потока.
 //!
 //! Крейт не делает системных вызовов и не зависит от архитектуры. Обёртки вызовов лежат в
 //! `syscall-user`, разбор со стороны ядра - в `syscall-kernel`.
@@ -13,6 +14,8 @@
 #![feature(const_cmp, const_trait_impl)]
 
 mod error;
+mod exception_frame;
+mod exception_handler;
 mod flags;
 mod handle;
 mod ipc_buffer;
@@ -30,6 +33,8 @@ mod syscallop;
 mod timeout;
 
 pub use error::{SYSCALL_RETURN_TIMEOUT, SyscallError};
+pub use exception_frame::{USER_EXCEPTION_FRAME_SIZE, UserExceptionFrame, UserExceptionKind};
+pub use exception_handler::{UserExceptionHandler, UserFrameAddress};
 pub use flags::{
     InvalidUserMemFlags, MEMORY_ALLOCATE_GUARD_PAGE, MEMORY_REGION_CONTIGUOUS,
     MEMORY_REGION_WRITE_COMBINING, RemapFlags, UserMemFlags,

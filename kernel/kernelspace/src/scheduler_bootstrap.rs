@@ -12,6 +12,7 @@ use scheduler::{
     ArchContext, Bootstrapped, Scheduler, SchedulerConfig, SchedulerHandle, SchedulerService,
     TimerSource, Uninit,
 };
+use syscall::UserExceptionHandler;
 
 use crate::{
     kernel_context::KernelContext,
@@ -108,6 +109,22 @@ where
 
     fn current_process_object(&self) -> Option<Arc<ProcessObject>> {
         self.handle.current_process_object()
+    }
+
+    fn current_exception_handler(&self) -> Option<UserExceptionHandler> {
+        self.handle.current_exception_handler()
+    }
+
+    fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>) {
+        self.handle.set_current_exception_handler(handler);
+    }
+
+    fn current_handling_exception(&self) -> bool {
+        self.handle.current_handling_exception()
+    }
+
+    fn set_current_handling_exception(&self, handling: bool) {
+        self.handle.set_current_handling_exception(handling);
     }
 
     fn thread_in_current_process(&self, thread: &Arc<ThreadObject>) -> Option<bool> {

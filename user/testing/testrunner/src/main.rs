@@ -51,6 +51,8 @@ mod cxx_selftest;
 mod display;
 mod display_fixture_protocol;
 mod doom_touch;
+mod exception_delivery;
+mod exception_fixture_protocol;
 mod executor;
 mod failing_filesystem;
 mod filesystem;

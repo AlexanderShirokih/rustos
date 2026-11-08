@@ -9,6 +9,10 @@ use syscall::{SyscallError, WAIT_MANY_MAX_COUNT, WakeCount};
 
 use super::{
     error::{encode_return, map_ipc_error},
+    exception::{
+        DeliveryRefusal, USER_EXCEPTION_EXIT_CODE, UserExceptionContext, deliver_user_exception,
+        sys_exception_handler_set, sys_exception_return,
+    },
     numbers::{SyscallOp, op_from_raw},
     runtime::runtime as syscall_runtime,
     user_io::{copy_in, validate_user_ptr},
@@ -21,9 +25,11 @@ pub enum Origin {
     Kernel,
 }
 
+const DELIVERED_TO_HANDLER_OP: u16 = 0;
+
 /// Доступ к регистровому контексту syscall-вызова. Реализуется
 /// платформенным слоем для своего trap-фрейма.
-pub trait SyscallFrame {
+pub trait SyscallFrame: UserExceptionContext {
     fn op_raw(&self) -> u16;
 
     /// Аргумент `i` (0..=5). Для `i >= 6` поведение не определено.
@@ -39,11 +45,17 @@ pub trait SyscallFrame {
 
 /// Главная точка входа декодирует op, диспатчит на handler и кодирует результат.
 /// Для `ThreadExit` и `ProcessExit` не возвращается. Поток снимаемого процесса возвращается
-/// отсюда и завершается на границе возврата в EL0.
+/// отсюда и завершается на границе возврата в EL0. Номер `0` доставляется обработчику
+/// исключений потока, а без обработчика даёт `BadSyscall`.
 #[allow(clippy::too_many_lines)]
 pub fn dispatch(frame: &mut dyn SyscallFrame) {
     if frame.origin() == Origin::Kernel {
         frame.set_return(SyscallError::KernelOriginated.into());
+        return;
+    }
+
+    if frame.op_raw() == DELIVERED_TO_HANDLER_OP {
+        deliver_svc(frame);
         return;
     }
 
@@ -185,6 +197,16 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
             capability::thread_yield();
             frame.set_return(0);
         }
+        SyscallOp::ThreadExceptionHandlerSet => {
+            let r = sys_exception_handler_set(frame.arg(0), frame.arg(1), frame.arg(2));
+            frame.set_return(encode_return(r));
+        }
+        SyscallOp::ThreadExceptionReturn => {
+            let frame_va = frame.arg(0);
+            if let Err(e) = sys_exception_return(frame, frame_va) {
+                frame.set_return(e.into());
+            }
+        }
         SyscallOp::MemoryCreateVirtual => {
             let r = super::memory::sys_memory_create_virtual(
                 frame.arg(0),
@@ -230,6 +252,16 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
         SyscallOp::IrqAck => {
             let r = super::irq::sys_irq_ack(frame.arg(0));
             frame.set_return(encode_return(r));
+        }
+    }
+}
+
+fn deliver_svc(frame: &mut dyn SyscallFrame) {
+    match deliver_user_exception(frame) {
+        Ok(()) => {}
+        Err(DeliveryRefusal::NoHandler) => frame.set_return(SyscallError::BadSyscall.into()),
+        Err(DeliveryRefusal::Handling | DeliveryRefusal::StackUnavailable) => {
+            capability::process_exit(USER_EXCEPTION_EXIT_CODE)
         }
     }
 }
@@ -416,9 +448,25 @@ mod tests {
         }
     }
 
+    impl UserExceptionContext for MockFrame {
+        fn save_user_state(&self) -> syscall::UserExceptionFrame {
+            unimplemented!("dispatch unit tests do not deliver exceptions")
+        }
+        fn load_user_state(&mut self, _frame: &syscall::UserExceptionFrame) {
+            unimplemented!("dispatch unit tests do not return from handlers")
+        }
+        fn enter_handler(
+            &mut self,
+            _handler: &syscall::UserExceptionHandler,
+            _frame: &super::super::exception::WrittenFrame,
+        ) {
+            unimplemented!("dispatch unit tests do not deliver exceptions")
+        }
+    }
+
     #[test]
     fn unknown_op_returns_bad_syscall() {
-        let mut f = MockFrame::user(0x57, [0; 6]);
+        let mut f = MockFrame::user(0x59, [0; 6]);
         dispatch(&mut f);
         assert_eq!(f.returned, Some(i64::from(SyscallError::BadSyscall)));
     }

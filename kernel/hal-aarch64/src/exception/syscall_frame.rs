@@ -11,7 +11,7 @@
 
 use syscall_kernel::{Origin, SyscallFrame};
 
-use super::{exceptions::ExceptionFrame, originates_from_el0};
+use super::exceptions::ExceptionFrame;
 
 const ARG_COUNT: usize = 6;
 
@@ -35,7 +35,7 @@ impl SyscallFrame for ExceptionFrame {
     }
 
     fn origin(&self) -> Origin {
-        if originates_from_el0(self.spsr) {
+        if self.spsr.originates_from_el0() {
             Origin::User
         } else {
             Origin::Kernel

@@ -29,6 +29,7 @@ pub use svc::{
     port_send, port_send_async, process_create, process_exit, process_exit_code,
     process_load_image, process_resource_self, process_self, process_start, process_terminate,
     resource_split, signal_create, signal_set, signal_wait_many, signal_wait_one, thread_create,
-    thread_exit, thread_exit_code, thread_self, thread_terminate, thread_yield,
+    thread_exception_handler_set, thread_exception_return, thread_exit, thread_exit_code,
+    thread_self, thread_terminate, thread_yield,
 };
 pub use syscall;

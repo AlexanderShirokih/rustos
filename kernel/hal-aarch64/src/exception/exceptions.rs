@@ -4,16 +4,16 @@ use core::{
 };
 
 use kbase::StaticString;
+use syscall_kernel::USER_EXCEPTION_EXIT_CODE;
 
 use super::{
     esr::{Esr, ExceptionClass},
     gpreg::GpReg,
-    originates_from_el0,
+    spsr::Spsr,
 };
 use crate::write_sysreg;
 
 const EXCEPTION_BUF_SIZE: usize = 2048;
-const USER_EXCEPTION_EXIT_CODE: i32 = -1;
 
 const _: () = assert!(
     size_of::<ExceptionFrame>().is_multiple_of(16),
@@ -49,7 +49,7 @@ pub(crate) struct ExceptionFrame {
     /// Exception Link Register - адрес возврата.
     pub elr: u64,
     /// Saved Program Status Register.
-    pub spsr: u64,
+    pub spsr: Spsr,
     /// Exception Syndrome Register - описание причины исключения.
     pub esr: Esr,
     /// Fault Address Register - адрес, вызвавший исключение (для aborts).
@@ -186,7 +186,7 @@ extern "C" fn exception_handler(frame: &mut ExceptionFrame, kind: ExceptionKind)
 extern "C" fn exception_exit(frame: &ExceptionFrame) {
     // Граница возврата в EL0. Кадры обработчика уже размотаны, IRQ подтверждено, и поток с
     // запросом выхода завершается здесь, не вернувшись в код пользователя.
-    if originates_from_el0(frame.spsr) {
+    if frame.spsr.originates_from_el0() {
         capability::exit_if_requested();
     }
 }
@@ -261,7 +261,10 @@ fn sync_handler(frame: &mut ExceptionFrame) {
         return;
     }
 
-    if originates_from_el0(frame.spsr) {
+    if frame.spsr.originates_from_el0() {
+        if syscall_kernel::deliver_user_exception(frame).is_ok() {
+            return;
+        }
         let process_name = capability::current_process_name();
         klog::error!(
             "EL0 exception in '{}': {}, ESR={:#010x} ELR={:#018x} FAR={:#018x} SP_EL0={:#018x} LR={:#018x}",

@@ -2,6 +2,7 @@ use alloc::sync::Arc;
 
 use capability::{CancelTarget, ThreadObject};
 use memory::{MemoryRegion, virtual_address::PageAlignedVirtualAddress};
+use syscall::UserExceptionHandler;
 
 use super::arch::{ArchContext, CpuId, ThreadStack};
 use crate::{Priority, ProcessId, ThreadId};
@@ -51,6 +52,8 @@ pub struct Thread<A: ArchContext> {
     blocked_cancel: Option<Arc<dyn CancelTarget>>,
     exit_request: Option<i32>,
     deferred_cleanup: usize,
+    exception_handler: Option<UserExceptionHandler>,
+    handling_exception: bool,
 }
 
 impl<A: ArchContext> Thread<A> {
@@ -78,6 +81,8 @@ impl<A: ArchContext> Thread<A> {
             blocked_cancel: None,
             exit_request: None,
             deferred_cleanup: 0,
+            exception_handler: None,
+            handling_exception: false,
         }
     }
 
@@ -174,6 +179,24 @@ impl<A: ArchContext> Thread<A> {
 
     pub fn set_exit_request(&mut self, code: i32) {
         self.exit_request = Some(code);
+    }
+
+    /// Обработчик исключений потока. Новый поток создаётся без обработчика.
+    pub fn exception_handler(&self) -> Option<UserExceptionHandler> {
+        self.exception_handler
+    }
+
+    pub fn set_exception_handler(&mut self, handler: Option<UserExceptionHandler>) {
+        self.exception_handler = handler;
+    }
+
+    /// Признак стоит от доставки исключения до возврата из обработчика.
+    pub fn handling_exception(&self) -> bool {
+        self.handling_exception
+    }
+
+    pub fn set_handling_exception(&mut self, handling: bool) {
+        self.handling_exception = handling;
     }
 
     pub(super) fn defer_cleanup(&mut self) {

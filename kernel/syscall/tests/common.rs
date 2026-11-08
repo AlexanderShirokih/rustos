@@ -18,7 +18,10 @@ use memory::{
     user_vm_allocator::UserVmAllocator,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
-use syscall_kernel::{Origin, SyscallFrame, SyscallOp, SyscallRuntime};
+use syscall::{UserExceptionFrame, UserExceptionHandler};
+use syscall_kernel::{
+    Origin, SyscallFrame, SyscallOp, SyscallRuntime, UserExceptionContext, WrittenFrame,
+};
 
 pub(crate) const USER_VM_ARENA_BASE: usize = 0x1000_0000;
 pub(crate) const USER_VM_ARENA_END: usize = 0x1100_0000;
@@ -37,12 +40,15 @@ pub(crate) struct StubSyscallRuntime {
     user_vm: Mutex<Option<UserVm>>,
     ipc_buffer_va: Mutex<Option<u64>>,
     frame_allocator: Mutex<Option<&'static (dyn FrameAllocator + Send + Sync)>>,
+    exception_handler: Mutex<Option<UserExceptionHandler>>,
+    handling_exception: Mutex<bool>,
 }
 
 pub(crate) struct TestFrame {
-    op: u16,
-    args: [u64; 6],
-    ret: i64,
+    pub(crate) op: u16,
+    pub(crate) args: [u64; 6],
+    pub(crate) ret: i64,
+    pub(crate) user: UserExceptionFrame,
 }
 
 impl TableRuntime {
@@ -102,6 +108,10 @@ impl StubSyscallRuntime {
         *self.ipc_buffer_va.lock().unwrap() = Some(va);
     }
 
+    pub(crate) fn set_handling_exception(&self, handling: bool) {
+        *self.handling_exception.lock().unwrap() = handling;
+    }
+
     pub(crate) fn set_frame_allocator(
         &self,
         allocator: &'static (dyn FrameAllocator + Send + Sync),
@@ -126,6 +136,18 @@ impl SyscallRuntime for StubSyscallRuntime {
     }
     fn current_process_object(&self) -> Option<Arc<ProcessObject>> {
         None
+    }
+    fn current_exception_handler(&self) -> Option<UserExceptionHandler> {
+        *self.exception_handler.lock().unwrap()
+    }
+    fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>) {
+        *self.exception_handler.lock().unwrap() = handler;
+    }
+    fn current_handling_exception(&self) -> bool {
+        *self.handling_exception.lock().unwrap()
+    }
+    fn set_current_handling_exception(&self, handling: bool) {
+        self.set_handling_exception(handling);
     }
     fn thread_in_current_process(&self, _thread: &Arc<ThreadObject>) -> Option<bool> {
         None
@@ -159,6 +181,32 @@ impl SyscallRuntime for StubSyscallRuntime {
         _spec: UserStartSpec,
     ) -> Result<Arc<ThreadObject>, StartProcessError> {
         Ok(ThreadObject::new())
+    }
+}
+
+impl TestFrame {
+    pub(crate) fn new(op: u16, args: [u64; 6]) -> Self {
+        Self {
+            op,
+            args,
+            ret: 0,
+            user: UserExceptionFrame::zeroed(),
+        }
+    }
+}
+
+impl UserExceptionContext for TestFrame {
+    fn save_user_state(&self) -> UserExceptionFrame {
+        self.user
+    }
+    fn load_user_state(&mut self, frame: &UserExceptionFrame) {
+        self.user = *frame;
+    }
+    fn enter_handler(&mut self, handler: &UserExceptionHandler, frame: &WrittenFrame) {
+        self.user.pc = handler.entry();
+        self.user.regs[0] = frame.address();
+        self.user.sp = frame.address();
+        self.user.tpidr_el0 = handler.tls();
     }
 }
 
@@ -207,11 +255,7 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 pub(crate) fn dispatch(op: SyscallOp, args: [u64; 6]) -> Result<u64, i64> {
-    let mut frame = TestFrame {
-        op: op as u16,
-        args,
-        ret: 0,
-    };
+    let mut frame = TestFrame::new(op as u16, args);
     syscall_kernel::dispatch(&mut frame);
     u64::try_from(frame.ret).map_err(|_| frame.ret)
 }

@@ -2,8 +2,9 @@
 //! результат обратно во фрейм.
 //!
 //! Платформенный слой реализует [`SyscallFrame`] для своего trap-фрейма и передаёт фрейм в
-//! [`dispatch`]. Номер операции назван [`SyscallOp`], отказ - [`SyscallError`]. Оба типа
-//! объявлены ABI-крейтом `syscall` и реэкспортированы отсюда.
+//! [`dispatch`], а прочее синхронное исключение EL0 - в [`deliver_user_exception`]. Номер
+//! операции назван [`SyscallOp`], отказ - [`SyscallError`]. Оба типа объявлены ABI-крейтом
+//! `syscall` и реэкспортированы отсюда.
 //!
 //! [`install_runtime`] связывает слой с планировщиком реализацией [`SyscallRuntime`]. Подъём
 //! ядра вызывает её один раз до первого системного вызова.
@@ -17,6 +18,7 @@ extern crate std;
 
 mod bridge;
 mod error;
+mod exception;
 mod flags;
 mod irq;
 mod memory;
@@ -33,6 +35,10 @@ const _: () = assert!(
 );
 
 pub use bridge::{Origin, SyscallFrame, dispatch};
+pub use exception::{
+    DeliveryRefusal, USER_EXCEPTION_EXIT_CODE, UserExceptionContext, WrittenFrame,
+    deliver_user_exception,
+};
 pub use numbers::SyscallOp;
 pub use runtime::{CurrentIpcContext, SyscallRuntime, install_runtime};
 pub use syscall::{

@@ -9,7 +9,7 @@ use capability::{
 };
 use kbase::{LockCell, MutexCell, StaticString};
 use memory::{UserVmContext, virtual_address::VirtualAddress};
-use syscall::MAX_PROCESS_NAME_LEN;
+use syscall::{MAX_PROCESS_NAME_LEN, UserExceptionHandler};
 
 use super::{
     arch::{ArchContext, ArchCpu, TimerSource, with_preemption_disabled},
@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     PreparedUserProcess, PreparedUserProcessError, SchedulerService, SpawnConfig, SpawnError,
-    ThreadId,
+    Thread, ThreadId,
 };
 
 const NO_CURRENT_THREAD_TOKEN: WaitToken = WaitToken::new(core::num::NonZeroU64::MAX);
@@ -161,6 +161,36 @@ where
             .with_lock(|inner| inner.spawn_prepared_user_process(prepared));
         release_deferred_handles(&self.inner);
         result
+    }
+
+    /// Обработчик исключений текущего потока. `None` без обработчика и до bootstrap.
+    pub fn current_exception_handler(&self) -> Option<UserExceptionHandler> {
+        self.inner
+            .with_lock(|inner| inner.current_thread()?.exception_handler())
+    }
+
+    pub fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>) {
+        self.inner.with_lock(|inner| {
+            if let Some(thread) = inner.current_thread_mut() {
+                thread.set_exception_handler(handler);
+            }
+        });
+    }
+
+    pub fn current_handling_exception(&self) -> bool {
+        self.inner.with_lock(|inner| {
+            inner
+                .current_thread()
+                .is_some_and(Thread::handling_exception)
+        })
+    }
+
+    pub fn set_current_handling_exception(&self, handling: bool) {
+        self.inner.with_lock(|inner| {
+            if let Some(thread) = inner.current_thread_mut() {
+                thread.set_handling_exception(handling);
+            }
+        });
     }
 
     pub fn current_thread_object(&self) -> Option<Arc<ThreadObject>> {

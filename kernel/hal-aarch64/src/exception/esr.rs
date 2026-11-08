@@ -1,3 +1,5 @@
+const ISS_FAR_NOT_VALID: u64 = 1 << 10;
+
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Esr(u64);
@@ -14,6 +16,21 @@ impl Esr {
 
     pub(crate) const fn iss(self) -> u32 {
         (self.0 & 0x1FF_FFFF) as u32
+    }
+
+    pub(crate) const fn fault_address_valid(self) -> bool {
+        match self.exception_class() {
+            ExceptionClass::InstructionAbortLower | ExceptionClass::DataAbortLower => {
+                self.0 & ISS_FAR_NOT_VALID == 0
+            }
+            ExceptionClass::PcAlignment | ExceptionClass::WatchpointLower => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "kernel-tests")]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 }
 

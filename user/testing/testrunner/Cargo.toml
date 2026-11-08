@@ -238,6 +238,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "exception-fixture"
+path = "src/exception_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "display-fixture"
 path = "src/display_fixture.rs"
 test = false

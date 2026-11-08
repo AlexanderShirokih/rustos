@@ -3,7 +3,8 @@
 /// Номер операции идёт immediate-полем ловушки, аргументы - в регистрах `arg0` и дальше
 /// по порядку, результат - в `arg0`. Отказ приходит отрицательным `-(SyscallError)`,
 /// парный результат кладётся вторым регистром. Номер вне этого набора даёт `BadSyscall`,
-/// вызов из контекста ядра - `KernelOriginated`.
+/// вызов из контекста ядра - `KernelOriginated`. Номер `0` у потока с обработчиком
+/// исключений ядро не исполняет, а доставляет обработчику (`Self::ThreadExceptionHandlerSet`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum SyscallOp {
@@ -284,6 +285,29 @@ pub enum SyscallOp {
     /// Возврат `0`.
     ThreadYield = 0x56,
 
+    /// Ставит обработчик исключений текущего потока вместо прежнего. Аргументы:
+    ///  - `arg0=entry` (адрес входа, кратен 4, а `0` снимает обработчик),
+    ///  - `arg1=stack_top` (вершина стека обработчика, ненулевая и кратная 16),
+    ///  - `arg2=tls` (`TPIDR_EL0` обработчика).
+    ///
+    /// Синхронное исключение EL0 и `svc #0` потока с обработчиком вне обработки ядро
+    /// доставляет обработчику. Кадр [`crate::UserExceptionFrame`] ложится ниже `stack_top`,
+    /// поток продолжает работу с `entry`, `x0` и `sp` равны адресу кадра, `TPIDR_EL0` -
+    /// `tls`. С этого момента до `Self::ThreadExceptionReturn` поток находится в обработке.
+    /// Новый поток создаётся без обработчика. Нарушение выравнивания - `InvalidArgument`,
+    /// и прежний обработчик остаётся в силе.
+    /// Возврат `0`.
+    ThreadExceptionHandlerSet = 0x57,
+
+    /// Загружает регистровое состояние потока из кадра [`crate::UserExceptionFrame`],
+    /// снимает признак обработки и возобновляет поток в EL0 с `pc` кадра. Аргумент:
+    ///  - `arg0=frame_va` (кратен 16).
+    ///
+    /// Из `pstate` кадра принимаются только флаги условий NZCV. Вызов допустим и вне
+    /// обработки. Невыровненный либо недоступный для чтения кадр - `InvalidArgument`.
+    /// Успешный вызов не возвращается к вызывающему коду.
+    ThreadExceptionReturn = 0x58,
+
     // 0x60..=0x6F - Memory CapabilityTarget.
     /// Создаёт `CapabilityTarget::Memory` с Virtual backing. Аргументы:
     ///  - `arg0=resource_handle` (требует `Rights::WRITE`, метерится `size_bytes / PAGE` страниц),
@@ -420,6 +444,8 @@ impl SyscallOp {
             0x54 => Some(Self::ThreadTerminate),
             0x55 => Some(Self::ThreadIpcBufferAddr),
             0x56 => Some(Self::ThreadYield),
+            0x57 => Some(Self::ThreadExceptionHandlerSet),
+            0x58 => Some(Self::ThreadExceptionReturn),
             0x60 => Some(Self::MemoryCreateVirtual),
             0x62 => Some(Self::MemorySlice),
             0x63 => Some(Self::MemoryMap),
@@ -474,6 +500,14 @@ mod tests {
         assert_eq!(SyscallOp::from_raw(0x54), Some(SyscallOp::ThreadTerminate));
         assert_eq!(SyscallOp::from_raw(0x56), Some(SyscallOp::ThreadYield));
         assert_eq!(
+            SyscallOp::from_raw(0x57),
+            Some(SyscallOp::ThreadExceptionHandlerSet)
+        );
+        assert_eq!(
+            SyscallOp::from_raw(0x58),
+            Some(SyscallOp::ThreadExceptionReturn)
+        );
+        assert_eq!(
             SyscallOp::from_raw(0x60),
             Some(SyscallOp::MemoryCreateVirtual)
         );
@@ -499,7 +533,7 @@ mod tests {
     fn from_raw_unknown_op() {
         assert_eq!(SyscallOp::from_raw(3), None);
         assert_eq!(SyscallOp::from_raw(0x32), None);
-        assert_eq!(SyscallOp::from_raw(0x57), None);
+        assert_eq!(SyscallOp::from_raw(0x59), None);
         assert_eq!(SyscallOp::from_raw(0x68), None);
         assert_eq!(SyscallOp::from_raw(0x6F), None);
         assert_eq!(SyscallOp::from_raw(0x49), None);

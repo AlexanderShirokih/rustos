@@ -215,8 +215,8 @@ macro_rules! svc_noreturn {
 }
 
 use syscall::{
-    Handle, IrqTrigger, ObjectKind, SyscallError, SyscallOp, Timeout, WaitItem, WaitableKind,
-    WakeCount, kind,
+    Handle, IrqTrigger, ObjectKind, SyscallError, SyscallOp, Timeout, UserExceptionFrame,
+    UserExceptionHandler, WaitItem, WaitableKind, WakeCount, kind,
 };
 
 use crate::IssuedHandle;
@@ -801,6 +801,44 @@ pub fn thread_yield() {
     // SAFETY: svc-immediate содержит номер операции. Нет аргументов. Память не передаётся ядру,
     // возврат не используется.
     unsafe { svc!(SyscallOp::ThreadYield) };
+}
+
+/// Ставит обработчик исключений текущего потока либо снимает его при `None`.
+/// Возврат: 0 либо `-(SyscallError)`.
+///
+/// # Safety
+///
+/// До снятия обработчика память ниже его вершины стека принадлежит обработчику. Ядро пишет
+/// туда кадр [`UserExceptionFrame`] при исключении потока, а обработчик работает на этом
+/// стеке. Вход обработчика принимает адрес кадра в `x0` и `sp` и не возвращается.
+pub unsafe fn thread_exception_handler_set(handler: Option<&UserExceptionHandler>) -> i64 {
+    let (entry, stack_top, tls) = handler.map_or((0, 0, 0), |handler| {
+        (handler.entry(), handler.stack_top(), handler.tls())
+    });
+
+    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x2. Память не передаётся
+    // ядру, владение стеком обработчика гарантирует вызывающий по контракту `unsafe fn`.
+    unsafe { svc!(SyscallOp::ThreadExceptionHandlerSet, entry, stack_top, tls) }
+}
+
+/// Загружает регистровое состояние потока из `frame` и продолжает поток с `frame.pc`.
+/// Успешный вызов не возвращается. Возврат: `-(SyscallError)` при отказе, `InvalidArgument`
+/// для кадра, недоступного для чтения.
+///
+/// # Safety
+///
+/// Кадр задаёт продолжение потока целиком. Его `pc`, `sp`, регистры и `TPIDR_EL0` описывают
+/// состояние, в котором код по `pc` корректно продолжит работу.
+pub unsafe fn thread_exception_return(frame: &UserExceptionFrame) -> i64 {
+    // SAFETY: svc-immediate содержит номер операции, x0 - адрес кадра, который ядро читает.
+    // Регистры после успешного вызова задаёт кадр по контракту `unsafe fn`, а при отказе
+    // ядро меняет только x0.
+    unsafe {
+        svc!(
+            SyscallOp::ThreadExceptionReturn,
+            core::ptr::from_ref(frame) as u64
+        )
+    }
 }
 
 /// Ставит вызов из IPC-буфера. Возвращает ожидаемый handle без `DUPLICATE` и `TRANSFER`.

@@ -3284,3 +3284,25 @@ fn a_ready_thread_of_higher_priority_cancels_the_handoff() {
         "a handoff must not overtake a thread of higher priority",
     );
 }
+
+#[test]
+fn exception_handler_and_handling_belong_to_the_current_thread() {
+    reset_switches();
+    let scheduler = TestScheduler::new(MockTimerSource(MockTimer::new()), TEST_CONFIG)
+        .bootstrap()
+        .ok()
+        .expect("bootstrap must succeed in tests");
+    let handle = scheduler.handle();
+    let handler = syscall::UserExceptionHandler::new(0x4000_1000, 0x4002_0000, 0x4003_0040)
+        .expect("valid handler");
+    handle.set_current_exception_handler(Some(handler));
+    handle.set_current_handling_exception(true);
+    assert_eq!(handle.current_exception_handler(), Some(handler));
+    assert!(handle.current_handling_exception());
+
+    let spawned = scheduler.spawn(SpawnConfig::new("spawned"), || {}).unwrap();
+    let running = scheduler.run();
+    assert_eq!(running.current(), Some(spawned));
+    assert_eq!(handle.current_exception_handler(), None);
+    assert!(!handle.current_handling_exception());
+}

@@ -23,6 +23,7 @@ use capability::{
 };
 use kbase::{LockCell, MutexCell};
 use memory::{UserVmContext, frame_allocator::FrameAllocator};
+use syscall::UserExceptionHandler;
 use syscall_kernel::{SyscallError, SyscallOp, SyscallRuntime};
 
 use crate::common::{dispatch, test_lock};
@@ -112,6 +113,14 @@ impl SyscallRuntime for SelfRuntime {
     fn current_process_object(&self) -> Option<Arc<ProcessObject>> {
         self.current_process.lock().unwrap().clone()
     }
+    fn current_exception_handler(&self) -> Option<UserExceptionHandler> {
+        None
+    }
+    fn set_current_exception_handler(&self, _handler: Option<UserExceptionHandler>) {}
+    fn current_handling_exception(&self) -> bool {
+        false
+    }
+    fn set_current_handling_exception(&self, _handling: bool) {}
     fn thread_in_current_process(&self, _t: &Arc<ThreadObject>) -> Option<bool> {
         *self.thread_in_current_process.lock().unwrap()
     }

@@ -177,6 +177,11 @@ path = "/no-access-fixture"
 
 [[programs]]
 package = "testrunner"
+bin = "exception-fixture"
+path = "/exception-fixture"
+
+[[programs]]
+package = "testrunner"
 bin = "crash-filesystem"
 path = "/crash-filesystem"
 
