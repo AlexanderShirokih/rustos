@@ -12,11 +12,12 @@ use capability::{
 };
 use kbase::{LockCell, MutexCell, StaticString};
 use memory::{
-    AccessMask, MappingBacking, MappingTag, MemFlags, MemoryRegion, PAGE_SIZE,
+    AccessMask, MemFlags, MemoryRegion, PAGE_SIZE,
     frame_allocator::FrameAllocator,
     memory_mapper::{AddressSpaceFactory, AddressSpaceHandle},
     range_allocator::AllocateError,
-    user_vm_allocator::UserVmAllocator,
+    user_vm_allocator::{UserVmAllocator, UserVmEntry},
+    user_vm_context::UserVmContext,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
 use syscall::{MAX_PROCESS_NAME_LEN, ProcessName};
@@ -29,7 +30,7 @@ use super::{
     cpu::Cpu,
     process::{Process, ProcessTable},
     ready_queue::QueuedThread,
-    thread::{IpcBufferSlot, Thread, ThreadState, UserReturn},
+    thread::{Thread, ThreadState, UserReturn},
     thread_table::ThreadTable,
     wait_queue::{SleepEntry, SleepQueue},
 };
@@ -1566,65 +1567,44 @@ where
             return Ok(());
         };
 
-        let Some(process) = self.processes.get(process_id) else {
+        let Some(user_vm) = self.process_user_vm(process_id)? else {
             return Ok(());
         };
-        let Some(user_vm) = process.user_vm() else {
-            return Ok(());
-        };
-        let user_vm = user_vm.clone();
-        let mapper_arc = process
-            .address_space()
-            .mapper_arc()
-            .ok_or(SpawnError::AddressSpaceCreationFailed)?;
 
         // Заполненная таблица отвергает поток до выделения кадра, иначе нехватка кадров скрыла
         // бы `MappingTableFull`.
         user_vm
+            .allocator()
             .with_lock(|alloc| alloc.ensure_free_slot())
             .map_err(ipc_buffer_allocate_err)?;
         let region = MemoryRegion::create_virtual(fa, IPC_BUFFER_PAGES, AccessMask::RW)
             .map_err(|_| SpawnError::IpcBufferAllocationFailed)?
-            .zero(&*mapper_arc);
+            .zero(user_vm.mapper());
         let region = Arc::new(region);
-        let flags = MemFlags::user_rw();
-        let grant = region.access_mask();
 
-        let size = PAGE_SIZE;
-        let allocated = user_vm
-            .with_lock(|alloc| {
-                alloc.allocate(
-                    size,
-                    MappingTag {
-                        backing: Some(MappingBacking {
-                            region: region.clone(),
-                            // IPC-буфер не имеет публичной капы - отзывать нечего.
-                            revocation: None,
-                        }),
-                        grant,
-                    },
-                )
-            })
-            .map_err(ipc_buffer_allocate_err)?;
-        let base = allocated.base();
+        let base = user_vm.install_range(
+            PAGE_SIZE,
+            |alloc| {
+                alloc
+                    .allocate(PAGE_SIZE, UserVmEntry::IpcBuffer(region.clone()))
+                    .map(|allocated| allocated.base())
+                    .map_err(ipc_buffer_allocate_err)
+            },
+            |mapper, base| {
+                region
+                    .install(mapper, base, MemFlags::user_rw())
+                    .map_err(|_| SpawnError::IpcBufferAllocationFailed)
+            },
+        )?;
 
-        if region.install(&*mapper_arc, base, flags).is_err() {
-            user_vm.with_lock(|alloc| {
-                let _ = alloc.free(base, size);
-            });
-            return Err(SpawnError::IpcBufferAllocationFailed);
-        }
-
-        let slot = IpcBufferSlot::new(base, region);
         let Some(thread) = self.threads.get_mut(thread_id) else {
-            // Регион не должен остаться висеть в user-AS без владельца.
+            // Буфер без потока занимал бы VA и кадр до сноса адресного пространства.
             debug_assert!(false, "ipc-buffer target thread must exist");
-            user_vm.with_lock(|alloc| {
-                let _ = alloc.free(base, size);
-            });
+            user_vm.unmap_ipc_buffer(base, PAGE_SIZE);
             return Err(SpawnError::IpcBufferAllocationFailed);
         };
-        thread.set_ipc_buffer(slot);
+        thread.set_ipc_buffer(base);
+
         Ok(())
     }
 
@@ -1637,40 +1617,28 @@ where
         let Some(base) = thread.ipc_buffer_va() else {
             return;
         };
-        let pid = thread.process();
 
-        let resources = self.processes.get(pid).map(|process| {
-            (
-                process.address_space().mapper_arc(),
-                process.user_vm().cloned(),
-            )
-        });
-        if let Some((mapper, user_vm)) = resources {
-            let size = PAGE_SIZE;
-            // Фрейм возвращается аллокатору только если PTE снят: живой PTE
-            // после "освобождения" фрейма = UAF-поверхность. NotMapped штатен
-            // (идемпотентный повторный вызов / уже снятый AS); любая другая
-            // ошибка unmap (block-split, misalign) - баг построения.
-            let unmapped = match mapper {
-                Some(mapper) => match mapper.unmap(base, PAGE_SIZE.get()) {
-                    Ok(()) | Err(memory::memory_mapper::MemoryUnmappingError::NotMapped) => true,
-                    Err(_e) => {
-                        debug_assert!(false, "unexpected unmap error for ipc-buffer");
-                        false
-                    }
-                },
-                None => true,
-            };
-            if unmapped && let Some(user_vm) = user_vm {
-                user_vm.with_lock(|alloc| {
-                    let _ = alloc.free(base, size);
-                });
-            }
+        if let Ok(Some(user_vm)) = self.process_user_vm(thread.process()) {
+            user_vm.unmap_ipc_buffer(base, PAGE_SIZE);
         }
-
         if let Some(thread) = self.threads.get_mut(thread_id) {
             let _ = thread.take_ipc_buffer();
         }
+    }
+
+    fn process_user_vm(&self, process_id: ProcessId) -> Result<Option<UserVmContext>, SpawnError> {
+        let Some(process) = self.processes.get(process_id) else {
+            return Ok(None);
+        };
+        let Some(allocator) = process.user_vm() else {
+            return Ok(None);
+        };
+        let mapper = process
+            .address_space()
+            .mapper_arc()
+            .ok_or(SpawnError::AddressSpaceCreationFailed)?;
+
+        Ok(Some(UserVmContext::new(mapper, allocator.clone())))
     }
 
     fn reap_pending_threads(&mut self) {
@@ -1798,6 +1766,7 @@ where
     }
 
     pub(crate) fn drop_prepared_thread(&mut self, thread_id: ThreadId) {
+        self.release_ipc_buffer(thread_id);
         let pid = self.threads.get(thread_id).map(Thread::process);
         if self.threads.remove(thread_id).is_none() {
             return;
@@ -2455,7 +2424,7 @@ struct TrampolinePayload {
 fn ipc_buffer_allocate_err(error: AllocateError) -> SpawnError {
     match error {
         AllocateError::OutOfSlots => SpawnError::MappingTableFull,
-        AllocateError::NotEnoughSpace | AllocateError::UnalignedSize => {
+        AllocateError::NotEnoughSpace | AllocateError::UnalignedSize | AllocateError::Occupied => {
             SpawnError::IpcBufferAllocationFailed
         }
     }

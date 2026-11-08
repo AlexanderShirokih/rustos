@@ -1,8 +1,11 @@
 //! Проверка memory-syscall из EL0 по выданному VA и содержимому страниц.
 
 use kernel_objects::{Error, Mapping, Resource};
-use runtime::{FAILED_EXIT_CODE, MemoryAccess, SUCCESS_EXIT_CODE, UserMemFlags, memory_free};
-use syscall::{RemapFlags, Rights, SyscallError};
+use runtime::{
+    FAILED_EXIT_CODE, MemoryAccess, SUCCESS_EXIT_CODE, UserMemFlags, memory_allocate,
+    memory_allocate_at, memory_free, memory_map_at, memory_remap, memory_reserve, memory_unmap,
+};
+use syscall::{MEMORY_MAP_REPLACE, RemapFlags, Rights, SyscallError};
 
 use crate::fixture::{JOIN_TIMEOUT, spawn_entry};
 
@@ -12,6 +15,7 @@ const NO_ACCESS_FIXTURE: &str = "/no-access-fixture/exec";
 const CODE_RESULT: u32 = 0x2A5;
 const MOVZ_X0_CODE_RESULT: u32 = 0xD280_0000 | (CODE_RESULT << 5);
 const RET_INSTRUCTION: u32 = 0xD65F_03C0;
+const SPAN_SIZE: u64 = 16 * PAGE_SIZE;
 
 #[test_harness::test]
 fn allocate_write_then_remap_readonly() {
@@ -140,4 +144,191 @@ fn read_of_no_access_page_terminates_process() {
     process.join(JOIN_TIMEOUT).expect("fixture terminates");
     let exit_code = process.exit_code().expect("exit code").cast_signed();
     test_harness::check!(![SUCCESS_EXIT_CODE, FAILED_EXIT_CODE].contains(&exit_code));
+}
+
+fn returned_va(ret: i64, call: &str) -> u64 {
+    u64::try_from(ret).unwrap_or_else(|_| panic!("{call} failed: {ret}"))
+}
+
+fn read_first_word(va: u64) -> u64 {
+    let slot = usize::try_from(va).expect("va fits usize") as *const u64;
+
+    // SAFETY: вызывающий передаёт базу страницы, отображённой тестом с правом чтения;
+    // 8-байтный доступ по ней выровнен и лежит в границах страницы.
+    unsafe { slot.read_volatile() }
+}
+
+fn write_and_read_back_first_word(va: u64, value: u64) {
+    let slot = usize::try_from(va).expect("va fits usize") as *mut u64;
+    // SAFETY: вызывающий передаёт базу RW-страницы, отображённой тестом; 8-байтный доступ по
+    // ней выровнен и лежит в границах страницы.
+    unsafe {
+        slot.write_volatile(value);
+        test_harness::check_eq!(slot.read_volatile(), value);
+    }
+}
+
+#[test_harness::test]
+fn reserve_lays_out_image_span_by_address() {
+    let resource = Resource::self_resource().expect("self metering resource");
+    let raw = returned_va(memory_reserve(0, 2 * SPAN_SIZE), "reserve with slack");
+    let span = raw.next_multiple_of(SPAN_SIZE);
+    if span > raw {
+        test_harness::check_eq!(memory_free(raw, span - raw), 0);
+    }
+    let slack_end = raw + 2 * SPAN_SIZE;
+    if slack_end > span + SPAN_SIZE {
+        test_harness::check_eq!(
+            memory_free(span + SPAN_SIZE, slack_end - span - SPAN_SIZE),
+            0
+        );
+    }
+    test_harness::check_eq!(memory_free(span + SPAN_SIZE / 2, SPAN_SIZE / 2), 0);
+    test_harness::check_eq!(
+        memory_reserve(span + SPAN_SIZE / 2, SPAN_SIZE / 2),
+        i64::try_from(span + SPAN_SIZE / 2).expect("va fits i64")
+    );
+
+    let text = resource
+        .create_virtual(2 * PAGE_SIZE, MemoryAccess::RW)
+        .expect("create text region");
+    let text_va = returned_va(
+        memory_map_at(
+            text.as_raw(),
+            2 * PAGE_SIZE,
+            UserMemFlags::ReadWrite.raw(),
+            span,
+        ),
+        "map text",
+    );
+    let data_va = span + 4 * PAGE_SIZE;
+    test_harness::check_eq!(
+        returned_va(
+            memory_allocate_at(
+                resource.as_raw(),
+                PAGE_SIZE,
+                UserMemFlags::ReadWrite.raw(),
+                data_va
+            ),
+            "allocate data",
+        ),
+        data_va
+    );
+    test_harness::check_eq!(text_va, span);
+    write_and_read_back_first_word(text_va + PAGE_SIZE, PATTERN);
+    write_and_read_back_first_word(data_va, !PATTERN);
+    test_harness::check_eq!(memory_free(data_va, PAGE_SIZE), 0);
+    test_harness::check_eq!(
+        memory_allocate_at(
+            resource.as_raw(),
+            PAGE_SIZE,
+            UserMemFlags::ReadWrite.raw(),
+            data_va
+        ),
+        i64::try_from(data_va).expect("va fits i64")
+    );
+    test_harness::check_eq!(
+        memory_remap(
+            span + 2 * PAGE_SIZE,
+            PAGE_SIZE,
+            UserMemFlags::ReadOnly.raw()
+        ),
+        SyscallError::NotFound.as_return_value()
+    );
+
+    let heap_va = span + 8 * PAGE_SIZE;
+    for page in 0..2 {
+        let va = heap_va + page * PAGE_SIZE;
+        test_harness::check_eq!(
+            returned_va(
+                memory_allocate_at(
+                    resource.as_raw(),
+                    PAGE_SIZE,
+                    UserMemFlags::ReadWrite.raw(),
+                    va
+                ),
+                "grow heap",
+            ),
+            va
+        );
+        write_and_read_back_first_word(va, PATTERN + page);
+    }
+    test_harness::check_eq!(
+        memory_free(text_va, PAGE_SIZE),
+        SyscallError::NotFound.as_return_value()
+    );
+
+    for (va, size) in [
+        (text_va, 2 * PAGE_SIZE),
+        (data_va, PAGE_SIZE),
+        (heap_va, PAGE_SIZE),
+        (heap_va + PAGE_SIZE, PAGE_SIZE),
+    ] {
+        test_harness::check_eq!(memory_free(va, size), 0);
+    }
+    drop(text);
+    test_harness::check_eq!(memory_free(span, SPAN_SIZE), 0);
+    test_harness::check_eq!(
+        memory_reserve(span, SPAN_SIZE),
+        i64::try_from(span).expect("va fits i64")
+    );
+    test_harness::check_eq!(memory_free(span, SPAN_SIZE), 0);
+}
+
+#[test_harness::test]
+fn unmap_splits_mapping_and_replace_swaps_segment() {
+    let resource = Resource::self_resource().expect("self metering resource");
+    let budget = resource
+        .split(4 * PAGE_SIZE)
+        .expect("budget for four pages");
+    let flags = UserMemFlags::ReadWrite.raw();
+    let base = returned_va(
+        memory_allocate(budget.as_raw(), 4 * PAGE_SIZE, flags),
+        "allocate four pages",
+    );
+    for page in 0..4 {
+        write_and_read_back_first_word(base + page * PAGE_SIZE, PATTERN + page);
+    }
+
+    test_harness::check_eq!(memory_unmap(base + PAGE_SIZE, 2 * PAGE_SIZE), 0);
+    test_harness::check_eq!(read_first_word(base), PATTERN);
+    test_harness::check_eq!(read_first_word(base + 3 * PAGE_SIZE), PATTERN + 3);
+    test_harness::check_eq!(
+        memory_allocate(budget.as_raw(), PAGE_SIZE, flags),
+        SyscallError::ResourceExhausted.as_return_value()
+    );
+
+    let hole = base + PAGE_SIZE;
+    test_harness::check_eq!(
+        returned_va(
+            memory_allocate_at(resource.as_raw(), PAGE_SIZE, flags, hole),
+            "allocate in the hole",
+        ),
+        hole
+    );
+    write_and_read_back_first_word(hole, !PATTERN);
+    test_harness::check_eq!(
+        returned_va(
+            memory_allocate_at(
+                resource.as_raw(),
+                2 * PAGE_SIZE,
+                flags | MEMORY_MAP_REPLACE,
+                hole
+            ),
+            "replace the hole segment",
+        ),
+        hole
+    );
+    test_harness::check_eq!(read_first_word(hole), 0);
+    test_harness::check_eq!(read_first_word(hole + PAGE_SIZE), 0);
+
+    test_harness::check_eq!(memory_free(base, PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(base + 3 * PAGE_SIZE, PAGE_SIZE), 0);
+    let refilled = returned_va(
+        memory_allocate(budget.as_raw(), 4 * PAGE_SIZE, flags),
+        "allocate the returned budget",
+    );
+    test_harness::check_eq!(memory_free(refilled, 4 * PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(hole, 2 * PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(hole, 2 * PAGE_SIZE), 0);
 }

@@ -231,7 +231,12 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
             frame.set_return(encode_return(r));
         }
         SyscallOp::MemoryMap => {
-            let r = super::memory::sys_memory_map(frame.arg(0), frame.arg(1), frame.arg(2));
+            let r = super::memory::sys_memory_map(
+                frame.arg(0),
+                frame.arg(1),
+                frame.arg(2),
+                frame.arg(3),
+            );
             frame.set_return(encode_return(r));
         }
         SyscallOp::MemoryRemap => {
@@ -239,11 +244,24 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
             frame.set_return(encode_return(r));
         }
         SyscallOp::MemoryAllocate => {
-            let r = super::memory::sys_memory_allocate(frame.arg(0), frame.arg(1), frame.arg(2));
+            let r = super::memory::sys_memory_allocate(
+                frame.arg(0),
+                frame.arg(1),
+                frame.arg(2),
+                frame.arg(3),
+            );
             frame.set_return(encode_return(r));
         }
         SyscallOp::MemoryFree => {
             let r = super::memory::sys_memory_free(frame.arg(0), frame.arg(1));
+            frame.set_return(encode_return(r));
+        }
+        SyscallOp::MemoryReserve => {
+            let r = super::memory::sys_memory_reserve(frame.arg(0), frame.arg(1));
+            frame.set_return(encode_return(r));
+        }
+        SyscallOp::MemoryUnmap => {
+            let r = super::memory::sys_memory_unmap(frame.arg(0), frame.arg(1));
             frame.set_return(encode_return(r));
         }
         SyscallOp::MemoryRegionInspect => {

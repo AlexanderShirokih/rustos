@@ -27,6 +27,19 @@ pub enum RemapFlags {
 /// Прочие memory-вызовы отвергают бит как `InvalidArgument`.
 pub const MEMORY_ALLOCATE_GUARD_PAGE: u64 = 1 << 8;
 
+/// Бит аргумента `flags` у `MemoryMap` и `MemoryAllocate`, который объединяется с
+/// [`UserMemFlags`]. Ядро ставит маппинг по адресу из `x3` внутрь одной записи резерва
+/// `MemoryReserve`, остальная часть записи остаётся резервом. С битом
+/// [`MEMORY_ALLOCATE_GUARD_PAGE`] вызов отказывает `InvalidArgument`. Прочие memory-вызовы
+/// отвергают бит как `InvalidArgument`.
+pub const MEMORY_MAP_AT: u64 = 1 << 9;
+
+/// Бит аргумента `flags` у `MemoryMap` и `MemoryAllocate`, который действует только вместе
+/// с [`MEMORY_MAP_AT`]. Ядро в одном вызове снимает маппинги диапазона в резерв, как
+/// `MemoryUnmap`, и ставит новый маппинг по `va`. Без [`MEMORY_MAP_AT`] вызов отказывает
+/// `InvalidArgument`, прочие memory-вызовы отвергают бит так же.
+pub const MEMORY_MAP_REPLACE: u64 = 1 << 10;
+
 /// Бит аргумента `region_flags` у `MemoryCreateVirtual`. С этим битом ядро выделяет регион
 /// из физически смежных страниц. `MemoryRegionInspect` возвращает в `base_pa` адрес первой
 /// страницы региона. `MemoryCreateVirtual` отвергает прочие биты как `InvalidArgument`.

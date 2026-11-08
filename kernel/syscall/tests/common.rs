@@ -20,7 +20,8 @@ use memory::{
 };
 use syscall::{UserExceptionFrame, UserExceptionHandler};
 use syscall_kernel::{
-    Origin, SyscallFrame, SyscallOp, SyscallRuntime, UserExceptionContext, WrittenFrame,
+    Origin, SyscallError, SyscallFrame, SyscallOp, SyscallRuntime, UserExceptionContext,
+    WrittenFrame,
 };
 
 pub(crate) const USER_VM_ARENA_BASE: usize = 0x1000_0000;
@@ -285,4 +286,15 @@ pub(crate) fn dispatch(op: SyscallOp, args: [u64; 6]) -> Result<u64, i64> {
     let mut frame = TestFrame::new(op as u16, args);
     syscall_kernel::dispatch(&mut frame);
     u64::try_from(frame.ret).map_err(|_| frame.ret)
+}
+
+pub(crate) fn err(error: SyscallError) -> Result<u64, i64> {
+    Err(error.as_return_value())
+}
+
+pub(crate) fn reserve(va: usize, size: usize) -> Result<u64, i64> {
+    dispatch(
+        SyscallOp::MemoryReserve,
+        [va as u64, size as u64, 0, 0, 0, 0],
+    )
 }

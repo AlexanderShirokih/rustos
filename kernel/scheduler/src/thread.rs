@@ -1,32 +1,11 @@
 use alloc::sync::Arc;
 
 use capability::{CancelTarget, ThreadObject};
-use memory::{MemoryRegion, virtual_address::PageAlignedVirtualAddress};
+use memory::virtual_address::PageAlignedVirtualAddress;
 use syscall::UserExceptionHandler;
 
 use super::arch::{ArchContext, CpuId, ThreadStack};
 use crate::{Priority, ProcessId, ThreadId};
-
-/// Backing per-thread IPC-буфера: user-VA замапленной страницы и владение `MemoryRegion`.
-///
-/// `region` - одна из двух ссылок на регион. Фрейм освобождается только когда дропнуты
-/// обе (вторая - `MappingTag` в `UserVmAllocator`). Изымать через [`Thread::take_ipc_buffer`].
-pub struct IpcBufferSlot {
-    user_va: PageAlignedVirtualAddress,
-    #[allow(dead_code)]
-    region: Arc<MemoryRegion>,
-}
-
-impl IpcBufferSlot {
-    pub fn new(user_va: PageAlignedVirtualAddress, region: Arc<MemoryRegion>) -> Self {
-        Self { user_va, region }
-    }
-
-    /// User-VA, по которому замаплен IPC-буфер текущего потока.
-    pub fn user_va(&self) -> PageAlignedVirtualAddress {
-        self.user_va
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
@@ -68,7 +47,7 @@ pub struct Thread<A: ArchContext> {
     stack: ThreadStack,
     name: &'static str,
     target: Arc<ThreadObject>,
-    ipc_buffer: Option<IpcBufferSlot>,
+    ipc_buffer: Option<PageAlignedVirtualAddress>,
     blocked_cancel: Option<Arc<dyn CancelTarget>>,
     requests: ThreadRequests,
     deferred_cleanup: usize,
@@ -167,17 +146,17 @@ impl<A: ArchContext> Thread<A> {
     /// User-VA per-thread IPC-буфера. `None`, пока [`Self::set_ipc_buffer`]
     /// не вызван. Kernel-потокам буфер не назначают вовсе.
     pub fn ipc_buffer_va(&self) -> Option<PageAlignedVirtualAddress> {
-        self.ipc_buffer.as_ref().map(IpcBufferSlot::user_va)
+        self.ipc_buffer
     }
 
-    /// Прикрепляет backing IPC-буфера к потоку. Вызывается один раз при создании user-потока.
-    pub fn set_ipc_buffer(&mut self, slot: IpcBufferSlot) {
-        self.arch.set_ipc_buffer(Some(slot.user_va().as_virtual()));
-        self.ipc_buffer = Some(slot);
+    /// Прикрепляет адрес IPC-буфера к потоку. Вызывается один раз при создании user-потока.
+    pub fn set_ipc_buffer(&mut self, user_va: PageAlignedVirtualAddress) {
+        self.arch.set_ipc_buffer(Some(user_va.as_virtual()));
+        self.ipc_buffer = Some(user_va);
     }
 
-    /// Изымает backing IPC-буфера при терминации.
-    pub fn take_ipc_buffer(&mut self) -> Option<IpcBufferSlot> {
+    /// Снимает адрес IPC-буфера с потока при терминации.
+    pub fn take_ipc_buffer(&mut self) -> Option<PageAlignedVirtualAddress> {
         self.arch.set_ipc_buffer(None);
         self.ipc_buffer.take()
     }

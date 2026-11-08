@@ -381,6 +381,10 @@ impl MemoryRegion {
         }
     }
 
+    pub(crate) const fn page_granular(&self) -> bool {
+        matches!(self.backing, MemoryBacking::Virtual { .. })
+    }
+
     /// Маппит регион в `mapper` начиная с `va` со флагами `flags`. Для `Virtual`-бэкинга
     /// маппит по фрейму в цикле и откатывает уже замапленные leaf-страницы при ошибке
     /// посередине. Для `Physical`-бэкинга это один вызов `map_exact` на весь диапазон -

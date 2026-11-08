@@ -1,5 +1,10 @@
 //! Per-process аллокатор виртуального адресного пространства user-процесса.
 //!
+//! Запись аллокатора - резерв, отображение либо IPC-буфер потока. Резерв занимает диапазон
+//! VA без страниц, отображение может стоять внутри резерва и при снятии возвращает ему свой
+//! диапазон. Снятие диапазона делит отображение на части. Каждая часть - отдельная запись с
+//! копией тега, общими регионом и отзывом.
+//!
 //! `MappingTag` действующего отображения хранит регион, которому принадлежат физические
 //! страницы, и `grant` - предел прав, снятый с handle при `MemoryMap` либо с региона при
 //! `MemoryAllocate`. `MemoryRemap` handle не проверяет и не даёт страницам прав сверх
@@ -39,4 +44,48 @@ pub struct MappingBacking {
     pub revocation: Option<Arc<dyn Any + Send + Sync>>,
 }
 
-pub type UserVmAllocator = RangeAllocator<MappingTag>;
+/// Вид записи [`UserVmAllocator`].
+#[derive(Clone)]
+pub enum UserVmEntry {
+    /// Диапазон VA, занятый без страниц, регионов и бюджета.
+    Reserve,
+    /// Отображение. `in_reserve` отмечает размещение внутри резерва.
+    Mapping { tag: MappingTag, in_reserve: bool },
+    /// IPC-буфер потока и его регион. Запись снимает только завершение потока либо
+    /// адресного пространства.
+    IpcBuffer(Arc<MemoryRegion>),
+}
+
+impl UserVmEntry {
+    /// Отображение на свободном VA вне резерва.
+    pub const fn mapping(tag: MappingTag) -> Self {
+        Self::Mapping {
+            tag,
+            in_reserve: false,
+        }
+    }
+
+    pub const fn is_reserve(&self) -> bool {
+        matches!(self, Self::Reserve)
+    }
+
+    pub const fn is_ipc_buffer(&self) -> bool {
+        matches!(self, Self::IpcBuffer(_))
+    }
+
+    pub const fn as_mapping(&self) -> Option<&MappingTag> {
+        match self {
+            Self::Mapping { tag, .. } => Some(tag),
+            Self::Reserve | Self::IpcBuffer(_) => None,
+        }
+    }
+
+    pub const fn as_mapping_mut(&mut self) -> Option<&mut MappingTag> {
+        match self {
+            Self::Mapping { tag, .. } => Some(tag),
+            Self::Reserve | Self::IpcBuffer(_) => None,
+        }
+    }
+}
+
+pub type UserVmAllocator = RangeAllocator<UserVmEntry>;

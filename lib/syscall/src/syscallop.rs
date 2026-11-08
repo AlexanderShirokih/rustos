@@ -349,10 +349,13 @@ pub enum SyscallOp {
     /// исходной. Возвращает `region_handle`.
     MemorySlice = 0x62,
 
-    /// Маппит регион в текущий user-AS на свободный VA. Аргументы:
+    /// Маппит регион в текущий user-AS на свободный VA либо по адресу внутри резерва.
+    /// Аргументы:
     ///  - `arg0=region_handle`,
     ///  - `arg1=size_bytes` (равен размеру региона, иначе `InvalidArgument`),
-    ///  - `arg2=flags_raw` (см. `UserMemFlags`).
+    ///  - `arg2=flags_raw` (см. `UserMemFlags`, допускает [`crate::MEMORY_MAP_AT`] и
+    ///    [`crate::MEMORY_MAP_REPLACE`]),
+    ///  - `arg3=va` (читается только с [`crate::MEMORY_MAP_AT`]).
     ///
     /// Требует на handle права по `flags_raw`: `READ` для RO, `READ | WRITE` для RW,
     /// `READ | EXECUTE` для RX. Маппинг снимается отзывом `region_handle`, и капа,
@@ -366,30 +369,37 @@ pub enum SyscallOp {
     ///  - `arg1=size_bytes` (кратен странице),
     ///  - `arg2=flags_raw` (кодировка `RemapFlags`).
     ///
-    /// Вызов не делит маппинг. `Self::MemoryFree` и отзыв снимают его только целиком.
+    /// Вызов не делит маппинг. `Self::MemoryFree` снимает маппинг только по его базе и
+    /// размеру, а часть маппинга снимает `Self::MemoryUnmap`.
     /// Регион остаётся прежним, handle на этом шаге не проверяется. Расширение доступа
     /// ограничено грантом, снятым при `Self::MemoryMap` либо `Self::MemoryAllocate`, и
     /// превышение даёт `InvalidArgument`. Диапазон вне одного маппинга - `NotFound`.
     /// Возврат `0`.
     MemoryRemap = 0x64,
 
-    /// Создаёт анонимный `Virtual` регион и сразу маппит его
-    /// в свободный VA. `region_handle` не выкладывается. Аргументы:
+    /// Создаёт анонимный `Virtual` регион и сразу маппит его в свободный VA либо по адресу
+    /// внутри резерва. `region_handle` не выкладывается. Аргументы:
     ///  - `arg0=resource_handle` (требует `Rights::WRITE`, метерится `size / PAGE` страниц),
     ///  - `arg1=size_bytes` (кратен [`crate::PAGE_SIZE`] и ненулевой),
-    ///  - `arg2=flags_raw`.
+    ///  - `arg2=flags_raw` (допускает [`crate::MEMORY_ALLOCATE_GUARD_PAGE`] либо
+    ///    [`crate::MEMORY_MAP_AT`] с [`crate::MEMORY_MAP_REPLACE`]),
+    ///  - `arg3=va` (читается только с [`crate::MEMORY_MAP_AT`]).
     ///
     /// Доступ к маппингу задаётся `flags_raw` целиком, отзывать анонимный регион нечем.
     /// Бюджет возвращается ресурсу на `Self::MemoryFree` либо с разрушением AS.
     /// Возвращает базовый VA.
     MemoryAllocate = 0x65,
 
-    /// Снимает маппинг и возвращает регион в free-list. Аргументы:
-    ///  - `arg0=va` (база маппинга, выровнена на страницу),
+    /// Снимает маппинг либо освобождает часть резерва. Аргументы:
+    ///  - `arg0=va` (выровнен на страницу),
     ///  - `arg1=size_bytes`.
     ///
-    /// Невыделенный диапазон - `NotFound`. Уход последней ссылки на регион возвращает
-    /// его страницы аллокатору фреймов и списанный бюджет ресурсу.
+    /// Маппинг либо его часть, оставленная `Self::MemoryUnmap`, снимается только по точной
+    /// базе и размеру. Маппинг, размещённый в резерве, возвращает свой диапазон резерву.
+    /// Резерв принимает любой поддиапазон одной записи, и нехватка места под её остатки
+    /// даёт `OutOfMappings`. Прочий диапазон - `NotFound`.
+    /// Уход последней ссылки на регион возвращает его страницы аллокатору фреймов и
+    /// списанный бюджет ресурсу.
     /// Возврат `0`.
     MemoryFree = 0x66,
 
@@ -403,6 +413,29 @@ pub enum SyscallOp {
     /// прочих `Virtual` равен 0). Младшие 12 бит base_pa свободны, и в них лежат `access_bits` в
     /// `[0..3)`, `kind_tag` в `[3..5)` и `profile_raw` в `[5..7)`.
     MemoryRegionInspect = 0x67,
+
+    /// Занимает диапазон VA без страниц и без расхода бюджета. Аргументы:
+    ///  - `arg0=va` (выровнен на страницу, ноль оставляет выбор адреса ядру),
+    ///  - `arg1=size_bytes` (кратен [`crate::PAGE_SIZE`] и ненулевой).
+    ///
+    /// Резерв обходят выделения без адреса, а [`crate::MEMORY_MAP_AT`] ставит маппинг внутрь
+    /// него. Страницы резерва не отображены. Занятый либо выходящий из окна VA процесса
+    /// диапазон по `va` - `NotFound`, нехватка места при нулевом `va` - `OutOfMemory`,
+    /// заполненная таблица отображений - `OutOfMappings`.
+    /// Возвращает базу диапазона.
+    MemoryReserve = 0x68,
+
+    /// Снимает маппинги и их части в диапазоне и делает весь диапазон резервом. Аргументы:
+    ///  - `arg0=va` (выровнен на страницу),
+    ///  - `arg1=size_bytes` (кратен [`crate::PAGE_SIZE`] и ненулевой).
+    ///
+    /// Остаток маппинга на границе диапазона становится отдельным маппингом с общими
+    /// регионом и отзывом, соседние записи резерва сливаются. Регион и бюджет освобождаются
+    /// с последней частью. Граница внутри маппинга физического региона - `InvalidArgument`,
+    /// страница вне маппингов и резервов - `NotFound`, нехватка места под остатки -
+    /// `OutOfMappings`. Отказ раскладку не меняет.
+    /// Возврат `0`.
+    MemoryUnmap = 0x69,
 
     // 0x70..=0x7F - IRQ CapabilityTarget.
     /// Минтит `IrqLine` по полномочию `IrqControl`. Аргументы:
@@ -468,6 +501,8 @@ impl SyscallOp {
             0x65 => Some(Self::MemoryAllocate),
             0x66 => Some(Self::MemoryFree),
             0x67 => Some(Self::MemoryRegionInspect),
+            0x68 => Some(Self::MemoryReserve),
+            0x69 => Some(Self::MemoryUnmap),
             0x70 => Some(Self::IrqMint),
             0x71 => Some(Self::IrqAck),
             _ => None,
@@ -536,6 +571,8 @@ mod tests {
             SyscallOp::from_raw(0x67),
             Some(SyscallOp::MemoryRegionInspect)
         );
+        assert_eq!(SyscallOp::from_raw(0x68), Some(SyscallOp::MemoryReserve));
+        assert_eq!(SyscallOp::from_raw(0x69), Some(SyscallOp::MemoryUnmap));
         assert_eq!(SyscallOp::from_raw(0x70), Some(SyscallOp::IrqMint));
         assert_eq!(SyscallOp::from_raw(0x71), Some(SyscallOp::IrqAck));
     }
@@ -550,7 +587,7 @@ mod tests {
         assert_eq!(SyscallOp::from_raw(3), None);
         assert_eq!(SyscallOp::from_raw(0x32), None);
         assert_eq!(SyscallOp::from_raw(0x5A), None);
-        assert_eq!(SyscallOp::from_raw(0x68), None);
+        assert_eq!(SyscallOp::from_raw(0x6A), None);
         assert_eq!(SyscallOp::from_raw(0x6F), None);
         assert_eq!(SyscallOp::from_raw(0x49), None);
         assert_eq!(SyscallOp::from_raw(0x72), None);

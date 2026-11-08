@@ -3,8 +3,8 @@
 //! диапазонов.
 //!
 //! [`MemoryRegion`] держит подкрепление области вместе с её правами и профилем работы с
-//! памятью. [`MemFlags`] называет атрибуты страницы, [`UserVmAllocator`] раздаёт виртуальные
-//! диапазоны адресного пространства процесса, [`PAGE_SIZE`] задаёт единицу отображения для
+//! памятью. [`MemFlags`] называет атрибуты страницы, [`UserVmAllocator`] ведёт резервы и
+//! отображения адресного пространства процесса, [`PAGE_SIZE`] задаёт единицу отображения для
 //! всего ядра.
 //!
 //! Таблицы страниц крейт не ведёт. Отображение объявлено трейтом `MemoryMapper`. Реализует
@@ -57,8 +57,8 @@ pub use region::{
 };
 pub use relocatable_ptr::RelocatablePtr;
 pub use syscall::MemoryProfile;
-pub use user_vm_allocator::{MappingBacking, MappingTag, UserVmAllocator};
-pub use user_vm_context::{UserVmContext, WeakUserVmContext};
+pub use user_vm_allocator::{MappingBacking, MappingTag, UserVmAllocator, UserVmEntry};
+pub use user_vm_context::{UnmapRangeError, UserVmContext, WeakUserVmContext};
 
 /// Размер страницы и фрейма в байтах. Выводится из выравнивания page-aligned
 /// типа адреса.

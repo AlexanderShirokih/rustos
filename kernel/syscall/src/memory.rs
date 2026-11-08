@@ -3,18 +3,19 @@
 use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 
-use capability::{Capability, IpcError, ResourceBudgetRefund, RevocationHook, Rights};
-use kbase::LockCell;
+use capability::{Capability, HandleTable, IpcError, ResourceBudgetRefund, RevocationHook, Rights};
+use kbase::{LockCell, MutexCell};
 use memory::{
-    AccessMask, MappingBacking, MappingTag, MemoryRegion, PAGE_SIZE, RegionCreateError,
-    RegionSliceError, SliceProfile, UserVmContext, WeakUserVmContext,
+    AccessMask, MappingBacking, MappingTag, MemFlags, MemoryRegion, PAGE_SIZE, RegionCreateError,
+    RegionSliceError, SliceProfile, UnmapRangeError, UnzeroedRegion, UserVmAllocator,
+    UserVmContext, UserVmEntry, WeakUserVmContext,
     memory_mapper::MemoryRemappingError,
-    range_allocator::{AllocateError, RangeError},
+    range_allocator::{AllocateError, AllocatedRange, RangeError},
     virtual_address::PageAlignedVirtualAddress,
 };
 use syscall::{
-    MEMORY_ALLOCATE_GUARD_PAGE, MEMORY_REGION_CONTIGUOUS, MEMORY_REGION_WRITE_COMBINING,
-    RemapFlags, SyscallError, UserMemFlags,
+    MEMORY_ALLOCATE_GUARD_PAGE, MEMORY_MAP_AT, MEMORY_MAP_REPLACE, MEMORY_REGION_CONTIGUOUS,
+    MEMORY_REGION_WRITE_COMBINING, RemapFlags, SyscallError, UserMemFlags,
 };
 
 use super::{
@@ -66,23 +67,34 @@ fn lookup_memory_grant(
     Ok((access.object, grant))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Free { guard_pages: usize },
+    InReserve(PageAlignedVirtualAddress),
+    Replace(PageAlignedVirtualAddress),
+}
+
 struct MemoryMapping {
     user_vm: WeakUserVmContext,
     base: PageAlignedVirtualAddress,
     size: NonZeroUsize,
 }
 
+impl MemoryMapping {
+    fn is_hook_of(&self, tag: &MappingTag) -> bool {
+        tag.backing
+            .as_ref()
+            .and_then(|backing| backing.revocation.as_ref())
+            .and_then(|hook| hook.downcast_ref::<Self>())
+            .is_some_and(|mapping| core::ptr::eq(mapping, self))
+    }
+}
+
 impl RevocationHook for MemoryMapping {
     fn revoke(&self) {
         // None -> AS уже разрушено (процесс завершился), срывать нечего.
         if let Some(user_vm) = self.user_vm.upgrade() {
-            user_vm.revoke_range(self.base, self.size, |tag| {
-                tag.backing
-                    .as_ref()
-                    .and_then(|backing| backing.revocation.as_ref())
-                    .and_then(|hook| hook.downcast_ref::<Self>())
-                    .is_some_and(|mapping| core::ptr::eq(mapping, self))
-            });
+            user_vm.revoke_range(self.base, self.size, |tag| self.is_hook_of(tag));
         }
     }
 }
@@ -91,10 +103,34 @@ fn parse_flags(raw: u64) -> Result<UserMemFlags, SyscallError> {
     UserMemFlags::from_raw(raw).map_err(|_| SyscallError::InvalidArgument)
 }
 
-fn parse_allocate_flags(raw: u64) -> Result<(UserMemFlags, usize), SyscallError> {
-    let guard_pages = usize::from(raw & MEMORY_ALLOCATE_GUARD_PAGE != 0);
-    let flags = parse_flags(raw & !MEMORY_ALLOCATE_GUARD_PAGE)?;
-    Ok((flags, guard_pages))
+fn parse_map_flags(raw: u64, va_raw: u64) -> Result<(UserMemFlags, Placement), SyscallError> {
+    let flags = parse_flags(raw & !(MEMORY_MAP_AT | MEMORY_MAP_REPLACE))?;
+    let placement = match (raw & MEMORY_MAP_AT != 0, raw & MEMORY_MAP_REPLACE != 0) {
+        (false, false) => Placement::Free { guard_pages: 0 },
+        (false, true) => return Err(SyscallError::InvalidArgument),
+        (true, false) => Placement::InReserve(parse_va(va_raw)?),
+        (true, true) => Placement::Replace(parse_va(va_raw)?),
+    };
+
+    Ok((flags, placement))
+}
+
+fn parse_allocate_flags(raw: u64, va_raw: u64) -> Result<(UserMemFlags, Placement), SyscallError> {
+    let guarded = raw & MEMORY_ALLOCATE_GUARD_PAGE != 0;
+    let (flags, placement) = parse_map_flags(raw & !MEMORY_ALLOCATE_GUARD_PAGE, va_raw)?;
+    match placement {
+        Placement::Free { .. } => Ok((
+            flags,
+            Placement::Free {
+                guard_pages: usize::from(guarded),
+            },
+        )),
+        // Защитной страницей маппинга по адресу служит оставленная часть резерва.
+        Placement::InReserve(_) | Placement::Replace(_) if guarded => {
+            Err(SyscallError::InvalidArgument)
+        }
+        Placement::InReserve(_) | Placement::Replace(_) => Ok((flags, placement)),
+    }
 }
 
 fn parse_contiguous(raw: u64) -> Result<bool, SyscallError> {
@@ -118,16 +154,27 @@ fn parse_size(size_bytes: u64) -> Result<NonZeroUsize, SyscallError> {
     NonZeroUsize::new(size).ok_or(SyscallError::InvalidArgument)
 }
 
+fn parse_pages(size: NonZeroUsize) -> Result<NonZeroUsize, SyscallError> {
+    let pages = NonZeroUsize::new(size.get() / PAGE_SIZE).ok_or(SyscallError::InvalidArgument)?;
+    if pages.get() * PAGE_SIZE.get() != size.get() {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    Ok(pages)
+}
+
+fn parse_va(va_raw: u64) -> Result<PageAlignedVirtualAddress, SyscallError> {
+    usize::try_from(va_raw)
+        .ok()
+        .and_then(PageAlignedVirtualAddress::from_usize)
+        .ok_or(SyscallError::InvalidArgument)
+}
+
 fn parse_range(
     va_raw: u64,
     size_bytes: u64,
 ) -> Result<(PageAlignedVirtualAddress, NonZeroUsize), SyscallError> {
-    let base = usize::try_from(va_raw)
-        .ok()
-        .and_then(PageAlignedVirtualAddress::from_usize)
-        .ok_or(SyscallError::InvalidArgument)?;
-
-    Ok((base, parse_size(size_bytes)?))
+    Ok((parse_va(va_raw)?, parse_size(size_bytes)?))
 }
 
 fn parse_access_mask(raw: u64) -> Result<AccessMask, SyscallError> {
@@ -140,6 +187,36 @@ fn parse_access_mask(raw: u64) -> Result<AccessMask, SyscallError> {
     Ok(mask)
 }
 
+fn lookup_resource(
+    id: capability::HandleId,
+) -> Result<(Arc<MutexCell<HandleTable>>, Arc<capability::Resource>), SyscallError> {
+    let table = capability::runtime()
+        .current_handle_table()
+        .ok_or(SyscallError::BadHandle)?;
+    let resource = table
+        .with_lock(|tbl| tbl.get_object::<capability::Resource>(id, Rights::WRITE))
+        .map_err(map_ipc_error)?;
+
+    Ok((table, resource))
+}
+
+fn charge_budget_and_zero(
+    region: UnzeroedRegion,
+    pages: NonZeroUsize,
+    resource: &Arc<capability::Resource>,
+    user_vm: &UserVmContext,
+) -> Result<MemoryRegion, SyscallError> {
+    // Нехватка бюджета отпускает регион, и его кадры возвращаются аллокатору без списания.
+    // Списать до создания региона нельзя - refund существует только на регионе, а до его
+    // создания утёк бы при OOM фреймов.
+    let pages = pages.get() as u64;
+    resource.try_consume(pages).map_err(map_ipc_error)?;
+
+    Ok(region
+        .zero(user_vm.mapper())
+        .with_refund(ResourceBudgetRefund::new(resource, pages)))
+}
+
 pub(crate) fn sys_memory_create_virtual(
     resource_h: u64,
     size_bytes: u64,
@@ -150,18 +227,9 @@ pub(crate) fn sys_memory_create_virtual(
     let size = parse_size(size_bytes)?;
     let access = parse_access_mask(access_raw)?;
     let contiguous = parse_contiguous(region_flags)?;
-    let pages = NonZeroUsize::new(size.get() / PAGE_SIZE).ok_or(SyscallError::InvalidArgument)?;
-    if pages.get() * PAGE_SIZE.get() != size.get() {
-        return Err(SyscallError::InvalidArgument);
-    }
+    let pages = parse_pages(size)?;
 
-    let table = capability::runtime()
-        .current_handle_table()
-        .ok_or(SyscallError::BadHandle)?;
-    let resource = table
-        .with_lock(|tbl| tbl.get_object::<capability::Resource>(resource_id, Rights::WRITE))
-        .map_err(map_ipc_error)?;
-
+    let (table, resource) = lookup_resource(resource_id)?;
     let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
     let fa = runtime()
         .frame_allocator()
@@ -172,17 +240,8 @@ pub(crate) fn sys_memory_create_virtual(
         MemoryRegion::create_virtual(fa, pages, access)
     }
     .map_err(|e| region_create_err_to_syscall(&e))?;
-    // Метерим после выделения. На нехватке бюджета регион дропается (фреймы
-    // возвращаются в FA), и нет списания. Списать раньше нельзя - refund существует
-    // только на регионе, а до его создания утёк бы при OOM фреймов.
-    resource
-        .try_consume(pages.get() as u64)
-        .map_err(map_ipc_error)?;
-    let region = region
-        .zero(user_vm.mapper())
-        .with_refund(ResourceBudgetRefund::new(&resource, pages.get() as u64));
-    let region_arc = Arc::new(region);
-    let handle = Capability::new_with_default_rights(region_arc);
+    let region = charge_budget_and_zero(region, pages, &resource, &user_vm)?;
+    let handle = Capability::new_with_default_rights(Arc::new(region));
     let id = table
         .with_lock(|tbl| tbl.insert(handle))
         .map_err(|rejected| map_ipc_error(rejected.release()))?;
@@ -224,98 +283,133 @@ pub(crate) fn sys_memory_allocate(
     resource_h: u64,
     size_bytes: u64,
     flags_raw: u64,
+    va_raw: u64,
 ) -> Result<u64, SyscallError> {
     let resource_id = parse_handle_id(resource_h)?;
     let size = parse_size(size_bytes)?;
-    let (flags, guard_pages) = parse_allocate_flags(flags_raw)?;
+    let (flags, placement) = parse_allocate_flags(flags_raw, va_raw)?;
     let mem_flags = to_mem_flags(flags);
     let access = access_mask_for(flags);
 
-    let table = capability::runtime()
-        .current_handle_table()
-        .ok_or(SyscallError::BadHandle)?;
-    let resource = table
-        .with_lock(|tbl| tbl.get_object::<capability::Resource>(resource_id, Rights::WRITE))
-        .map_err(map_ipc_error)?;
-
+    let (_, resource) = lookup_resource(resource_id)?;
     let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
     let fa = runtime()
         .frame_allocator()
         .ok_or(SyscallError::OutOfMemory)?;
+    let pages_count = parse_pages(size)?;
 
-    let pages_count =
-        NonZeroUsize::new(size.get() / PAGE_SIZE).ok_or(SyscallError::InvalidArgument)?;
-    if pages_count.get() * PAGE_SIZE.get() != size.get() {
-        return Err(SyscallError::InvalidArgument);
-    }
-
-    // Заполненная таблица отвергает вызов до выделения кадров и списания бюджета, иначе
-    // их нехватка скрыла бы `OutOfMappings`.
+    // Заполненная таблица и диапазон вне резерва отвергают вызов до выделения кадров и
+    // списания бюджета, иначе их нехватка скрыла бы `OutOfMappings` и `NotFound`.
     user_vm
         .allocator()
-        .with_lock(|alloc| alloc.ensure_free_slot())
-        .map_err(allocate_err_to_syscall)?;
+        .with_lock(|alloc| check_placement(alloc, size, placement))?;
     let region = MemoryRegion::create_virtual(fa, pages_count, access)
         .map_err(|e| region_create_err_to_syscall(&e))?;
-    // Метерим после выделения. На нехватке бюджета регион дропается (фреймы
-    // возвращаются в FA), и нет списания.
-    resource
-        .try_consume(pages_count.get() as u64)
-        .map_err(map_ipc_error)?;
-    let region = Arc::new(
-        region
-            .zero(user_vm.mapper())
-            .with_refund(ResourceBudgetRefund::new(
-                &resource,
-                pages_count.get() as u64,
-            )),
-    );
+    let region = Arc::new(charge_budget_and_zero(
+        region,
+        pages_count,
+        &resource,
+        &user_vm,
+    )?);
 
     // Fastpath без handle: caller владеет полным access_mask нового региона.
     let grant = region.access_mask();
 
-    let allocated = user_vm
-        .allocator()
-        .with_lock(|alloc| {
-            alloc.allocate_guarded(
-                size,
-                guard_pages,
-                MappingTag {
-                    backing: Some(MappingBacking {
-                        region: region.clone(),
-                        // Анонимный fastpath без публичной капы. Отзывать нечего,
-                        // маппинг снимается только при memory_free/смерти AS.
-                        revocation: None,
-                    }),
-                    grant,
-                },
-            )
-        })
-        .map_err(allocate_err_to_syscall)?;
-    let base = allocated.base();
-
-    if let Err(e) = region.install(user_vm.mapper(), base, mem_flags) {
-        user_vm.allocator().with_lock(|alloc| {
-            let released = alloc.free(base, size);
-            debug_assert!(
-                released.is_ok(),
-                "rollback of just-allocated region must succeed"
-            );
-        });
-        return Err(map_mapping_error(&e));
-    }
+    // Другой поток процесса мог освободить резерв либо занять диапазон после проверки, и
+    // отказ здесь отпускает регион вместе с бюджетом.
+    let tag = MappingTag {
+        backing: Some(MappingBacking {
+            region: region.clone(),
+            // Анонимный fastpath без публичной капы. Отзывать нечего,
+            // маппинг снимается только при memory_free/смерти AS.
+            revocation: None,
+        }),
+        grant,
+    };
+    let base = user_vm.install_range(
+        size,
+        |alloc| Ok(place_mapping(&user_vm, alloc, size, placement, tag)?.base()),
+        |mapper, base| {
+            region
+                .install(mapper, base, mem_flags)
+                .map_err(|e| map_mapping_error(&e))
+        },
+    )?;
 
     Ok(base.as_usize() as u64)
+}
+
+fn check_placement(
+    alloc: &UserVmAllocator,
+    size: NonZeroUsize,
+    placement: Placement,
+) -> Result<(), SyscallError> {
+    match placement {
+        Placement::Free { .. } => alloc.ensure_free_slot().map_err(allocate_err_to_syscall),
+        Placement::InReserve(base) => {
+            if !alloc
+                .lookup_containing(base, size)
+                .map_err(region_err_to_syscall)?
+                .tag()
+                .is_reserve()
+            {
+                return Err(SyscallError::NotFound);
+            }
+
+            alloc
+                .ensure_split_room(base, size)
+                .map_err(region_err_to_syscall)
+        }
+        Placement::Replace(base) => {
+            UserVmContext::check_replace(alloc, base, size).map_err(unmap_err_to_syscall)
+        }
+    }
+}
+
+fn place_mapping(
+    user_vm: &UserVmContext,
+    alloc: &mut UserVmAllocator,
+    size: NonZeroUsize,
+    placement: Placement,
+    tag: MappingTag,
+) -> Result<AllocatedRange<UserVmEntry>, SyscallError> {
+    match placement {
+        Placement::Free { guard_pages } => alloc
+            .allocate_guarded(size, guard_pages, UserVmEntry::mapping(tag))
+            .map_err(allocate_err_to_syscall),
+        Placement::InReserve(base) => {
+            check_placement(alloc, size, placement)?;
+            let entry = UserVmEntry::Mapping {
+                tag,
+                in_reserve: true,
+            };
+
+            alloc
+                .split(base, size, entry)
+                .map_err(region_err_to_syscall)
+        }
+        Placement::Replace(base) => {
+            let entry = UserVmEntry::Mapping {
+                tag,
+                in_reserve: true,
+            };
+
+            user_vm
+                .replace_locked(alloc, base, size, entry)
+                .map_err(unmap_err_to_syscall)
+        }
+    }
 }
 
 pub(crate) fn sys_memory_map(
     handle_raw: u64,
     size_bytes: u64,
     flags_raw: u64,
+    va_raw: u64,
 ) -> Result<u64, SyscallError> {
     let id = parse_handle_id(handle_raw)?;
     let size = parse_size(size_bytes)?;
-    let flags = parse_flags(flags_raw)?;
+    let (flags, placement) = parse_map_flags(flags_raw, va_raw)?;
     let need = rights_for_access(flags);
 
     let (region, grant) = lookup_memory_grant(id, need)?;
@@ -330,53 +424,59 @@ pub(crate) fn sys_memory_map(
     let mem_flags = mem_flags_for(region.profile(), flags);
 
     let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
-
-    let allocated = user_vm
-        .allocator()
-        .with_lock(|alloc| {
-            alloc.allocate(
-                size,
-                MappingTag {
-                    backing: Some(MappingBacking {
-                        region: region.clone(),
-                        // Заполняется ниже, когда известен base.
-                        revocation: None,
-                    }),
-                    grant,
-                },
-            )
-        })
-        .map_err(allocate_err_to_syscall)?;
-    let base = allocated.base();
-
-    if let Err(e) = region.install(user_vm.mapper(), base, mem_flags) {
-        user_vm.allocator().with_lock(|alloc| {
-            let released = alloc.free(base, size);
-            debug_assert!(
-                released.is_ok(),
-                "rollback of just-allocated region must succeed"
-            );
-        });
-        return Err(map_mapping_error(&e));
-    }
+    let mapping = install_with_revocation(&user_vm, &region, grant, size, placement, mem_flags)?;
 
     // Привязываем отзыв. Маппинг действует ровно столько, сколько авторизовавшая
     // его капа. Если капа отозвана в гонке после lookup, регистрация падает -
     // тогда маппинг снимается и syscall возвращает ошибку (а не живой VA на
     // отозванную капу).
-    register_mapping_revocation(&user_vm, base, size, id, grant, region)?;
+    register_mapping_revocation(&user_vm, id, &mapping)?;
 
-    Ok(base.as_usize() as u64)
+    Ok(mapping.base.as_usize() as u64)
 }
 
-fn register_mapping_revocation(
+fn install_with_revocation(
+    user_vm: &UserVmContext,
+    region: &Arc<MemoryRegion>,
+    grant: AccessMask,
+    size: NonZeroUsize,
+    placement: Placement,
+    mem_flags: MemFlags,
+) -> Result<Arc<MemoryMapping>, SyscallError> {
+    let tag = MappingTag {
+        backing: Some(MappingBacking {
+            region: region.clone(),
+            revocation: None,
+        }),
+        grant,
+    };
+    // Хук привязывается под локом размещения, потому что другой поток процесса может
+    // освободить запись и поставить по тому же `va` своё отображение сразу после `install`.
+    let mut mapping = None;
+    user_vm.install_range(
+        size,
+        |alloc| {
+            let base = place_mapping(user_vm, alloc, size, placement, tag)?.base();
+            mapping = Some(attach_revocation(alloc, user_vm, base, size));
+
+            Ok(base)
+        },
+        |mapper, base| {
+            region
+                .install(mapper, base, mem_flags)
+                .map_err(|e| map_mapping_error(&e))
+        },
+    )?;
+
+    mapping.ok_or(SyscallError::NotFound)
+}
+
+fn attach_revocation(
+    alloc: &mut UserVmAllocator,
     user_vm: &UserVmContext,
     base: PageAlignedVirtualAddress,
     size: NonZeroUsize,
-    cap_id: capability::HandleId,
-    grant: AccessMask,
-    region: Arc<MemoryRegion>,
-) -> Result<(), SyscallError> {
+) -> Arc<MemoryMapping> {
     // Снимок AS получателя держится слабым. Сильную ссылку на сам
     // `MemoryMapping` хранит `MappingBacking::revocation`, и weak-ссылка разрывает
     // цикл `MappingTag -> MemoryMapping -> AS -> MappingTag`. Иначе AS не освобождается
@@ -387,20 +487,25 @@ fn register_mapping_revocation(
         base,
         size,
     });
+    let backing = alloc
+        .tag_mut(base, size)
+        .ok()
+        .and_then(UserVmEntry::as_mapping_mut)
+        .and_then(|tag| tag.backing.as_mut());
+    if let Some(backing) = backing {
+        backing.revocation = Some(mapping.clone() as Arc<dyn core::any::Any + Send + Sync>);
+    }
+
+    mapping
+}
+
+fn register_mapping_revocation(
+    user_vm: &UserVmContext,
+    cap_id: capability::HandleId,
+    mapping: &Arc<MemoryMapping>,
+) -> Result<(), SyscallError> {
     let hook: Arc<dyn RevocationHook> = mapping.clone();
     let weak = Arc::downgrade(&hook);
-    let tag = MappingTag {
-        backing: Some(MappingBacking {
-            region,
-            revocation: Some(mapping as Arc<dyn core::any::Any + Send + Sync>),
-        }),
-        grant,
-    };
-
-    user_vm.allocator().with_lock(|alloc| {
-        let result = alloc.set_tag(base, size, tag);
-        debug_assert!(result.is_ok(), "range must exist right after install");
-    });
 
     // Порядок локов: чужой UserVmContext (выше) уже отпущен, теперь HandleTable.
     let registered = capability::runtime()
@@ -412,7 +517,7 @@ fn register_mapping_revocation(
     // Отозванная в гонке до регистрации капа не оставляет за собой живой VA:
     // маппинг срывается здесь, и syscall возвращает ошибку.
     if registered.is_err() {
-        user_vm.unmap_range(base, size);
+        user_vm.unmap_range(mapping.base, mapping.size, |tag| mapping.is_hook_of(tag));
         return Err(SyscallError::Revoked);
     }
     Ok(())
@@ -431,7 +536,9 @@ pub(crate) fn sys_memory_remap(
         let tag = allocator
             .lookup_containing(base, size)
             .map_err(region_err_to_syscall)?
-            .tag();
+            .tag()
+            .as_mapping()
+            .ok_or(SyscallError::NotFound)?;
         let region = &tag.backing.as_ref().ok_or(SyscallError::Revoked)?.region;
         if !remap_allowed(tag.grant, flags) {
             return Err(SyscallError::InvalidArgument);
@@ -451,16 +558,42 @@ pub(crate) fn sys_memory_free(va_raw: u64, size_bytes: u64) -> Result<u64, Sysca
     let (base, size) = parse_range(va_raw, size_bytes)?;
     let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
 
-    // Явная валидация: free на не-выделенный диапазон обязан вернуть NotFound
-    // (в отличие от идемпотентного отзыва, который такой случай глотает).
+    // В отличие от идемпотентного отзыва, невыделенный диапазон даёт `NotFound`.
     user_vm
-        .allocator()
-        .with_lock(|alloc| alloc.lookup(base, size).map(|_| ()))
+        .free_range(base, size)
         .map_err(region_err_to_syscall)?;
 
-    user_vm.unmap_range(base, size);
+    Ok(0)
+}
+
+pub(crate) fn sys_memory_unmap(va_raw: u64, size_bytes: u64) -> Result<u64, SyscallError> {
+    let (base, size) = parse_range(va_raw, size_bytes)?;
+    let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
+
+    user_vm
+        .unmap_to_reserve(base, size)
+        .map_err(unmap_err_to_syscall)?;
 
     Ok(0)
+}
+
+pub(crate) fn sys_memory_reserve(va_raw: u64, size_bytes: u64) -> Result<u64, SyscallError> {
+    let va = parse_va(va_raw)?;
+    let size = parse_size(size_bytes)?;
+    let user_vm = runtime().current_user_vm().ok_or(SyscallError::WrongType)?;
+
+    let reserved = user_vm
+        .allocator()
+        .with_lock(|alloc| {
+            if va.as_usize() == 0 {
+                alloc.allocate(size, UserVmEntry::Reserve)
+            } else {
+                alloc.allocate_at(va, size, UserVmEntry::Reserve)
+            }
+        })
+        .map_err(allocate_err_to_syscall)?;
+
+    Ok(reserved.base().as_usize() as u64)
 }
 
 pub(crate) fn sys_memory_region_inspect(frame: &mut dyn SyscallFrame) {
@@ -490,6 +623,7 @@ fn allocate_err_to_syscall(err: AllocateError) -> SyscallError {
         AllocateError::UnalignedSize => SyscallError::InvalidArgument,
         AllocateError::NotEnoughSpace => SyscallError::OutOfMemory,
         AllocateError::OutOfSlots => SyscallError::OutOfMappings,
+        AllocateError::Occupied => SyscallError::NotFound,
     }
 }
 
@@ -512,6 +646,14 @@ fn region_err_to_syscall(err: RangeError) -> SyscallError {
     match err {
         RangeError::NotFound => SyscallError::NotFound,
         RangeError::UnalignedSize => SyscallError::InvalidArgument,
+        RangeError::OutOfSlots => SyscallError::OutOfMappings,
+    }
+}
+
+fn unmap_err_to_syscall(err: UnmapRangeError) -> SyscallError {
+    match err {
+        UnmapRangeError::Range(err) => region_err_to_syscall(err),
+        UnmapRangeError::SplitsBlockMapping => SyscallError::InvalidArgument,
     }
 }
 
@@ -538,18 +680,63 @@ mod tests {
     fn guard_page_bit_is_accepted_only_by_allocate() {
         let guarded = UserMemFlags::ReadWrite.raw() | MEMORY_ALLOCATE_GUARD_PAGE;
         assert_eq!(
-            parse_allocate_flags(guarded),
-            Ok((UserMemFlags::ReadWrite, 1))
+            parse_allocate_flags(guarded, 0),
+            Ok((UserMemFlags::ReadWrite, Placement::Free { guard_pages: 1 }))
         );
         assert_eq!(
-            parse_allocate_flags(UserMemFlags::ReadOnly.raw()),
-            Ok((UserMemFlags::ReadOnly, 0))
+            parse_allocate_flags(UserMemFlags::ReadOnly.raw(), 0),
+            Ok((UserMemFlags::ReadOnly, Placement::Free { guard_pages: 0 }))
         );
         assert_eq!(
-            parse_allocate_flags(MEMORY_ALLOCATE_GUARD_PAGE | RemapFlags::NoAccess.raw()),
+            parse_allocate_flags(MEMORY_ALLOCATE_GUARD_PAGE | RemapFlags::NoAccess.raw(), 0),
             Err(SyscallError::InvalidArgument)
         );
+        assert_eq!(
+            parse_map_flags(guarded, 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            parse_map_flags(UserMemFlags::ReadOnly.raw(), 0),
+            Ok((UserMemFlags::ReadOnly, Placement::Free { guard_pages: 0 }))
+        );
         assert_eq!(parse_flags(guarded), Err(SyscallError::InvalidArgument));
+    }
+
+    #[test]
+    fn map_at_bit_is_accepted_only_by_map_and_allocate() {
+        let va = PageAlignedVirtualAddress::from_usize(4 * PAGE_SIZE.get()).unwrap();
+        let at = UserMemFlags::ReadOnly.raw() | MEMORY_MAP_AT;
+        let expected = Ok((UserMemFlags::ReadOnly, Placement::InReserve(va)));
+        assert_eq!(parse_map_flags(at, va.as_usize() as u64), expected);
+        assert_eq!(parse_allocate_flags(at, va.as_usize() as u64), expected);
+        assert_eq!(
+            parse_allocate_flags(at | MEMORY_ALLOCATE_GUARD_PAGE, va.as_usize() as u64),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            parse_map_flags(at, va.as_usize() as u64 + 1),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(parse_flags(at), Err(SyscallError::InvalidArgument));
+        let replace = at | MEMORY_MAP_REPLACE;
+        assert_eq!(
+            parse_allocate_flags(replace, va.as_usize() as u64),
+            Ok((UserMemFlags::ReadOnly, Placement::Replace(va)))
+        );
+        assert_eq!(
+            parse_map_flags(replace & !MEMORY_MAP_AT, va.as_usize() as u64),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            parse_allocate_flags(replace | MEMORY_ALLOCATE_GUARD_PAGE, va.as_usize() as u64),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(parse_flags(replace), Err(SyscallError::InvalidArgument));
+        assert_eq!(
+            RemapFlags::from_raw(at).ok(),
+            None,
+            "MemoryRemap rejects MEMORY_MAP_AT"
+        );
     }
 
     #[test]
@@ -590,6 +777,10 @@ mod tests {
             allocate_err_to_syscall(AllocateError::OutOfSlots),
             SyscallError::OutOfMappings
         );
+        assert_eq!(
+            allocate_err_to_syscall(AllocateError::Occupied),
+            SyscallError::NotFound
+        );
     }
 
     #[test]
@@ -601,6 +792,10 @@ mod tests {
         assert_eq!(
             region_err_to_syscall(RangeError::UnalignedSize),
             SyscallError::InvalidArgument
+        );
+        assert_eq!(
+            region_err_to_syscall(RangeError::OutOfSlots),
+            SyscallError::OutOfMappings
         );
     }
 
@@ -722,13 +917,13 @@ mod tests {
             let allocated = alloc
                 .allocate(
                     PAGE_SIZE,
-                    MappingTag {
+                    UserVmEntry::mapping(MappingTag {
                         backing: Some(MappingBacking {
                             region: region.clone(),
                             revocation: None,
                         }),
                         grant: AccessMask::RW,
-                    },
+                    }),
                 )
                 .unwrap();
             let base = allocated.base();
@@ -741,13 +936,12 @@ mod tests {
 
         fn attach_mapping(vm: &UserVmContext, mapping: &Arc<MemoryMapping>) {
             vm.allocator().with_lock(|allocator| {
-                let mut tag = allocator
-                    .lookup(mapping.base, mapping.size)
+                let tag = allocator
+                    .tag_mut(mapping.base, mapping.size)
                     .unwrap()
-                    .tag()
-                    .clone();
+                    .as_mapping_mut()
+                    .unwrap();
                 tag.backing.as_mut().unwrap().revocation = Some(mapping.clone());
-                allocator.set_tag(mapping.base, mapping.size, tag).unwrap();
             });
         }
 
@@ -760,20 +954,20 @@ mod tests {
                 size: PAGE_SIZE,
             });
             attach_mapping(&vm, &old);
-            vm.unmap_range(base, PAGE_SIZE);
+            vm.unmap_range(base, PAGE_SIZE, |_| true);
             let replacement = region();
             let reused = vm
                 .allocator()
                 .with_lock(|allocator| {
                     allocator.allocate(
                         PAGE_SIZE,
-                        MappingTag {
+                        UserVmEntry::mapping(MappingTag {
                             backing: Some(MappingBacking {
                                 region: replacement.clone(),
                                 revocation: None,
                             }),
                             grant: AccessMask::RW,
-                        },
+                        }),
                     )
                 })
                 .unwrap()
@@ -796,6 +990,8 @@ mod tests {
                         .lookup(reused, PAGE_SIZE)
                         .unwrap()
                         .tag()
+                        .as_mapping()
+                        .unwrap()
                         .backing
                         .is_some()
                 );
