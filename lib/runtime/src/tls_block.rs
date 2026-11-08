@@ -70,6 +70,10 @@ pub(crate) fn install(block: &mut [u8]) {
     set_thread_pointer(block.as_mut_ptr().expose_provenance());
 }
 
+pub(crate) fn address() -> usize {
+    thread_pointer()
+}
+
 pub(crate) fn keys_word() -> Option<*mut *mut u8> {
     match thread_pointer() {
         0 => None,

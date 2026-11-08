@@ -1,12 +1,18 @@
-//! E2E проверка глобального heap процесса из EL0: small-path, passthrough и
-//! многопоточная контенция на общей куче.
+//! E2E проверка глобального heap процесса из EL0: small-path, passthrough,
+//! многопоточная контенция и возврат блоков, освобождённых другим потоком.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use runtime::{Timeout, spawn};
 
+use crate::{fixture_protocol::OP_HEAP_HANDOFF, resource_split::check_spare_pages_hold};
+
 const JOIN_TIMEOUT: Timeout = Timeout::from_secs(5);
+
+const HANDOFF_BLOCKS: u64 = 1024;
+const HANDOFF_ROUNDS: usize = 4;
+const HANDOFF_SLACK_BYTES: u64 = 1024 * 1024;
 
 #[test_harness::test]
 fn heap_basic() {
@@ -92,4 +98,15 @@ fn heap_concurrent() {
     let per_iter = VECTOR_LEN * (VECTOR_LEN - 1) / 2;
     let expected = WORKERS * ITERS * per_iter;
     test_harness::check_eq!(shared.total.load(Relaxed), expected);
+}
+
+// Кеш освободившего потока должен вернуть блоки в доли при переполнении и выходе.
+#[test_harness::test]
+fn blocks_freed_by_an_exited_thread_return_to_the_heap() {
+    check_spare_pages_hold(
+        OP_HEAP_HANDOFF,
+        HANDOFF_BLOCKS,
+        HANDOFF_SLACK_BYTES,
+        HANDOFF_ROUNDS,
+    );
 }

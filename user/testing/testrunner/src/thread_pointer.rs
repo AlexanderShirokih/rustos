@@ -36,7 +36,7 @@ fn thread_pointer() -> u64 {
 fn set_thread_pointer(value: u64) {
     // SAFETY: TPIDR_EL0 пишется на EL0 по архитектуре и принадлежит текущему потоку; запись
     // не трогает память. Пока регистр занят меткой, тест не обращается к локальным данным
-    // потока, и подмена наблюдаема только им.
+    // потока и к куче, и подмена наблюдаема только им.
     unsafe {
         asm!(
             "msr tpidr_el0, {value}",
@@ -81,10 +81,12 @@ fn thread_pointer_is_private_to_the_thread() {
     };
     let arg = (&raw const shared) as usize;
 
-    set_thread_pointer(MAIN_POINTER);
     let threads: [_; WORKERS] =
         core::array::from_fn(|_| spawn(pointer_worker, arg).expect("spawn worker"));
 
+    // Куча обращается к TLS через `TPIDR_EL0`, поэтому метка стоит только между `spawn` и
+    // `join`.
+    set_thread_pointer(MAIN_POINTER);
     let mut main_mismatches = 0u32;
     for _ in 0..RECHECK_ROUNDS {
         thread_yield();
@@ -92,13 +94,13 @@ fn thread_pointer_is_private_to_the_thread() {
             main_mismatches += 1;
         }
     }
+    set_thread_pointer(entry_pointer);
 
     for thread in threads {
         thread
             .join(JOIN_TIMEOUT)
             .expect("worker joins before timeout");
     }
-    set_thread_pointer(entry_pointer);
 
     test_harness::check_eq!(main_mismatches, 0);
     test_harness::check_eq!(shared.mismatches.load(Ordering::Relaxed), 0);

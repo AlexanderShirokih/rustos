@@ -104,7 +104,7 @@ impl RawMutex {
     ///
     /// # Safety
     ///
-    /// Вызывающий поток держит мьютекс, захваченный [`Self::lock`].
+    /// Вызывающий поток держит мьютекс, захваченный [`Self::lock`] либо [`Self::try_lock`].
     pub unsafe fn unlock(&self) {
         if self.state.swap(0, Release) == 2 {
             futex_wake(&self.state);
@@ -146,6 +146,15 @@ impl<T> Mutex<T> {
             exclusive: PhantomData,
         }
     }
+
+    /// Захватывает свободный мьютекс без ожидания. `None` - мьютекс занят.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        // Guard строится только после захвата, потому что его `Drop` освобождает мьютекс.
+        self.raw.try_lock().then(|| MutexGuard {
+            mutex: self,
+            exclusive: PhantomData,
+        })
+    }
 }
 
 impl<T: Default> Default for Mutex<T> {
@@ -174,7 +183,8 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        // SAFETY: guard существует только после захвата `lock` и освобождает мьютекс один раз.
+        // SAFETY: guard существует только после захвата `lock` либо `try_lock` и освобождает
+        // мьютекс один раз.
         unsafe { self.mutex.raw.unlock() };
     }
 }

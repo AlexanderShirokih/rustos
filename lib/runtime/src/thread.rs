@@ -273,6 +273,13 @@ extern "C" fn trampoline(payload: usize) -> ! {
 pub fn exit(code: u32) -> ! {
     // Уход потока - последний момент, когда его локальные данные ещё адресуемы.
     run_destructors();
+    exit_after_destructors(code)
+}
+
+/// Завершает текущий поток с кодом `code`, когда деструкторы его локальных данных уже
+/// прогнаны. Кеш кучи потока перед выходом возвращается процессу.
+pub fn exit_after_destructors(code: u32) -> ! {
+    crate::heap::release_thread_cache();
     thread_exit(u64::from(code))
 }
 

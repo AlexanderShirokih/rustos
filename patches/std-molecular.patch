@@ -1321,7 +1321,7 @@ diff -ruN a/std/src/sys/thread/molecular.rs b/std/src/sys/thread/molecular.rs
 +    // Уход потока - последний момент, когда его локальные данные ещё адресуемы.
 +    runtime::tls::run_destructors();
 +    crate::rt::thread_cleanup();
-+    syscall_user::thread_exit(0)
++    runtime::thread::exit_after_destructors(0)
 +}
 +
 +pub fn yield_now() {

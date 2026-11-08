@@ -8,6 +8,9 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+extern crate alloc;
+
+use alloc::{vec, vec::Vec};
 use core::{
     cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
@@ -15,8 +18,8 @@ use core::{
 
 use fixture_protocol::{
     OP_ALLOCATE_PAGES, OP_CALL_SIBLING, OP_CLOSE_CAP, OP_DUPLICATE_TRANSFER_CAP, OP_EXIT,
-    OP_HOLD_CAP, OP_HOLD_SELF, OP_INTERRUPT_CALLER, OP_JOIN_THREAD, OP_MAP_CHECK, OP_PROCESS_EXIT,
-    OP_READ_SLOT, OP_RECV_SIBLING, OP_SPIN_SIBLING, OP_WRITE_SLOT, READ_REPLY_LEN,
+    OP_HEAP_HANDOFF, OP_HOLD_CAP, OP_HOLD_SELF, OP_INTERRUPT_CALLER, OP_JOIN_THREAD, OP_MAP_CHECK,
+    OP_PROCESS_EXIT, OP_READ_SLOT, OP_RECV_SIBLING, OP_SPIN_SIBLING, OP_WRITE_SLOT, READ_REPLY_LEN,
     REPLY_ACCESS_DENIED, REPLY_ALLOCATE_FAILED, REPLY_BUDGET_EXHAUSTED, REPLY_DUPLICATE_FAILED,
     REPLY_HOLD_FAILED, REPLY_MAP_FAILED, REPLY_OK, REPLY_PATTERN_MISMATCH, REPLY_SPAWN_FAILED,
     REQUEST_LEN, decode_request,
@@ -30,6 +33,12 @@ use syscall::{Handle, Rights, SIGNALED, SyscallError, WakeCount};
 use userland::USERLAND_PAGE_SIZE;
 
 const PARK_TIMEOUT: Timeout = Timeout::from_secs(5);
+
+const HANDOFF_BLOCK_BYTES: usize = 256;
+
+const HANDOFF_UNCACHED_BYTES: usize = 16 * 1024;
+
+const HANDOFF_BLOCKS_PER_UNCACHED: u64 = 64;
 
 mod fixture_protocol;
 mod ipc_raw;
@@ -101,6 +110,7 @@ fn run(port: &Port) -> ExitCode {
             }
             OP_SPIN_SIBLING => answer(reply, &[start_sibling(Sibling::Spin)]),
             OP_JOIN_THREAD => answer(reply, &[join_thread()]),
+            OP_HEAP_HANDOFF => answer(reply, &[heap_handoff(arg)]),
             OP_INTERRUPT_CALLER => {
                 let caller = if ncaps == 1 {
                     ipc_raw::take_cap(0)
@@ -197,6 +207,24 @@ fn occupy(sibling: Sibling, ready: Handle<kind::Signal>) -> u32 {
 fn join_thread() -> u8 {
     let joined = spawn_owned(|| {
         TOUCHED.set(TOUCHED.get() + 1);
+        0
+    })
+    .and_then(|thread| thread.join(PARK_TIMEOUT));
+
+    match joined {
+        Ok(()) => REPLY_OK,
+        Err(_) => REPLY_SPAWN_FAILED,
+    }
+}
+
+fn heap_handoff(blocks: u64) -> u8 {
+    let uncached = blocks / HANDOFF_BLOCKS_PER_UNCACHED;
+    let blocks: Vec<Vec<u8>> = (0..blocks)
+        .map(|_| vec![0; HANDOFF_BLOCK_BYTES])
+        .chain((0..uncached).map(|_| vec![0; HANDOFF_UNCACHED_BYTES]))
+        .collect();
+    let joined = spawn_owned(move || {
+        drop(blocks);
         0
     })
     .and_then(|thread| thread.join(PARK_TIMEOUT));

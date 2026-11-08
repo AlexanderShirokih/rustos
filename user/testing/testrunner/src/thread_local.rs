@@ -7,9 +7,7 @@ use core::{cell::Cell, hint::black_box};
 use runtime::spawn;
 
 use crate::{
-    fixture::{FIXTURE_ENTRY, Fixture, JOIN_TIMEOUT, process_bytes, program},
-    fixture_protocol::{OP_EXIT, OP_JOIN_THREAD, REPLY_OK},
-    resource_split::spare_pages,
+    fixture::JOIN_TIMEOUT, fixture_protocol::OP_JOIN_THREAD, resource_split::check_spare_pages_hold,
 };
 
 const INITIAL: u64 = 0x7715_5EED;
@@ -74,15 +72,5 @@ fn a_thread_local_keeps_its_alignment_in_the_main_thread() {
 
 #[test_harness::test]
 fn joined_threads_return_their_thread_local_blocks() {
-    let budget = process_bytes(&program(FIXTURE_ENTRY)) + FIXTURE_SLACK_BYTES;
-    let fixture = Fixture::spawn_split(budget, None).expect("spawn fixture");
-    // Первый запуск потока расширяет кучу фикстуры для передачи тела потока.
-    test_harness::check_eq!(fixture.request_status(OP_JOIN_THREAD, 0, &[]), REPLY_OK);
-
-    let spare = spare_pages(&fixture);
-    for _ in 0..SEQUENTIAL_THREADS {
-        test_harness::check_eq!(fixture.request_status(OP_JOIN_THREAD, 0, &[]), REPLY_OK);
-        test_harness::check_eq!(spare_pages(&fixture), spare);
-    }
-    test_harness::check_eq!(fixture.request_status(OP_EXIT, 0, &[]), REPLY_OK);
+    check_spare_pages_hold(OP_JOIN_THREAD, 0, FIXTURE_SLACK_BYTES, SEQUENTIAL_THREADS);
 }

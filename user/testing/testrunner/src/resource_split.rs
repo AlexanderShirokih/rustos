@@ -197,6 +197,19 @@ fn split_of_zero_bytes_is_rejected() {
     ));
 }
 
+pub(crate) fn check_spare_pages_hold(op: u8, arg: u64, slack_bytes: u64, rounds: usize) {
+    let budget = process_bytes(&program(FIXTURE_ENTRY)) + slack_bytes;
+    let fixture = Fixture::spawn_split(budget, None).expect("spawn fixture");
+    test_harness::check_eq!(fixture.request_status(op, arg, &[]), REPLY_OK);
+
+    let spare = spare_pages(&fixture);
+    for _ in 0..rounds {
+        test_harness::check_eq!(fixture.request_status(op, arg, &[]), REPLY_OK);
+        test_harness::check_eq!(spare_pages(&fixture), spare);
+    }
+    test_harness::check_eq!(fixture.request_status(OP_EXIT, 0, &[]), REPLY_OK);
+}
+
 pub(crate) fn spare_pages(fixture: &Fixture) -> u64 {
     let mut granted = 0;
     let mut refused = fixture.budget_bytes().div_ceil(USERLAND_PAGE_SIZE) + 1;

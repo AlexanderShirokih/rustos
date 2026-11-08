@@ -9,6 +9,7 @@
 //! дублируется свободно.
 
 #![no_std]
+#![feature(thread_local)]
 #![allow(unsafe_code)]
 
 extern crate alloc;

@@ -7,14 +7,24 @@
 //!
 //! Чанк под класс ядру не возвращается. Освобождённый блок уходит в список своего класса и
 //! ждёт следующей аллокации. Ядру возвращаются только крупные блоки.
+//!
+//! Списки классов лежат в кеше потока и в долях процесса, у каждой доли свой мьютекс. Кеш
+//! обменивается с долями пачками. Обработчик исключений, вошедший в кучу посреди её операции,
+//! работает с долями без кеша и не ждёт их мьютексов. Ненулевой `TPIDR_EL0` куча считает адресом
+//! блока TLS.
 
-use core::alloc::{GlobalAlloc, Layout};
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, Ordering, compiler_fence},
+};
 
 use syscall::{PAGE_SIZE, UserMemFlags};
 
 use crate::{
     svc::{memory_allocate, memory_free},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
+    tls_block,
 };
 
 const CLASS_COUNT: usize = 13;
@@ -25,63 +35,144 @@ const MAX_CLASS: usize = MIN_CLASS << (CLASS_COUNT - 1);
 
 const CHUNK: usize = MAX_CLASS;
 
-const _: () = assert!(MIN_CLASS >= core::mem::size_of::<*mut u8>());
-const _: () = assert!(MIN_CLASS >= core::mem::align_of::<*mut u8>());
+const CACHE_CLASS_BYTES: usize = 8 * 1024;
 
-static HEAP: Mutex<FreeLists> = Mutex::new(FreeLists::new());
+const SHARD_COUNT: usize = PAGE_SIZE / size_of::<Shard>();
 
-struct FreeLists {
-    heads: [*mut u8; CLASS_COUNT],
+const FIBONACCI_HASH_MULTIPLIER: usize = 0x9E37_79B9_7F4A_7C15;
+
+const _: () = assert!(MIN_CLASS >= size_of::<*mut u8>());
+const _: () = assert!(MIN_CLASS >= align_of::<*mut u8>());
+const _: () = assert!(SHARD_COUNT > 0);
+
+static SHARDS: [Shard; SHARD_COUNT] = [const { Shard::new() }; SHARD_COUNT];
+
+#[thread_local]
+static CACHE: ThreadCache = ThreadCache::new();
+
+#[derive(Clone, Copy)]
+struct Chain {
+    head: *mut u8,
+    tail: *mut u8,
+    len: usize,
 }
 
-// SAFETY: доступ к спискам сериализован `Mutex`, а блоки принадлежат процессу целиком.
-unsafe impl Send for FreeLists {}
+#[repr(align(64))]
+struct Shard {
+    lists: Mutex<[Chain; CLASS_COUNT]>,
+}
 
-impl FreeLists {
+struct ThreadCache {
+    lists: UnsafeCell<[Chain; CLASS_COUNT]>,
+    inside: AtomicBool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Owner,
+    Nested,
+    Bare,
+}
+
+// SAFETY: блоки принадлежат процессу целиком. Список доли меняется под её мьютексом, список
+// кеша - только потоком-владельцем.
+unsafe impl Send for Chain {}
+
+impl Chain {
+    const EMPTY: Self = Self {
+        head: core::ptr::null_mut(),
+        tail: core::ptr::null_mut(),
+        len: 0,
+    };
+
+    fn of(block: *mut u8) -> Self {
+        let mut chain = Self::EMPTY;
+        chain.push(block);
+
+        chain
+    }
+
+    fn carve(base: *mut u8, size: usize, first: usize, end: usize) -> Self {
+        let mut chain = Self::EMPTY;
+        for index in first..end {
+            chain.push(base.wrapping_add(index * size));
+        }
+
+        chain
+    }
+
+    fn pop(&mut self) -> Option<*mut u8> {
+        if self.head.is_null() {
+            return None;
+        }
+        let block = self.head;
+        // SAFETY: блок списка свободен, и его первое слово хранит следующий блок либо ноль.
+        self.head = unsafe { next_of(block) };
+        self.len = self.len.saturating_sub(1);
+
+        Some(block)
+    }
+
+    fn push(&mut self, block: *mut u8) {
+        if self.len == 0 {
+            self.tail = block;
+        }
+        // SAFETY: блок класса свободен и отдан куче.
+        unsafe { set_next(block, self.head) };
+        self.head = block;
+        self.len = self.len.saturating_add(1);
+    }
+
+    fn take(&mut self, count: usize) -> Self {
+        let mut taken = Self::EMPTY;
+        while taken.len < count
+            && let Some(block) = self.pop()
+        {
+            taken.push(block);
+        }
+
+        taken
+    }
+
+    fn put(&mut self, chain: Self) {
+        if chain.len == 0 {
+            return;
+        }
+        if self.len == 0 {
+            self.tail = chain.tail;
+        }
+        // SAFETY: последний блок цепочки свободен и отдан куче.
+        unsafe { set_next(chain.tail, self.head) };
+        self.head = chain.head;
+        self.len = self.len.saturating_add(chain.len);
+    }
+
+    fn keep(&mut self, block: *mut u8, capacity: usize) -> Self {
+        let spilled = if self.len >= capacity {
+            self.take(capacity.div_ceil(2))
+        } else {
+            Self::EMPTY
+        };
+        self.push(block);
+
+        spilled
+    }
+}
+
+impl Shard {
     const fn new() -> Self {
         Self {
-            heads: [core::ptr::null_mut(); CLASS_COUNT],
+            lists: Mutex::new([Chain::EMPTY; CLASS_COUNT]),
         }
     }
+}
 
-    fn pop(&mut self, class: usize) -> *mut u8 {
-        let Some(&head) = self.heads.get(class) else {
-            return core::ptr::null_mut();
-        };
-        if head.is_null() {
-            return head;
+impl ThreadCache {
+    const fn new() -> Self {
+        Self {
+            lists: UnsafeCell::new([Chain::EMPTY; CLASS_COUNT]),
+            inside: AtomicBool::new(false),
         }
-        let link: *mut *mut u8 = head.cast();
-        // SAFETY: блок свободен, не меньше MIN_CLASS и выровнен по своему классу, а класс не
-        // меньше размера и выравнивания указателя (проверки в голове модуля).
-        let next = unsafe { link.read() };
-        if let Some(slot) = self.heads.get_mut(class) {
-            *slot = next;
-        }
-        head
-    }
-
-    fn push(&mut self, class: usize, block: *mut u8) {
-        let Some(slot) = self.heads.get_mut(class) else {
-            return;
-        };
-        let link: *mut *mut u8 = block.cast();
-        // SAFETY: блок вышел из этого же класса и свободен: он не меньше MIN_CLASS и выровнен по
-        // классу, а класс не меньше размера и выравнивания указателя (проверки в голове модуля).
-        unsafe { link.write(*slot) };
-        *slot = block;
-    }
-
-    fn refill(&mut self, class: usize) -> bool {
-        let size = class_size(class);
-        let Some(base) = request_bytes(CHUNK) else {
-            return false;
-        };
-        for offset in (0..CHUNK).step_by(size) {
-            // SAFETY: offset не выходит за пределы только что выделенного чанка.
-            self.push(class, unsafe { base.add(offset) });
-        }
-        true
     }
 }
 
@@ -95,15 +186,18 @@ pub unsafe fn alloc(size: usize, align: usize) -> *mut u8 {
         return large_alloc(size, align);
     };
 
-    let mut heap = HEAP.lock();
-    let block = heap.pop(class);
-    if !block.is_null() {
-        return block;
-    }
-    if !heap.refill(class) {
-        return core::ptr::null_mut();
-    }
-    heap.pop(class)
+    let entry = enter();
+    let capacity = cache_capacity(class);
+    let block = if entry == Entry::Owner && capacity > 0 {
+        // SAFETY: поток вошёл в кучу как `Entry::Owner`.
+        let cached = unsafe { with_list(class, Chain::pop) }.flatten();
+        cached.or_else(|| refill(class, capacity))
+    } else {
+        fetch(class, 1, entry).pop()
+    };
+    leave(entry);
+
+    block.unwrap_or_default()
 }
 
 /// Возвращает блок, выданный [`alloc()`] с теми же `size` и `align`.
@@ -112,11 +206,129 @@ pub unsafe fn alloc(size: usize, align: usize) -> *mut u8 {
 ///
 /// `block` выдан [`alloc()`] с этими `size` и `align` и ещё не освобождался.
 pub unsafe fn dealloc(block: *mut u8, size: usize, align: usize) {
-    match class_of(size, align) {
-        Some(class) => HEAP.lock().push(class, block),
-        None => {
-            let _ = memory_free(block as usize as u64, page_aligned(size) as u64);
+    let Some(class) = class_of(size, align) else {
+        let _ = memory_free(block as usize as u64, page_aligned(size) as u64);
+        return;
+    };
+
+    let entry = enter();
+    let capacity = cache_capacity(class);
+    let spilled = if entry == Entry::Owner && capacity > 0 {
+        // SAFETY: поток вошёл в кучу как `Entry::Owner`.
+        unsafe { with_list(class, |list| list.keep(block, capacity)) }
+    } else {
+        None
+    };
+    deposit(class, spilled.unwrap_or_else(|| Chain::of(block)), entry);
+    leave(entry);
+}
+
+pub(crate) fn release_thread_cache() {
+    let entry = enter();
+    if entry == Entry::Owner {
+        for class in 0..CLASS_COUNT {
+            // SAFETY: поток вошёл в кучу как `Entry::Owner`.
+            if let Some(batch) = unsafe { with_list(class, |list| list.take(usize::MAX)) } {
+                deposit(class, batch, entry);
+            }
         }
+    }
+    leave(entry);
+}
+
+fn enter() -> Entry {
+    if tls_block::address() == 0 {
+        return Entry::Bare;
+    }
+    // Флаг меняют только поток и его обработчик, а обработчик завершается раньше, чем поток
+    // продолжится. Поэтому хватает загрузки и записи без атомарного обмена.
+    if CACHE.inside.load(Ordering::Relaxed) {
+        return Entry::Nested;
+    }
+    CACHE.inside.store(true, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+
+    Entry::Owner
+}
+
+fn leave(entry: Entry) {
+    if entry == Entry::Owner {
+        compiler_fence(Ordering::SeqCst);
+        CACHE.inside.store(false, Ordering::Relaxed);
+    }
+}
+
+unsafe fn with_list<R>(class: usize, f: impl FnOnce(&mut Chain) -> R) -> Option<R> {
+    // SAFETY: caller вошёл в кучу как `Entry::Owner`, поэтому блок TLS установлен и кеш
+    // принадлежит текущему потоку. Обработчик исключений входит в кучу как `Entry::Nested` и кеша
+    // не касается, а ссылка действует только внутри `f`.
+    let lists = unsafe { &mut *CACHE.lists.get() };
+
+    lists.get_mut(class).map(f)
+}
+
+fn refill(class: usize, capacity: usize) -> Option<*mut u8> {
+    let mut chain = fetch(class, capacity.div_ceil(2), Entry::Owner);
+    let block = chain.pop();
+    // SAFETY: `refill` вызывается внутри входа `Entry::Owner`.
+    unsafe { with_list(class, |list| list.put(chain)) };
+
+    block
+}
+
+fn home_shard() -> usize {
+    let page = tls_block::address() / PAGE_SIZE;
+
+    (page.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> 32) % SHARD_COUNT
+}
+
+fn shards_from_home() -> impl Iterator<Item = &'static Shard> {
+    let home = home_shard();
+    (0..SHARD_COUNT).filter_map(move |offset| SHARDS.get((home + offset) % SHARD_COUNT))
+}
+
+fn fetch(class: usize, count: usize, entry: Entry) -> Chain {
+    for shard in shards_from_home() {
+        let taken = lock_shard(shard, entry)
+            .and_then(|mut lists| lists.get_mut(class).map(|list| list.take(count)));
+        if let Some(taken) = taken
+            && taken.len > 0
+        {
+            return taken;
+        }
+    }
+
+    let size = class_size(class);
+    let Some(base) = request_bytes(CHUNK) else {
+        return Chain::EMPTY;
+    };
+    let blocks = CHUNK / size;
+    let kept = count.min(blocks);
+    deposit(class, Chain::carve(base, size, kept, blocks), entry);
+
+    Chain::carve(base, size, 0, kept)
+}
+
+fn deposit(class: usize, chain: Chain, entry: Entry) {
+    if chain.len == 0 {
+        return;
+    }
+    loop {
+        if let Some(mut lists) = shards_from_home().find_map(|shard| lock_shard(shard, entry)) {
+            if let Some(list) = lists.get_mut(class) {
+                list.put(chain);
+            }
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn lock_shard(shard: &Shard, entry: Entry) -> Option<MutexGuard<'_, [Chain; CLASS_COUNT]>> {
+    if entry == Entry::Nested {
+        shard.lists.try_lock()
+    } else {
+        Some(shard.lists.lock())
     }
 }
 
@@ -134,12 +346,31 @@ fn request_bytes(bytes: usize) -> Option<*mut u8> {
     Some(address as *mut u8)
 }
 
+// SAFETY: `block` - свободный блок класса: не меньше `MIN_CLASS` и выровнен по классу, а класс
+// не меньше размера и выравнивания указателя (проверки в голове модуля).
+unsafe fn next_of(block: *mut u8) -> *mut u8 {
+    let link: *mut *mut u8 = block.cast();
+    // SAFETY: см. контракт функции.
+    unsafe { link.read() }
+}
+
+// SAFETY: как у `next_of`.
+unsafe fn set_next(block: *mut u8, next: *mut u8) {
+    let link: *mut *mut u8 = block.cast();
+    // SAFETY: см. контракт функции.
+    unsafe { link.write(next) };
+}
+
 const fn page_aligned(size: usize) -> usize {
     size.next_multiple_of(PAGE_SIZE)
 }
 
 const fn class_size(class: usize) -> usize {
     MIN_CLASS << class
+}
+
+const fn cache_capacity(class: usize) -> usize {
+    (CACHE_CLASS_BYTES / MIN_CLASS) >> class
 }
 
 fn class_of(size: usize, align: usize) -> Option<usize> {
