@@ -148,6 +148,9 @@ impl UserExceptionFrame {
 impl UserExceptionKind {
     /// Синхронное исключение потока.
     pub const SYNCHRONOUS: Self = Self(0);
+    /// Запрос прерывания потока (`ThreadInterrupt`). `esr` и `far` кадра равны нулю, `pc` -
+    /// адресу инструкции, на которой запрос застал поток.
+    pub const INTERRUPT: Self = Self(1);
 
     pub const fn raw(self) -> u64 {
         self.0

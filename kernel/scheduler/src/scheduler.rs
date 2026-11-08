@@ -29,7 +29,7 @@ use super::{
     cpu::Cpu,
     process::{Process, ProcessTable},
     ready_queue::QueuedThread,
-    thread::{IpcBufferSlot, Thread, ThreadState},
+    thread::{IpcBufferSlot, Thread, ThreadState, UserReturn},
     thread_table::ThreadTable,
     wait_queue::{SleepEntry, SleepQueue},
 };
@@ -1210,7 +1210,7 @@ where
         timeout_ns: Option<u64>,
     ) -> ScheduleAction<A> {
         // Снимаемый поток не паркуется, потому что его ожидание уже разрешено отменой, и поток
-        // идёт к границе возврата в EL0.
+        // идёт к границе возврата в код пользователя.
         if self.current_exit_request().is_some() {
             return ScheduleAction::None;
         }
@@ -1748,13 +1748,8 @@ where
         let Some(thread) = self.current().and_then(|id| self.threads.get_mut(id)) else {
             return Some(cancel);
         };
-        // Запрос выхода прерывает и это ожидание. Хук вызывает вызывающий, сразу и вне лока.
-        if thread.exit_request().is_some() {
-            return Some(cancel);
-        }
-        thread.set_blocked_cancel(cancel);
-
-        None
+        // Запрос потока снимает и это ожидание. Хук вызывает вызывающий, сразу и вне лока.
+        thread.arm_blocked_cancel(cancel)
     }
 
     pub(crate) fn finish_deferred_cleanup(&mut self, thread_ids: &[ThreadId]) {
@@ -1767,12 +1762,14 @@ where
         }
     }
 
-    pub(crate) fn clear_current_blocked_cancel(&mut self) {
-        if let Some(current_id) = self.current()
-            && let Some(thread) = self.threads.get_mut(current_id)
-        {
-            let _ = thread.take_blocked_cancel();
-        }
+    pub(crate) fn clear_current_blocked_cancel(&mut self, canceled: bool) -> bool {
+        self.current_thread_mut()
+            .is_some_and(|thread| thread.disarm_blocked_cancel(canceled))
+    }
+
+    pub(crate) fn take_current_user_return(&mut self) -> UserReturn {
+        self.current_thread_mut()
+            .map_or(UserReturn::Resume, Thread::take_user_return)
     }
 
     pub(super) fn current_thread(&self) -> Option<&Thread<A>> {
@@ -1983,18 +1980,54 @@ where
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return;
         };
-        if matches!(thread.state(), ThreadState::Terminated) || thread.exit_request().is_some() {
+        if matches!(thread.state(), ThreadState::Terminated) || !thread.request_exit(exit_code) {
             return;
         }
-        // Поток сам завершается на границе возврата в EL0, размотав кадры своего syscall.
-        thread.set_exit_request(exit_code);
-        if let Some(cancel) = thread.take_blocked_cancel() {
+
+        // Поток сам завершается на границе возврата в код пользователя, размотав кадры своего
+        // syscall.
+        Self::cancel_requested_wait(thread, thread_id, signals);
+    }
+
+    fn cancel_requested_wait(
+        thread: &mut Thread<A>,
+        thread_id: ThreadId,
+        signals: &mut DeferredSignals,
+    ) {
+        if let Some(cancel) = thread.take_requested_cancel() {
             // Отмена будит поток по `WaitToken` вне лока, и `ThreadId` до неё не
             // переиспользуется.
             thread.defer_cleanup();
             signals.push_cancel(cancel);
             signals.push_deferred_thread(thread_id);
         }
+    }
+
+    pub(crate) fn interrupt_thread_object(
+        &mut self,
+        thread_object: &Arc<ThreadObject>,
+    ) -> DeferredSignals {
+        let mut signals = DeferredSignals::default();
+
+        let Some(thread_id) = self
+            .threads
+            .iter()
+            .find(|t| Arc::ptr_eq(t.thread_object(), thread_object))
+            .map(Thread::id)
+        else {
+            return signals;
+        };
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return signals;
+        };
+        if matches!(thread.state(), ThreadState::Terminated) {
+            return signals;
+        }
+
+        thread.request_interrupt();
+        Self::cancel_requested_wait(thread, thread_id, &mut signals);
+
+        signals
     }
 
     fn collect_process_termination(

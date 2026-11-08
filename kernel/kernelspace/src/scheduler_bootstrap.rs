@@ -143,6 +143,14 @@ where
         self.handle.create_user_thread(process, entry)
     }
 
+    fn interrupt_thread(&self, thread: &Arc<ThreadObject>) {
+        self.handle.interrupt_thread(thread);
+    }
+
+    fn user_return(&self) -> Option<UserExceptionHandler> {
+        self.handle.user_return()
+    }
+
     fn terminate_thread(&self, thread: &Arc<ThreadObject>, exit_code: i32) -> Result<(), IpcError> {
         self.handle.terminate_thread(thread, exit_code)
     }

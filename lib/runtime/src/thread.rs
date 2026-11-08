@@ -339,13 +339,27 @@ impl JoinHandle {
         self.thread.as_raw()
     }
 
-    /// Ждёт терминации потока до `timeout`.
+    /// Ждёт терминации потока до `timeout`. Ожидание, снятое запросом прерывания потока,
+    /// продолжается с остатком срока.
     pub fn wait(&self, timeout: Timeout) -> Result<(), SyscallError> {
-        let observed = signal_wait_one(self.thread.as_raw(), SIGNALED, timeout);
-        if observed < 0 {
-            return Err(SyscallError::from_return(observed).unwrap_or(SyscallError::Canceled));
+        let deadline = Deadline::after(
+            (timeout != Timeout::INFINITE).then(|| Duration::from_nanos(timeout.raw())),
+        );
+        let mut remaining = timeout;
+
+        loop {
+            let observed = signal_wait_one(self.thread.as_raw(), SIGNALED, remaining);
+            if observed >= 0 {
+                return Ok(());
+            }
+
+            let error = SyscallError::from_return(observed).unwrap_or(SyscallError::Canceled);
+            if error != SyscallError::Interrupted {
+                return Err(error);
+            }
+
+            remaining = deadline.remaining().ok_or(SyscallError::Timeout)?;
         }
-        Ok(())
     }
 
     /// Ждёт терминации потока до `timeout` и освобождает его стек.

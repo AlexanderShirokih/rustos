@@ -308,6 +308,20 @@ pub enum SyscallOp {
     /// Успешный вызов не возвращается к вызывающему коду.
     ThreadExceptionReturn = 0x58,
 
+    /// Ставит потоку запрос прерывания и возвращается, не дожидаясь доставки. Аргумент:
+    ///  - `arg0=thread_handle` (требует `Rights::WRITE`, допустим поток другого процесса и
+    ///    текущий поток).
+    ///
+    /// Запросы до доставки сливаются в один. У потока с обработчиком исключений запрос один
+    /// раз снимает его текущее блокирующее ожидание, а если поток не ждёт, - следующее.
+    /// Снятое ожидание возвращает `Interrupted`. На границе возврата в EL0 поток с
+    /// обработчиком вне обработки входит в обработчик с кадром вида
+    /// [`crate::UserExceptionKind::INTERRUPT`], и доставка снимает запрос. Поток без
+    /// обработчика хранит запрос до регистрации обработчика. Запрос выхода потока
+    /// срабатывает раньше запроса прерывания, а запрос к завершённому потоку не действует.
+    /// Возврат `0`.
+    ThreadInterrupt = 0x59,
+
     // 0x60..=0x6F - Memory CapabilityTarget.
     /// Создаёт `CapabilityTarget::Memory` с Virtual backing. Аргументы:
     ///  - `arg0=resource_handle` (требует `Rights::WRITE`, метерится `size_bytes / PAGE` страниц),
@@ -446,6 +460,7 @@ impl SyscallOp {
             0x56 => Some(Self::ThreadYield),
             0x57 => Some(Self::ThreadExceptionHandlerSet),
             0x58 => Some(Self::ThreadExceptionReturn),
+            0x59 => Some(Self::ThreadInterrupt),
             0x60 => Some(Self::MemoryCreateVirtual),
             0x62 => Some(Self::MemorySlice),
             0x63 => Some(Self::MemoryMap),
@@ -507,6 +522,7 @@ mod tests {
             SyscallOp::from_raw(0x58),
             Some(SyscallOp::ThreadExceptionReturn)
         );
+        assert_eq!(SyscallOp::from_raw(0x59), Some(SyscallOp::ThreadInterrupt));
         assert_eq!(
             SyscallOp::from_raw(0x60),
             Some(SyscallOp::MemoryCreateVirtual)
@@ -533,7 +549,7 @@ mod tests {
     fn from_raw_unknown_op() {
         assert_eq!(SyscallOp::from_raw(3), None);
         assert_eq!(SyscallOp::from_raw(0x32), None);
-        assert_eq!(SyscallOp::from_raw(0x59), None);
+        assert_eq!(SyscallOp::from_raw(0x5A), None);
         assert_eq!(SyscallOp::from_raw(0x68), None);
         assert_eq!(SyscallOp::from_raw(0x6F), None);
         assert_eq!(SyscallOp::from_raw(0x49), None);

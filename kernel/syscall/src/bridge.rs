@@ -45,8 +45,8 @@ pub trait SyscallFrame: UserExceptionContext {
 
 /// Главная точка входа декодирует op, диспатчит на handler и кодирует результат.
 /// Для `ThreadExit` и `ProcessExit` не возвращается. Поток снимаемого процесса возвращается
-/// отсюда и завершается на границе возврата в EL0. Номер `0` доставляется обработчику
-/// исключений потока, а без обработчика даёт `BadSyscall`.
+/// отсюда и завершается на границе возврата в код пользователя. Номер `0` доставляется
+/// обработчику исключений потока, а без обработчика даёт `BadSyscall`.
 #[allow(clippy::too_many_lines)]
 pub fn dispatch(frame: &mut dyn SyscallFrame) {
     if frame.origin() == Origin::Kernel {
@@ -196,6 +196,10 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
         SyscallOp::ThreadYield => {
             capability::thread_yield();
             frame.set_return(0);
+        }
+        SyscallOp::ThreadInterrupt => {
+            let r = super::thread::sys_thread_interrupt(frame.arg(0));
+            frame.set_return(encode_return(r));
         }
         SyscallOp::ThreadExceptionHandlerSet => {
             let r = sys_exception_handler_set(frame.arg(0), frame.arg(1), frame.arg(2));
@@ -466,7 +470,7 @@ mod tests {
 
     #[test]
     fn unknown_op_returns_bad_syscall() {
-        let mut f = MockFrame::user(0x59, [0; 6]);
+        let mut f = MockFrame::user(0x5A, [0; 6]);
         dispatch(&mut f);
         assert_eq!(f.returned, Some(i64::from(SyscallError::BadSyscall)));
     }

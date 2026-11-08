@@ -158,7 +158,7 @@ fn thread_exiting_at_its_boundary_releases_its_ipc_buffer_region() {
 
     // Выход должен снять PTE и вернуть range IPC-буфера в user_vm - иначе регион висел бы
     // до сноса AS (регрессия на утечку фрейма).
-    capability::KernelRuntime::exit_if_requested(&handle);
+    handle.user_return();
     assert_eq!(running.process_user_vm_region_count(pid), Some(1));
 }
 

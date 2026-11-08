@@ -4,7 +4,10 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::runtime::{KernelRuntime, ParkState, WaitToken};
+use super::{
+    IpcError,
+    runtime::{KernelRuntime, ParkState, WaitToken},
+};
 
 /// Объект, разбуждаемый при изменении сигналов capability target.
 pub trait Waker: Send + Sync {
@@ -38,8 +41,9 @@ pub trait Waitable: Send + Sync {
 /// ([`KernelRuntime::set_blocked_cancel`](crate::KernelRuntime::set_blocked_cancel)).
 pub trait CancelTarget: Send + Sync {
     /// Снимает ожидание и будит поток, который его начал. Вызывается при закрытии либо передаче
-    /// хендла, на котором ожидание взведено, и при запросе выхода ожидающего потока. После
-    /// вызова у ожидания терминальный исход, и цикл парковки потока заканчивается.
+    /// хендла, на котором ожидание взведено, и при запросе выхода либо прерывания ожидающего
+    /// потока. После вызова у ожидания терминальный исход, и цикл парковки потока
+    /// заканчивается.
     ///
     /// Одна цель взводится на нескольких слотах, и снятие каждого из них вызывает метод заново,
     /// а реализация терпит повторы. Вызов идёт вне лока handle-таблицы.
@@ -187,6 +191,19 @@ pub fn deadline_after(runtime: &Arc<dyn KernelRuntime>, timeout_ns: Option<u64>)
     timeout_ns.map(|timeout| runtime.now_ns().saturating_add(timeout))
 }
 
+pub(super) fn disarm_wait<T>(
+    runtime: &Arc<dyn KernelRuntime>,
+    result: Result<T, IpcError>,
+) -> Result<T, IpcError> {
+    let canceled = matches!(result, Err(IpcError::Canceled));
+    let interrupted = runtime.clear_blocked_cancel(canceled);
+
+    match result {
+        Err(IpcError::Canceled) if interrupted => Err(IpcError::Interrupted),
+        other => other,
+    }
+}
+
 pub(super) fn remaining_until(
     runtime: &Arc<dyn KernelRuntime>,
     deadline_ns: Option<u64>,
@@ -317,7 +334,9 @@ mod tests {
             self.unblocks.fetch_add(1, Ordering::AcqRel);
         }
         fn set_blocked_cancel(&self, _cancel: Arc<dyn CancelTarget>) {}
-        fn clear_blocked_cancel(&self) {}
+        fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
+            false
+        }
         fn release_process_holder(&self, _process: &Arc<crate::ProcessObject>) {}
     }
 

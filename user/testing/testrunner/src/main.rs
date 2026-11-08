@@ -53,6 +53,7 @@ mod display_fixture_protocol;
 mod doom_touch;
 mod exception_delivery;
 mod exception_fixture_protocol;
+mod exception_handler;
 mod executor;
 mod failing_filesystem;
 mod filesystem;
@@ -126,6 +127,7 @@ mod std_selftest;
 mod stress;
 mod sync;
 mod system_info_session;
+mod thread_interrupt;
 mod thread_local;
 #[cfg(target_arch = "aarch64")]
 mod thread_pointer;

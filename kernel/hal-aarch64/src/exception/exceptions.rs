@@ -183,11 +183,10 @@ extern "C" fn exception_handler(frame: &mut ExceptionFrame, kind: ExceptionKind)
     }
 }
 
-extern "C" fn exception_exit(frame: &ExceptionFrame) {
-    // Граница возврата в EL0. Кадры обработчика уже размотаны, IRQ подтверждено, и поток с
-    // запросом выхода завершается здесь, не вернувшись в код пользователя.
+extern "C" fn exception_exit(frame: &mut ExceptionFrame) {
+    // Кадры обработчика уже размотаны, IRQ подтверждено.
     if frame.spsr.originates_from_el0() {
-        capability::exit_if_requested();
+        syscall_kernel::user_return(frame);
     }
 }
 

@@ -37,6 +37,26 @@ pub enum ThreadState {
     Terminated,
 }
 
+#[derive(Debug, Default)]
+struct ThreadRequests {
+    exit: Option<i32>,
+    interrupt: Option<InterruptRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptRequest {
+    Pending,
+    WaitInterrupted,
+    WaitConsumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserReturn {
+    Resume,
+    Exit(i32),
+    Interrupt(UserExceptionHandler),
+}
+
 pub struct Thread<A: ArchContext> {
     id: ThreadId,
     process: ProcessId,
@@ -50,7 +70,7 @@ pub struct Thread<A: ArchContext> {
     target: Arc<ThreadObject>,
     ipc_buffer: Option<IpcBufferSlot>,
     blocked_cancel: Option<Arc<dyn CancelTarget>>,
-    exit_request: Option<i32>,
+    requests: ThreadRequests,
     deferred_cleanup: usize,
     exception_handler: Option<UserExceptionHandler>,
     handling_exception: bool,
@@ -79,7 +99,7 @@ impl<A: ArchContext> Thread<A> {
             target: ThreadObject::new(),
             ipc_buffer: None,
             blocked_cancel: None,
-            exit_request: None,
+            requests: ThreadRequests::default(),
             deferred_cleanup: 0,
             exception_handler: None,
             handling_exception: false,
@@ -162,23 +182,104 @@ impl<A: ArchContext> Thread<A> {
         self.ipc_buffer.take()
     }
 
-    /// Привязывает cancel-хук активной блокировки.
-    pub fn set_blocked_cancel(&mut self, cancel: Arc<dyn CancelTarget>) {
+    /// Привязывает cancel-хук активной блокировки. Возвращает хук обратно, если запрос потока
+    /// снимает и это ожидание.
+    pub fn arm_blocked_cancel(
+        &mut self,
+        cancel: Arc<dyn CancelTarget>,
+    ) -> Option<Arc<dyn CancelTarget>> {
+        if self.wait_canceled_by_request() {
+            return Some(cancel);
+        }
+
         self.blocked_cancel = Some(cancel);
+
+        None
     }
 
-    /// Изымает cancel-хук блокировки (после resolve либо при запросе выхода).
-    pub fn take_blocked_cancel(&mut self) -> Option<Arc<dyn CancelTarget>> {
+    /// Снимает cancel-хук блокировки после её разрешения. `canceled` - ожидание разрешила
+    /// отмена. `true`, если эту отмену вызвал запрос прерывания.
+    pub fn disarm_blocked_cancel(&mut self, canceled: bool) -> bool {
+        self.blocked_cancel = None;
+        if self.requests.interrupt != Some(InterruptRequest::WaitInterrupted) {
+            return false;
+        }
+
+        // Ожидание, разрешённое раньше отмены, прерыванием не считается, и запрос снимает
+        // следующее ожидание.
+        self.requests.interrupt = Some(if canceled {
+            InterruptRequest::WaitConsumed
+        } else {
+            InterruptRequest::Pending
+        });
+
+        canceled
+    }
+
+    /// Изымает cancel-хук блокировки, которую снимает поставленный потоку запрос.
+    pub fn take_requested_cancel(&mut self) -> Option<Arc<dyn CancelTarget>> {
+        if self.blocked_cancel.is_none() || !self.wait_canceled_by_request() {
+            return None;
+        }
+
         self.blocked_cancel.take()
     }
 
-    /// Код выхода, с которым поток завершится на границе возврата в EL0.
+    /// Код выхода, с которым поток завершится на границе возврата в код пользователя.
     pub fn exit_request(&self) -> Option<i32> {
-        self.exit_request
+        self.requests.exit
     }
 
-    pub fn set_exit_request(&mut self, code: i32) {
-        self.exit_request = Some(code);
+    /// Ставит запрос выхода. `false`, если запрос уже стоит.
+    pub fn request_exit(&mut self, code: i32) -> bool {
+        if self.requests.exit.is_some() {
+            return false;
+        }
+
+        self.requests.exit = Some(code);
+
+        true
+    }
+
+    /// Ставит запрос прерывания. Запрос, который ещё не доставлен, поглощает новый.
+    pub fn request_interrupt(&mut self) {
+        if self.requests.interrupt.is_none() {
+            self.requests.interrupt = Some(InterruptRequest::Pending);
+        }
+    }
+
+    pub(crate) fn take_user_return(&mut self) -> UserReturn {
+        if let Some(code) = self.requests.exit {
+            return UserReturn::Exit(code);
+        }
+
+        let Some(handler) = self.exception_handler else {
+            return UserReturn::Resume;
+        };
+        if self.handling_exception || self.requests.interrupt.is_none() {
+            return UserReturn::Resume;
+        }
+
+        self.requests.interrupt = None;
+        self.handling_exception = true;
+
+        UserReturn::Interrupt(handler)
+    }
+
+    fn wait_canceled_by_request(&mut self) -> bool {
+        if self.requests.exit.is_some() {
+            return true;
+        }
+
+        if self.exception_handler.is_none()
+            || self.requests.interrupt != Some(InterruptRequest::Pending)
+        {
+            return false;
+        }
+
+        self.requests.interrupt = Some(InterruptRequest::WaitInterrupted);
+
+        true
     }
 
     /// Обработчик исключений потока. Новый поток создаётся без обработчика.

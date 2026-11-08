@@ -17,6 +17,7 @@ use super::{
         CpuBootstrapError, DeferredSignals, ScheduleAction, SchedulerInner, notify_pending_cpus,
         perform_schedule_action, release_deferred_handles,
     },
+    thread::UserReturn,
 };
 use crate::{
     PreparedUserProcess, PreparedUserProcessError, SchedulerService, SpawnConfig, SpawnError,
@@ -236,6 +237,35 @@ where
         self.emit_deferred_signals(signals);
         notify_pending_cpus(&self.inner);
         Ok(())
+    }
+
+    /// Ставит потоку запрос прерывания и снимает его взведённое ожидание, если запрос его
+    /// снимает. Запрос к завершённому потоку не действует.
+    pub fn interrupt_thread(&self, thread: &Arc<ThreadObject>) {
+        let signals = self
+            .inner
+            .with_lock(|inner| inner.interrupt_thread_object(thread));
+        self.emit_deferred_signals(signals);
+        notify_pending_cpus(&self.inner);
+    }
+
+    /// Опрос возврата текущего потока в код пользователя одним захватом лока. Поток с запросом
+    /// выхода завершается здесь. Поток, которому досталось событие прерывания, уже находится в
+    /// обработке, и вызывающий направляет его в возвращённый обработчик.
+    pub fn user_return(&self) -> Option<UserExceptionHandler> {
+        let action = self
+            .inner
+            .with_lock(SchedulerInner::take_current_user_return);
+
+        match action {
+            UserReturn::Resume => None,
+            UserReturn::Exit(exit_code) => {
+                self.leave_current_thread(exit_code);
+
+                None
+            }
+            UserReturn::Interrupt(handler) => Some(handler),
+        }
     }
 
     pub fn terminate_process(
@@ -475,22 +505,15 @@ where
         }
     }
 
-    fn clear_blocked_cancel(&self) {
+    fn clear_blocked_cancel(&self, canceled: bool) -> bool {
         self.inner
-            .with_lock(SchedulerInner::clear_current_blocked_cancel);
+            .with_lock(|inner| inner.clear_current_blocked_cancel(canceled))
     }
 
     fn release_process_holder(&self, process: &Arc<ProcessObject>) {
         self.inner
             .with_lock(|inner| inner.push_pending_orphan(process.clone()));
         self.drain_pending_orphans();
-    }
-
-    fn exit_if_requested(&self) {
-        let Some(exit_code) = self.inner.with_lock(|inner| inner.current_exit_request()) else {
-            return;
-        };
-        self.leave_current_thread(exit_code);
     }
 }
 

@@ -70,12 +70,21 @@ pub trait SyscallRuntime: Send + Sync {
         entry: UserThreadEntry,
     ) -> Result<Arc<ThreadObject>, SpawnError>;
 
-    /// Ставит потоку запрос выхода. Поток завершается на границе возврата в EL0, процесс - с
-    /// уходом последнего потока.
+    /// Ставит потоку запрос прерывания и снимает ожидание, которое запрос прерывает. Запрос к
+    /// завершённому потоку не действует.
+    fn interrupt_thread(&self, thread: &Arc<ThreadObject>);
+
+    /// Опрос возврата текущего потока в код пользователя. Поток с запросом выхода завершается
+    /// здесь. Возвращает обработчик, если потоку досталось событие прерывания. Поток к этому
+    /// моменту находится в обработке, а запрос прерывания снят.
+    fn user_return(&self) -> Option<UserExceptionHandler>;
+
+    /// Ставит потоку запрос выхода. Поток завершается на границе возврата в код пользователя,
+    /// процесс - с уходом последнего потока.
     fn terminate_thread(&self, thread: &Arc<ThreadObject>, exit_code: i32) -> Result<(), IpcError>;
 
     /// Снимает процесс, ставя всем его потокам запрос выхода. Поток завершается на границе
-    /// возврата в EL0, процесс - с уходом последнего потока.
+    /// возврата в код пользователя, процесс - с уходом последнего потока.
     fn terminate_process(
         &self,
         process: &Arc<ProcessObject>,
@@ -107,6 +116,10 @@ pub fn install_runtime(runtime: Arc<dyn SyscallRuntime>) {
         "SyscallRuntime is already installed"
     );
     let _ = RUNTIME.call_once(|| runtime);
+}
+
+pub(crate) fn installed_runtime() -> Option<&'static Arc<dyn SyscallRuntime>> {
+    RUNTIME.get()
 }
 
 #[allow(clippy::expect_used)]

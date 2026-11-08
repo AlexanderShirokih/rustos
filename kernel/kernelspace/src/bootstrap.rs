@@ -448,6 +448,7 @@ fn map_kernel_error(error: KernelIpcError) -> WireError {
         | KernelIpcError::WrongType
         | KernelIpcError::AccessDenied
         | KernelIpcError::Canceled
+        | KernelIpcError::Interrupted
         | KernelIpcError::OutOfHandles
         | KernelIpcError::ResourceExhausted
         | KernelIpcError::Revoked

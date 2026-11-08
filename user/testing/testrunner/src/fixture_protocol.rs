@@ -22,6 +22,7 @@ pub(crate) const OP_JOIN_THREAD: u8 = 11;
 pub(crate) const OP_RECV_SIBLING: u8 = 12;
 pub(crate) const OP_CALL_SIBLING: u8 = 13;
 pub(crate) const OP_SPIN_SIBLING: u8 = 14;
+pub(crate) const OP_INTERRUPT_CALLER: u8 = 15;
 
 pub(crate) const REQUEST_LEN: usize = 1 + 8;
 pub(crate) const READ_REPLY_LEN: usize = 8 + 8;

@@ -43,7 +43,7 @@ use super::{
     runtime::{KernelRuntime, ParkState},
     target::{HolderTicket, OperationHold},
     wait::{
-        CancelTarget, ParkWaker, Waitable, Waker, deadline_after, park_until_deadline,
+        CancelTarget, ParkWaker, Waitable, Waker, deadline_after, disarm_wait, park_until_deadline,
         remaining_until,
     },
 };
@@ -697,8 +697,7 @@ pub fn port_send(
         SendAction::Park { waker, outcome } => {
             arm_port_cancel(port, runtime, &waker, &outcome);
             let result = resolve_send_recv(port, runtime, &waker, &outcome, deadline_ns);
-            runtime.clear_blocked_cancel();
-            result
+            disarm_wait(runtime, result)
         }
     }
 }
@@ -719,8 +718,7 @@ pub fn port_call(
         CallAction::Park { waker, outcome } => {
             arm_port_cancel(port, runtime, &waker, &outcome);
             let result = resolve_call(port, runtime, &waker, &outcome, deadline_ns);
-            runtime.clear_blocked_cancel();
-            result
+            disarm_wait(runtime, result)
         }
     }
 }
@@ -791,15 +789,15 @@ pub fn port_recv(
         } => {
             arm_port_cancel(port, runtime, &waker, &outcome);
             let resolved = resolve_send_recv(port, runtime, &waker, &outcome, deadline_ns);
-            runtime.clear_blocked_cancel();
-            match outcome.try_get() {
+
+            let resolved = match outcome.try_get() {
                 Ok(Some(RendezvousOutcome::SenderGone(badge))) => {
-                    return Err(publish_departed_badge(receiver, badge));
+                    Err(publish_departed_badge(receiver, badge))
                 }
-                Err(_) => return Err(IpcError::Canceled),
-                _ => {}
-            }
-            resolved?;
+                Err(_) => Err(IpcError::Canceled),
+                _ => resolved,
+            };
+            disarm_wait(runtime, resolved)?;
 
             Ok(reply_slot.take())
         }
@@ -928,7 +926,9 @@ mod tests {
             self.wakes.lock().unwrap().push(true);
         }
         fn set_blocked_cancel(&self, _cancel: Arc<dyn CancelTarget>) {}
-        fn clear_blocked_cancel(&self) {}
+        fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
+            false
+        }
         fn release_process_holder(&self, _process: &Arc<crate::ProcessObject>) {}
     }
 
@@ -936,6 +936,8 @@ mod tests {
         now: core::sync::atomic::AtomicU64,
         parks: std::sync::Mutex<Vec<Option<u64>>>,
         on_first_park: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        blocked_cancel: std::sync::Mutex<Option<Arc<dyn CancelTarget>>>,
+        interrupted: AtomicBool,
     }
 
     impl DeadlineRuntime {
@@ -944,7 +946,15 @@ mod tests {
                 now: core::sync::atomic::AtomicU64::new(now),
                 parks: std::sync::Mutex::new(Vec::new()),
                 on_first_park: std::sync::Mutex::new(None),
+                blocked_cancel: std::sync::Mutex::new(None),
+                interrupted: AtomicBool::new(false),
             })
+        }
+
+        fn interrupt_blocked(&self) {
+            self.interrupted.store(true, Ordering::Release);
+            let cancel = self.blocked_cancel.lock().unwrap().clone();
+            cancel.expect("blocked cancel is armed").cancel();
         }
 
         fn set_first_park_hook(&self, hook: Box<dyn FnOnce() + Send>) {
@@ -983,8 +993,13 @@ mod tests {
             }
         }
         fn unblock(&self, _t: WaitToken) {}
-        fn set_blocked_cancel(&self, _cancel: Arc<dyn CancelTarget>) {}
-        fn clear_blocked_cancel(&self) {}
+        fn set_blocked_cancel(&self, cancel: Arc<dyn CancelTarget>) {
+            *self.blocked_cancel.lock().unwrap() = Some(cancel);
+        }
+        fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
+            *self.blocked_cancel.lock().unwrap() = None;
+            self.interrupted.swap(false, Ordering::AcqRel)
+        }
         fn release_process_holder(&self, _process: &Arc<crate::ProcessObject>) {}
     }
 
@@ -1289,6 +1304,36 @@ mod tests {
         // Идемпотентность: повторный cancel - no-op.
         CancelTarget::cancel(&cancel);
         assert_eq!(outcome.raw(), OutcomeSlot::CANCELED);
+    }
+
+    #[test]
+    fn port_call_interrupted_after_accept_rejects_the_late_reply() {
+        let rt = DeadlineRuntime::arc(0);
+        let dyn_rt: Arc<dyn KernelRuntime> = rt.clone();
+        let ep = Port::new();
+        let _receiver = receiver_capability(&ep);
+        let accepted = Arc::new(std::sync::Mutex::new(None));
+
+        let (server_port, server_rt, slot) = (ep.clone(), dyn_rt.clone(), accepted.clone());
+        let interrupter = Arc::downgrade(&rt);
+        rt.set_first_park_hook(Box::new(move || {
+            let RecvAction::Done { reply: Some(reply) } =
+                server_port.recv(&transport(BASE_B), &server_rt, None, None)
+            else {
+                panic!("recv must accept the call");
+            };
+            *slot.lock().unwrap() = Some(reply);
+            interrupter.upgrade().unwrap().interrupt_blocked();
+        }));
+
+        let result = port_call(&ep, &transport(BASE_A), &dyn_rt, None, None);
+
+        assert_eq!(result, Err(IpcError::Interrupted));
+        let reply = accepted.lock().unwrap().take().unwrap();
+        assert_eq!(
+            reply.reply(&transport(BASE_B)).unwrap_err(),
+            IpcError::PeerClosed
+        );
     }
 
     #[test]

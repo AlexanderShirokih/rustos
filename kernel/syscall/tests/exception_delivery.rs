@@ -17,7 +17,7 @@ use memory::{
 };
 use syscall::{USER_EXCEPTION_FRAME_SIZE, UserExceptionFrame, UserExceptionKind};
 use syscall_kernel::{
-    DeliveryRefusal, SyscallError, SyscallOp, SyscallRuntime, deliver_user_exception,
+    DeliveryRefusal, SyscallError, SyscallOp, SyscallRuntime, deliver_user_exception, user_return,
 };
 
 use crate::common::{StubSyscallRuntime, TestFrame, dispatch, runtimes, test_lock};
@@ -40,6 +40,7 @@ fn reset() -> (Arc<StubSyscallRuntime>, Arc<PageMapper>) {
     stub.set_mapper(mapper.clone());
     stub.set_current_exception_handler(None);
     stub.set_handling_exception(false);
+    stub.set_interrupt_pending(false);
 
     (stub.clone(), mapper)
 }
@@ -242,4 +243,51 @@ fn exception_return_rejects_a_misaligned_or_unmapped_frame() {
         assert_eq!(frame.user, UserExceptionFrame::zeroed());
         assert!(stub.current_handling_exception());
     }
+}
+
+#[test]
+fn user_return_enters_the_handler_with_an_interrupt_frame() {
+    let _guard = test_lock();
+    let (stub, mapper) = reset();
+    register(STACK_TOP).unwrap();
+    stub.set_interrupt_pending(true);
+
+    let mut frame = faulting_frame();
+    let mut expected = frame.user;
+    user_return(&mut frame);
+
+    expected.kind = UserExceptionKind::INTERRUPT;
+    expected.esr = 0;
+    expected.far = 0;
+    assert_eq!(read_frame(&mapper, FRAME_VA), expected);
+    assert_eq!(
+        [frame.user.pc, frame.user.sp, frame.user.tpidr_el0],
+        [ENTRY, FRAME_VA, TLS]
+    );
+    assert!(stub.current_handling_exception());
+}
+
+#[test]
+fn user_return_without_an_interrupt_keeps_the_thread_state() {
+    let _guard = test_lock();
+    let (stub, _) = reset();
+    register(STACK_TOP).unwrap();
+
+    let mut frame = faulting_frame();
+    let expected = frame.user;
+    user_return(&mut frame);
+
+    assert_eq!(frame.user, expected);
+    assert!(!stub.current_handling_exception());
+}
+
+#[test]
+#[should_panic(expected = "exit_current_process must not be called")]
+fn user_return_exits_the_process_when_the_frame_is_not_written() {
+    let _guard = test_lock();
+    let (stub, _) = reset();
+    register(UNMAPPED_STACK_TOP).unwrap();
+    stub.set_interrupt_pending(true);
+
+    user_return(&mut faulting_frame());
 }

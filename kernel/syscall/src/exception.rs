@@ -1,8 +1,10 @@
-//! Доставка синхронных исключений EL0 обработчику потока и возврат из обработчика.
+//! Доставка синхронных исключений EL0 и события прерывания обработчику потока и возврат из
+//! обработчика.
 //!
-//! Решение о доставке, признак обработки, размещение кадра и копирование в память
-//! пользователя лежат здесь. Перенос регистрового состояния между кадром исключения ядра и
-//! [`UserExceptionFrame`] и допустимый `PSTATE` задаёт платформа через
+//! Решение о доставке синхронного исключения, признак обработки, размещение кадра и
+//! копирование в память пользователя лежат здесь. Событие прерывания выдаёт рантайм
+//! ([`crate::SyscallRuntime::user_return`]). Перенос регистрового состояния между кадром
+//! исключения ядра и [`UserExceptionFrame`] и допустимый `PSTATE` задаёт платформа через
 //! [`UserExceptionContext`].
 
 use memory::{UserVmContext, memory_mapper::UserCopyError, virtual_address::VirtualAddress};
@@ -11,7 +13,10 @@ use syscall::{
     UserExceptionKind, UserFrameAddress,
 };
 
-use super::{runtime::runtime as syscall_runtime, user_io::user_copy_err};
+use super::{
+    runtime::{installed_runtime, runtime as syscall_runtime},
+    user_io::user_copy_err,
+};
 
 /// Код выхода процесса, исключение которого не досталось обработчику.
 pub const USER_EXCEPTION_EXIT_CODE: i32 = -1;
@@ -57,23 +62,53 @@ pub fn deliver_user_exception(
     if runtime.current_handling_exception() {
         return Err(DeliveryRefusal::Handling);
     }
+
     let handler = runtime
         .current_exception_handler()
         .ok_or(DeliveryRefusal::NoHandler)?;
-    let address = handler
-        .frame_address()
-        .ok_or(DeliveryRefusal::StackUnavailable)?;
 
     let mut frame = context.save_user_state();
     frame.kind = UserExceptionKind::SYNCHRONOUS;
-    let user_vm = runtime
+    enter_handler(context, &handler, &frame)?;
+    runtime.set_current_handling_exception(true);
+
+    Ok(())
+}
+
+/// Возврат текущего потока в код пользователя. Поток с запросом выхода завершается здесь.
+/// Поток, которому досталось событие прерывания, продолжает работу в обработчике с кадром вида
+/// [`UserExceptionKind::INTERRUPT`]. Кадр, не записавшийся на стек обработчика, завершает
+/// процесс кодом [`USER_EXCEPTION_EXIT_CODE`]. Без установленного рантайма возвращается.
+pub fn user_return(context: &mut dyn UserExceptionContext) {
+    let Some(handler) = installed_runtime().and_then(|runtime| runtime.user_return()) else {
+        return;
+    };
+
+    let mut frame = context.save_user_state();
+    frame.kind = UserExceptionKind::INTERRUPT;
+    frame.esr = 0;
+    frame.far = 0;
+
+    if enter_handler(context, &handler, &frame).is_err() {
+        capability::process_exit(USER_EXCEPTION_EXIT_CODE);
+    }
+}
+
+fn enter_handler(
+    context: &mut dyn UserExceptionContext,
+    handler: &UserExceptionHandler,
+    frame: &UserExceptionFrame,
+) -> Result<(), DeliveryRefusal> {
+    let address = handler
+        .frame_address()
+        .ok_or(DeliveryRefusal::StackUnavailable)?;
+    let user_vm = syscall_runtime()
         .current_user_vm()
         .ok_or(DeliveryRefusal::StackUnavailable)?;
     let written =
-        copy_frame_out(&user_vm, address, &frame).map_err(|_| DeliveryRefusal::StackUnavailable)?;
+        copy_frame_out(&user_vm, address, frame).map_err(|_| DeliveryRefusal::StackUnavailable)?;
 
-    runtime.set_current_handling_exception(true);
-    context.enter_handler(&handler, &written);
+    context.enter_handler(handler, &written);
 
     Ok(())
 }

@@ -59,11 +59,14 @@ pub enum SyscallError {
     /// Таблица отображений адресного пространства процесса заполнена. Место
     /// освобождает снятие отображения. Ёмкость таблицы в ABI не входит.
     OutOfMappings = 20,
+    /// Ожидание потока с обработчиком исключений снято запросом прерывания потока
+    /// (`ThreadInterrupt`).
+    Interrupted = 21,
 }
 
 impl SyscallError {
     #[cfg(test)]
-    const ALL: [SyscallError; 20] = [
+    const ALL: [SyscallError; 21] = [
         SyscallError::BadSyscall,
         SyscallError::KernelOriginated,
         SyscallError::InvalidArgument,
@@ -84,6 +87,7 @@ impl SyscallError {
         SyscallError::SenderGone,
         SyscallError::AlreadyBound,
         SyscallError::OutOfMappings,
+        SyscallError::Interrupted,
     ];
 
     /// ABI-возврат отказа - код варианта со знаком минус.
@@ -119,6 +123,7 @@ impl SyscallError {
             18 => Some(Self::SenderGone),
             19 => Some(Self::AlreadyBound),
             20 => Some(Self::OutOfMappings),
+            21 => Some(Self::Interrupted),
             _ => None,
         }
     }
@@ -192,7 +197,7 @@ mod tests {
             assert_eq!(SyscallError::from_return(e.as_return_value()), Some(e));
         }
         assert_eq!(SyscallError::from_code(0), None);
-        assert_eq!(SyscallError::from_code(21), None);
+        assert_eq!(SyscallError::from_code(22), None);
     }
 
     #[test]

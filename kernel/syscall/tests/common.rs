@@ -42,6 +42,8 @@ pub(crate) struct StubSyscallRuntime {
     frame_allocator: Mutex<Option<&'static (dyn FrameAllocator + Send + Sync)>>,
     exception_handler: Mutex<Option<UserExceptionHandler>>,
     handling_exception: Mutex<bool>,
+    interrupt_pending: Mutex<bool>,
+    interrupted: Mutex<Vec<Arc<ThreadObject>>>,
 }
 
 pub(crate) struct TestFrame {
@@ -83,7 +85,9 @@ impl KernelRuntime for TableRuntime {
     fn block_current_until(&self, _ready_flag: &AtomicU32, _timeout_ns: Option<u64>) {}
     fn unblock(&self, _token: WaitToken) {}
     fn set_blocked_cancel(&self, _cancel: Arc<dyn CancelTarget>) {}
-    fn clear_blocked_cancel(&self) {}
+    fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
+        false
+    }
     fn release_process_holder(&self, _process: &Arc<ProcessObject>) {}
 }
 
@@ -110,6 +114,14 @@ impl StubSyscallRuntime {
 
     pub(crate) fn set_handling_exception(&self, handling: bool) {
         *self.handling_exception.lock().unwrap() = handling;
+    }
+
+    pub(crate) fn set_interrupt_pending(&self, pending: bool) {
+        *self.interrupt_pending.lock().unwrap() = pending;
+    }
+
+    pub(crate) fn take_interrupted(&self) -> Vec<Arc<ThreadObject>> {
+        core::mem::take(&mut *self.interrupted.lock().unwrap())
     }
 
     pub(crate) fn set_frame_allocator(
@@ -161,6 +173,21 @@ impl SyscallRuntime for StubSyscallRuntime {
         _entry: UserThreadEntry,
     ) -> Result<Arc<ThreadObject>, SpawnError> {
         Ok(ThreadObject::new())
+    }
+    fn interrupt_thread(&self, thread: &Arc<ThreadObject>) {
+        self.interrupted.lock().unwrap().push(thread.clone());
+    }
+    fn user_return(&self) -> Option<UserExceptionHandler> {
+        let handler = self.current_exception_handler()?;
+        if self.current_handling_exception() {
+            return None;
+        }
+        if !core::mem::take(&mut *self.interrupt_pending.lock().unwrap()) {
+            return None;
+        }
+        self.set_handling_exception(true);
+
+        Some(handler)
     }
     fn terminate_thread(&self, _thread: &Arc<ThreadObject>, _code: i32) -> Result<(), IpcError> {
         Ok(())

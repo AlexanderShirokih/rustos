@@ -111,6 +111,20 @@ pub(crate) fn sys_thread_terminate(handle: u64, exit_code: u64) -> Result<u64, S
     Ok(0)
 }
 
+pub(crate) fn sys_thread_interrupt(handle: u64) -> Result<u64, SyscallError> {
+    let id = parse_handle_id(handle)?;
+    let table = runtime()
+        .current_handle_table()
+        .ok_or(SyscallError::BadHandle)?;
+    let thread = table
+        .with_lock(|tbl| tbl.get_object::<capability::ThreadObject>(id, Rights::WRITE))
+        .map_err(map_ipc_error)?;
+
+    syscall_runtime().interrupt_thread(&thread);
+
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

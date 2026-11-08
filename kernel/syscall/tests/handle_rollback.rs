@@ -115,6 +115,10 @@ impl syscall_kernel::SyscallRuntime for StubSyscallRuntime {
         Ok(ThreadObject::new())
     }
 
+    fn interrupt_thread(&self, _thread: &Arc<ThreadObject>) {}
+    fn user_return(&self) -> Option<syscall::UserExceptionHandler> {
+        None
+    }
     fn terminate_thread(
         &self,
         _thread: &Arc<ThreadObject>,

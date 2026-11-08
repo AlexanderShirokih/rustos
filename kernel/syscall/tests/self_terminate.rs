@@ -86,14 +86,12 @@ impl KernelRuntime for SelfRuntime {
     fn block_current_until(&self, _r: &AtomicU32, _t: Option<u64>) {}
     fn unblock(&self, _t: WaitToken) {}
     fn set_blocked_cancel(&self, _cancel: Arc<dyn capability::CancelTarget>) {}
-    fn clear_blocked_cancel(&self) {}
+    fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
+        false
+    }
     fn release_process_holder(&self, process: &Arc<capability::ProcessObject>) {
         process.signal_terminated(ORPHANED_EXIT_CODE);
         self.orphaned.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn exit_if_requested(&self) {
-        self.exited_cpu.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -133,6 +131,11 @@ impl SyscallRuntime for SelfRuntime {
         _e: UserThreadEntry,
     ) -> Result<Arc<ThreadObject>, SpawnError> {
         Ok(ThreadObject::new())
+    }
+    fn interrupt_thread(&self, _t: &Arc<ThreadObject>) {}
+    fn user_return(&self) -> Option<UserExceptionHandler> {
+        self.exited_cpu.fetch_add(1, Ordering::AcqRel);
+        None
     }
     fn terminate_thread(&self, _t: &Arc<ThreadObject>, _c: i32) -> Result<(), IpcError> {
         self.terminated_threads.fetch_add(1, Ordering::AcqRel);
@@ -368,7 +371,7 @@ fn closing_the_last_holder_of_the_current_process_returns_from_the_syscall() {
     assert_eq!(
         rt.take_exited_cpu(),
         0,
-        "the dispatcher returns, and the thread exits at the EL0 boundary"
+        "the dispatcher returns, and the thread exits on its return to user code"
     );
 }
 

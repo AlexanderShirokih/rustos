@@ -18,6 +18,7 @@ pub(super) fn map_ipc_error(e: IpcError) -> SyscallError {
         IpcError::MessageTooBig => SyscallError::MessageTooBig,
         IpcError::OutOfHandles => SyscallError::OutOfHandles,
         IpcError::Canceled => SyscallError::Canceled,
+        IpcError::Interrupted => SyscallError::Interrupted,
         IpcError::ResourceExhausted => SyscallError::ResourceExhausted,
         IpcError::Revoked => SyscallError::Revoked,
         IpcError::AlreadyBound => SyscallError::AlreadyBound,
@@ -82,6 +83,10 @@ mod tests {
     #[test]
     fn ipc_error_maps_to_syscall_error() {
         assert_eq!(map_ipc_error(IpcError::Canceled), SyscallError::Canceled);
+        assert_eq!(
+            map_ipc_error(IpcError::Interrupted),
+            SyscallError::Interrupted
+        );
         assert_eq!(map_ipc_error(IpcError::BadHandle), SyscallError::BadHandle);
         assert_eq!(map_ipc_error(IpcError::WrongType), SyscallError::WrongType);
         assert_eq!(

@@ -600,6 +600,18 @@ pub fn thread_terminate(handle: Handle<kind::Thread>, exit_code: u64) -> i64 {
     unsafe { svc!(SyscallOp::ThreadTerminate, handle, exit_code) }
 }
 
+/// Ставит потоку `handle` запрос прерывания, не дожидаясь доставки.
+///
+/// Требует `Rights::WRITE`. Поток другого процесса и текущий поток допустимы. Поток с
+/// обработчиком исключений получает событие [`syscall::UserExceptionKind::INTERRUPT`], а его
+/// блокирующее ожидание возвращает `Interrupted`.
+/// Возврат: 0 либо `-(SyscallError)`.
+pub fn thread_interrupt(handle: Handle<kind::Thread>) -> i64 {
+    // SAFETY: svc-immediate содержит номер операции, аргумент в x0: handle. Память не
+    // передаётся ядру.
+    unsafe { svc!(SyscallOp::ThreadInterrupt, handle) }
+}
+
 /// Создаёт Memory-регион с Virtual backing.
 /// Аргументы:
 ///  - `resource` - handle на метеринг-`Resource`, требует `WRITE`,

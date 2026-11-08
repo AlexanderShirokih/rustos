@@ -108,19 +108,18 @@ pub trait KernelRuntime: Send + Sync {
         self.unblock(token);
     }
 
-    /// Привязывает к текущему потоку cancel-хук. Хук вызывается сразу, если поток уже
-    /// получил запрос выхода.
+    /// Привязывает к текущему потоку cancel-хук. Хук вызывается сразу, если запрос потока
+    /// снимает это ожидание.
     fn set_blocked_cancel(&self, cancel: Arc<dyn CancelTarget>);
 
-    /// Снимает cancel-хук блокировки с текущего потока.
-    fn clear_blocked_cancel(&self);
+    /// Снимает cancel-хук блокировки с текущего потока. `canceled` - ожидание разрешила
+    /// отмена. `true`, если эту отмену вызвал запрос прерывания потока, и ожидание тогда
+    /// возвращает [`IpcError::Interrupted`](crate::IpcError::Interrupted). Запрос прерывания,
+    /// который застал ожидание уже разрешённым, снимает следующее ожидание.
+    fn clear_blocked_cancel(&self, canceled: bool) -> bool;
 
     /// Сообщает об уходе последнего держателя незавершённого `process`.
     fn release_process_holder(&self, process: &Arc<ProcessObject>);
-
-    /// Завершает текущий поток, если ему поставлен запрос выхода. Вызывается на границе
-    /// возврата в EL0, где кадры syscall уже размотаны. Возвращается, если запрос не поставлен.
-    fn exit_if_requested(&self) {}
 }
 
 static RUNTIME: Once<Arc<dyn KernelRuntime>> = Once::new();

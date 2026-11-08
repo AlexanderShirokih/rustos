@@ -56,6 +56,6 @@ pub use syscall_user::{
     process_create, process_exit, process_exit_code, process_load_image, process_resource_self,
     process_self, process_start, process_terminate, signal_create, signal_set, signal_wait_many,
     signal_wait_one, thread_create, thread_exception_handler_set, thread_exception_return,
-    thread_exit, thread_exit_code, thread_self, thread_terminate, thread_yield,
+    thread_exit, thread_exit_code, thread_interrupt, thread_self, thread_terminate, thread_yield,
 };
 pub use thread::{JoinHandle, sleep, spawn, spawn_bound, spawn_owned};

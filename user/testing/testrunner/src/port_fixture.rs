@@ -15,16 +15,16 @@ use core::{
 
 use fixture_protocol::{
     OP_ALLOCATE_PAGES, OP_CALL_SIBLING, OP_CLOSE_CAP, OP_DUPLICATE_TRANSFER_CAP, OP_EXIT,
-    OP_HOLD_CAP, OP_HOLD_SELF, OP_JOIN_THREAD, OP_MAP_CHECK, OP_PROCESS_EXIT, OP_READ_SLOT,
-    OP_RECV_SIBLING, OP_SPIN_SIBLING, OP_WRITE_SLOT, READ_REPLY_LEN, REPLY_ACCESS_DENIED,
-    REPLY_ALLOCATE_FAILED, REPLY_BUDGET_EXHAUSTED, REPLY_DUPLICATE_FAILED, REPLY_HOLD_FAILED,
-    REPLY_MAP_FAILED, REPLY_OK, REPLY_PATTERN_MISMATCH, REPLY_SPAWN_FAILED, REQUEST_LEN,
-    decode_request,
+    OP_HOLD_CAP, OP_HOLD_SELF, OP_INTERRUPT_CALLER, OP_JOIN_THREAD, OP_MAP_CHECK, OP_PROCESS_EXIT,
+    OP_READ_SLOT, OP_RECV_SIBLING, OP_SPIN_SIBLING, OP_WRITE_SLOT, READ_REPLY_LEN,
+    REPLY_ACCESS_DENIED, REPLY_ALLOCATE_FAILED, REPLY_BUDGET_EXHAUSTED, REPLY_DUPLICATE_FAILED,
+    REPLY_HOLD_FAILED, REPLY_MAP_FAILED, REPLY_OK, REPLY_PATTERN_MISMATCH, REPLY_SPAWN_FAILED,
+    REQUEST_LEN, decode_request,
 };
 use kernel_objects::{Error, Mapping, MemoryRegion, Port, Process, Reply, Resource, Signal, kind};
 use runtime::{
     ExitCode, IssuedHandle, MemoryAccess, Timeout, UserMemFlags, process_exit, signal_set,
-    spawn_owned, thread_exit,
+    spawn_owned, thread_exit, thread_interrupt,
 };
 use syscall::{Handle, Rights, SIGNALED, SyscallError, WakeCount};
 use userland::USERLAND_PAGE_SIZE;
@@ -101,6 +101,14 @@ fn run(port: &Port) -> ExitCode {
             }
             OP_SPIN_SIBLING => answer(reply, &[start_sibling(Sibling::Spin)]),
             OP_JOIN_THREAD => answer(reply, &[join_thread()]),
+            OP_INTERRUPT_CALLER => {
+                let caller = if ncaps == 1 {
+                    ipc_raw::take_cap(0)
+                } else {
+                    None
+                };
+                interrupt_caller(reply, caller);
+            }
             OP_CLOSE_CAP => {
                 let Some(handle) = (if ncaps == 1 {
                     ipc_raw::take_cap(0)
@@ -213,6 +221,23 @@ fn answer(reply: Reply, body: &[u8]) {
     if reply.reply().is_err() {
         thread_exit(FAILED_EXIT_CODE)
     }
+}
+
+fn interrupt_caller(reply: Reply, caller: Option<IssuedHandle<kind::Any>>) {
+    let Some(caller) = caller else {
+        thread_exit(FAILED_EXIT_CODE)
+    };
+    if thread_interrupt(caller.assume_kind::<kind::Thread>().as_raw()) != 0 {
+        thread_exit(FAILED_EXIT_CODE)
+    }
+
+    ipc_raw::write_frame(&[REPLY_OK], &[]);
+    let refusal = match reply.reply() {
+        Ok(()) => 0,
+        Err(Error::Syscall(error)) => u64::from(error.code()),
+        Err(_) => u64::MAX,
+    };
+    SLOT.store(refusal, Ordering::Release);
 }
 
 fn hold_cap(cap: Option<IssuedHandle<kind::Any>>) -> u8 {

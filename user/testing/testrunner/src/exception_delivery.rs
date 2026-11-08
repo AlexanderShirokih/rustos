@@ -4,21 +4,16 @@
 //! исключения либо пишет результат вызова Linux в `x0` и возвращает поток. Проверки идут в
 //! тестовом потоке после возврата.
 
-use alloc::{vec, vec::Vec};
 use core::{
     arch::{asm, naked_asm},
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 use kernel_objects::{Mapping, Resource};
-use runtime::{
-    MemoryAccess, UserMemFlags, ipc_buffer_addr, process_exit, thread_exception_handler_set,
-    thread_exception_return,
-};
+use runtime::{MemoryAccess, UserMemFlags, ipc_buffer_addr, process_exit, thread_exception_return};
 use spin::Mutex;
 use syscall::{
-    Rights, USER_EXCEPTION_FRAME_SIZE, USER_VA_END, UserExceptionFrame, UserExceptionHandler,
-    UserExceptionKind,
+    Rights, USER_EXCEPTION_FRAME_SIZE, USER_VA_END, UserExceptionFrame, UserExceptionKind,
 };
 use userland::USERLAND_PAGE_SIZE;
 
@@ -28,11 +23,11 @@ use crate::{
         MAP_FAILED_EXIT_CODE, REGISTER_FAILED_EXIT_CODE, SURVIVED_EXIT_CODE, SVC_ZERO_IN_HANDLER,
         UNKNOWN_MODE_EXIT_CODE, UNMAPPED_HANDLER_STACK,
     },
+    exception_handler::{Handler, thread_pointer},
     fixture::{JOIN_TIMEOUT, spawn_entry},
 };
 
 const EXCEPTION_FIXTURE: &str = "/exception-fixture/exec";
-const HANDLER_STACK_VECTORS: usize = 1024;
 const RETURN_FAILED_EXIT_CODE: u64 = 0xE0;
 
 const EC_SHIFT: u64 = 26;
@@ -71,45 +66,16 @@ struct Delivery {
     native_result: i64,
 }
 
-struct Handler {
-    stack: Vec<u128>,
-    tls: u64,
-}
-
 struct LinuxCall {
     result: u64,
     next_pc: u64,
 }
 
-impl Handler {
-    fn register(mode: u32) -> Self {
-        MODE.store(mode, Relaxed);
-        *DELIVERED.lock() = None;
-        let stack = vec![0u128; HANDLER_STACK_VECTORS];
-        let tls = thread_pointer();
-        let handler = Self { stack, tls };
-        let registration =
-            UserExceptionHandler::new(handler_entry as *const () as u64, handler.stack_top(), tls)
-                .expect("aligned handler entry and stack top");
-        // SAFETY: стек принадлежит `Handler` и освобождается после снятия обработчика в
-        // `drop`, а `handler_entry` не возвращается.
-        let registered = unsafe { thread_exception_handler_set(Some(&registration)) };
-        assert_eq!(registered, 0, "register the exception handler");
+fn register(mode: u32) -> Handler {
+    MODE.store(mode, Relaxed);
+    *DELIVERED.lock() = None;
 
-        handler
-    }
-
-    fn stack_top(&self) -> u64 {
-        self.stack.as_ptr_range().end as u64
-    }
-}
-
-impl Drop for Handler {
-    fn drop(&mut self) {
-        // SAFETY: нулевой вход снимает обработчик, память ядру не передаётся.
-        let removed = unsafe { thread_exception_handler_set(None) };
-        assert_eq!(removed, 0, "remove the exception handler");
-    }
+    Handler::register(handler_entry)
 }
 
 #[unsafe(naked)]
@@ -168,20 +134,6 @@ fn linux_result(number: u64, args: &[u64]) -> u64 {
 
 fn exception_class(esr: u64) -> u64 {
     (esr >> EC_SHIFT) & EC_MASK
-}
-
-fn thread_pointer() -> u64 {
-    let value: u64;
-    // SAFETY: TPIDR_EL0 читается на EL0 и принадлежит текущему потоку.
-    unsafe {
-        asm!(
-            "mrs {value}, tpidr_el0",
-            value = out(reg) value,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-
-    value
 }
 
 fn vector_pattern() -> [u128; 32] {
@@ -309,7 +261,7 @@ fn undefined_instruction() -> u64 {
 
 #[test_harness::test]
 fn linux_call_reaches_the_handler_on_its_stack_and_returns_its_result() {
-    let handler = Handler::register(MODE_RESUME);
+    let handler = register(MODE_RESUME);
     let vectors = vector_pattern();
     let call = linux_call(&vectors);
     let delivery = take_delivery();
@@ -326,9 +278,9 @@ fn linux_call_reaches_the_handler_on_its_stack_and_returns_its_result() {
     test_harness::check_eq!(frame.pstate & SPSR_MODE_MASK, 0);
     test_harness::check_eq!(call.result, linux_result(LINUX_GETPID, &LINUX_ARGS));
 
-    test_harness::check_eq!(delivery.entry_thread_pointer, handler.tls);
+    test_harness::check_eq!(delivery.entry_thread_pointer, handler.tls());
     test_harness::check_eq!(frame.tpidr_el0, THREAD_POINTER_MARKER);
-    test_harness::check_eq!(thread_pointer(), handler.tls);
+    test_harness::check_eq!(thread_pointer(), handler.tls());
     test_harness::check_eq!(delivery.entry_sp, delivery.frame_va);
     // Вершина стека кратна 16, и кадр ложится вплотную под неё.
     test_harness::check_eq!(
@@ -339,7 +291,7 @@ fn linux_call_reaches_the_handler_on_its_stack_and_returns_its_result() {
 
 #[test_harness::test]
 fn data_abort_reaches_the_handler_and_resumes_after_the_load() {
-    let _handler = Handler::register(MODE_RESUME);
+    let _handler = register(MODE_RESUME);
     let load_pc = faulting_load();
     let frame = take_delivery().frame;
 
@@ -350,7 +302,7 @@ fn data_abort_reaches_the_handler_and_resumes_after_the_load() {
 
 #[test_harness::test]
 fn breakpoint_reaches_the_handler_with_its_immediate() {
-    let _handler = Handler::register(MODE_RESUME);
+    let _handler = register(MODE_RESUME);
     faulting_load();
     take_delivery();
     let (brk_pc, _) = breakpoint();
@@ -364,7 +316,7 @@ fn breakpoint_reaches_the_handler_with_its_immediate() {
 
 #[test_harness::test]
 fn undefined_instruction_reaches_the_handler() {
-    let _handler = Handler::register(MODE_RESUME);
+    let _handler = register(MODE_RESUME);
     let udf_pc = undefined_instruction();
     let frame = take_delivery().frame;
 
@@ -374,7 +326,7 @@ fn undefined_instruction_reaches_the_handler() {
 
 #[test_harness::test]
 fn forged_pstate_resumes_in_el0_with_the_condition_flags() {
-    let _handler = Handler::register(MODE_FORGE_PSTATE);
+    let _handler = register(MODE_FORGE_PSTATE);
     let (_, nzcv) = breakpoint();
     take_delivery();
 
@@ -384,7 +336,7 @@ fn forged_pstate_resumes_in_el0_with_the_condition_flags() {
 
 #[test_harness::test]
 fn handler_makes_native_calls() {
-    let _handler = Handler::register(MODE_NATIVE_CALL);
+    let _handler = register(MODE_NATIVE_CALL);
     breakpoint();
     let delivery = take_delivery();
 

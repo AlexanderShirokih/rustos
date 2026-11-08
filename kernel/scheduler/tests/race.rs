@@ -16,7 +16,6 @@ use std::{
     thread,
 };
 
-use capability::KernelRuntime;
 use scheduler::{
     CpuEntry, CpuId, Scheduler, SchedulerConfig, SchedulerHandle, SchedulerServiceExt, SpawnConfig,
     ThreadId, Uninit,
@@ -60,7 +59,7 @@ impl Contention {
         self.timer.advance_to(now_ns);
         with_simulated_irq(|| {
             self.handle.on_timer_tick(now_ns);
-            KernelRuntime::exit_if_requested(&self.handle);
+            self.handle.user_return();
         });
     }
 
@@ -68,7 +67,7 @@ impl Contention {
         // Перевыбор по чужой просьбе идёт тем же путём, что обработчик SGI.
         with_simulated_irq(|| {
             self.handle.on_reschedule();
-            KernelRuntime::exit_if_requested(&self.handle);
+            self.handle.user_return();
         });
     }
 
@@ -161,7 +160,7 @@ fn race_terminating_a_thread_while_cpus_tick_never_loses_its_slot() {
         .collect();
 
     // Boot CPU снимает пул, пока соседи вытесняют и переселяют его потоки, а потоки
-    // доходят до границы возврата в EL0 на тех CPU, где их застал запрос.
+    // доходят до границы возврата в код пользователя на тех CPU, где их застал запрос.
     set_current_cpu(CpuId::ZERO);
     contention.start.wait();
     for (index, object) in objects.iter().enumerate() {

@@ -17,7 +17,7 @@ use super::{
     signal::Signal,
     wait::{
         CancelTarget, IndexedWaker, ParkResolution, ParkWaker, Waitable, Waker, deadline_after,
-        park_until_deadline,
+        disarm_wait, park_until_deadline,
     },
 };
 
@@ -295,8 +295,7 @@ pub fn signal_wait_many(
     if let Err(error) = armed.arm(items) {
         armed.cancel_target().cancel();
         drop(armed);
-        runtime.clear_blocked_cancel();
-        return Err(error);
+        return disarm_wait(runtime, Err(error));
     }
 
     park_until_deadline(runtime, armed.waker(), deadline_ns);
@@ -304,16 +303,17 @@ pub fn signal_wait_many(
     let winner_index = armed.waker().winner_index();
     let observed = armed.waker().observed();
     drop(armed);
-    runtime.clear_blocked_cancel();
 
-    match resolution {
+    let result = match resolution {
         ParkResolution::Signaled => Ok(WaitManyOutcome {
             index: winner_index,
             observed,
         }),
         ParkResolution::Timeout => Err(IpcError::Timeout),
         ParkResolution::Canceled => Err(IpcError::Canceled),
-    }
+    };
+
+    disarm_wait(runtime, result)
 }
 
 fn peek_ready(sources: &[Arc<dyn Waitable>], items: &[(HandleId, u32)]) -> Option<WaitManyOutcome> {
@@ -359,15 +359,6 @@ pub fn handle_duplicate(
 /// на следующий runnable. Не возвращается.
 pub fn thread_exit(exit_code: i32) -> ! {
     runtime().exit_current_thread(exit_code)
-}
-
-/// Завершает текущий поток, если ему поставлен запрос выхода. Вызывается на границе возврата
-/// в EL0.
-/// Возвращается, когда запроса выхода нет либо рантайм не установлен.
-pub fn exit_if_requested() {
-    if let Some(runtime) = installed_runtime() {
-        runtime.exit_if_requested();
-    }
 }
 
 /// Завершает все потоки текущего процесса с заданным `exit_code`, поднимает
@@ -473,6 +464,7 @@ mod tests {
         handle_table: Mutex<Option<Arc<MutexCell<HandleTable>>>>,
         block_hook: Mutex<Option<BlockHook>>,
         blocked_cancel: Mutex<Option<Arc<dyn CancelTarget>>>,
+        interrupted: Mutex<bool>,
         orphaned: Mutex<Vec<Arc<ProcessObject>>>,
     }
 
@@ -482,6 +474,7 @@ mod tests {
                 handle_table: Mutex::new(None),
                 block_hook: Mutex::new(None),
                 blocked_cancel: Mutex::new(None),
+                interrupted: Mutex::new(false),
                 orphaned: Mutex::new(Vec::new()),
             }
         }
@@ -502,6 +495,7 @@ mod tests {
         fn reset(&self) {
             self.configure(None, None);
             *self.blocked_cancel.lock().unwrap() = None;
+            *self.interrupted.lock().unwrap() = false;
             self.orphaned.lock().unwrap().clear();
         }
 
@@ -513,6 +507,11 @@ mod tests {
                 .clone()
                 .expect("blocked cancel is armed");
             cancel.cancel();
+        }
+
+        fn interrupt_blocked(&self) {
+            *self.interrupted.lock().unwrap() = true;
+            self.cancel_blocked();
         }
     }
 
@@ -552,8 +551,9 @@ mod tests {
             *self.blocked_cancel.lock().unwrap() = Some(cancel);
         }
 
-        fn clear_blocked_cancel(&self) {
+        fn clear_blocked_cancel(&self, _canceled: bool) -> bool {
             *self.blocked_cancel.lock().unwrap() = None;
+            core::mem::take(&mut *self.interrupted.lock().unwrap())
         }
 
         fn release_process_holder(&self, process: &Arc<ProcessObject>) {
@@ -842,6 +842,20 @@ mod tests {
 
         table.with_lock(|tbl| tbl.remove(id).unwrap()).release();
         signal.signal(SIGNALED, 0);
+
+        mock().reset();
+    }
+
+    #[test]
+    fn signal_wait_canceled_by_thread_interrupt_is_interrupted() {
+        let _guard = test_lock();
+        let (table, id, signal) = install_signal_handle(Rights::READ);
+        let hook: BlockHook = Box::new(|| mock().interrupt_blocked());
+        mock().configure(Some(table), Some(hook));
+
+        let error = signal_wait_one(id, SIGNALED, None).unwrap_err();
+        assert_eq!(error, IpcError::Interrupted);
+        assert_eq!(signal.waiter_count(), 0);
 
         mock().reset();
     }

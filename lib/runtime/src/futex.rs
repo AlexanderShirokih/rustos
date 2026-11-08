@@ -134,7 +134,7 @@ impl Deadline {
             .map_or(Self::Infinite, Self::Until)
     }
 
-    fn remaining(&self) -> Option<Timeout> {
+    pub(crate) fn remaining(&self) -> Option<Timeout> {
         match *self {
             Self::Infinite => Some(Timeout::INFINITE),
             Self::Until(end) => {
