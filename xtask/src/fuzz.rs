@@ -15,6 +15,7 @@ const TARGETS: &[&str] = &[
     "ext4_volume_walk",
     "fdt_parse_walk",
     "ipc_wire_decode",
+    "linux_elf_decode",
     "ramfs_ops",
     "syscall_arg_decode",
     "userland_image_decode",
@@ -88,6 +89,7 @@ fn write_seeds(fuzz_dir: &Path, target: &str) -> Result<Option<PathBuf>> {
 fn dictionary_path(fuzz_dir: &Path, target: &str) -> Option<PathBuf> {
     let name = match target {
         "fdt_parse_walk" => "fdt.dict",
+        "linux_elf_decode" => "linux_elf.dict",
         "userland_image_decode" => "userland_image.dict",
         _ => return None,
     };

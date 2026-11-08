@@ -10,11 +10,13 @@ members = [
     "lib/bootstrap-abi",
     "lib/block-abi",
     "lib/display-abi",
+    "lib/elf",
     "lib/ext4",
     "lib/input-abi",
     "lib/io",
     "lib/ipc",
     "lib/kernel-objects",
+    "lib/linux-elf",
     "lib/mmio",
     "lib/log-abi",
     "lib/platform-abi",
@@ -103,6 +105,7 @@ application-abi = { path = "lib/application-abi" }
 bootstrap-abi = { path = "lib/bootstrap-abi" }
 block-abi = { path = "lib/block-abi" }
 display-abi = { path = "lib/display-abi" }
+elf = { path = "lib/elf" }
 ext4 = { path = "lib/ext4" }
 input-abi = { path = "lib/input-abi" }
 log-abi = { path = "lib/log-abi" }
@@ -119,6 +122,7 @@ filesystem = { path = "lib/filesystem" }
 filesystem-abi = { path = "lib/filesystem-abi" }
 filesystem-client = { path = "lib/filesystem-client" }
 kernel-objects = { path = "lib/kernel-objects" }
+linux-elf = { path = "lib/linux-elf" }
 mmio = { path = "lib/mmio" }
 memory = { path = "kernel/memory" }
 hal-common = { path = "kernel/hal-common" }

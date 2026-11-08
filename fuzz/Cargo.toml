@@ -16,6 +16,7 @@ filesystem = { path = "../lib/filesystem" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
 ipc = { path = "../lib/ipc" }
 libfuzzer-sys = "0.4"
+linux-elf = { path = "../lib/linux-elf" }
 syscall = { path = "../lib/syscall" }
 userland = { path = "../lib/userland" }
 userland-image = { path = "../lib/userland-image" }
@@ -40,6 +41,13 @@ bench = false
 [[bin]]
 name = "ipc_wire_decode"
 path = "fuzz_targets/ipc_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linux_elf_decode"
+path = "fuzz_targets/linux_elf_decode.rs"
 test = false
 doc = false
 bench = false

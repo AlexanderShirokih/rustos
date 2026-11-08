@@ -10,6 +10,7 @@ alloc = []
 
 [dependencies]
 component-abi = { workspace = true }
+elf = { workspace = true }
 syscall = { workspace = true }
 
 [lints]

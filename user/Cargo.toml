@@ -94,6 +94,7 @@ component-abi = { path = "../lib/component-abi" }
 device-resolver = { path = "../lib/device-resolver" }
 block-abi = { path = "../lib/block-abi" }
 display-abi = { path = "../lib/display-abi" }
+elf = { path = "../lib/elf" }
 fdt = { path = "../lib/fdt" }
 fdt-test = { path = "../lib/fdt-test" }
 filesystem = { path = "../lib/filesystem" }
@@ -103,6 +104,7 @@ input-abi = { path = "../lib/input-abi" }
 io = { path = "../lib/io" }
 ipc = { path = "../lib/ipc" }
 kernel-objects = { path = "../lib/kernel-objects" }
+linux-elf = { path = "../lib/linux-elf" }
 mmio = { path = "../lib/mmio" }
 log-abi = { path = "../lib/log-abi" }
 pins-abi = { path = "../lib/pins-abi" }

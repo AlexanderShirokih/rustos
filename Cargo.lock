@@ -98,6 +98,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "elf"
+version = "0.1.0"
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +302,13 @@ dependencies = [
  "kbase",
  "log-abi",
  "spin",
+]
+
+[[package]]
+name = "linux-elf"
+version = "0.1.0"
+dependencies = [
+ "elf",
 ]
 
 [[package]]
@@ -662,6 +673,7 @@ name = "userland"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "elf",
  "syscall",
 ]
 

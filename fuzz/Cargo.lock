@@ -35,6 +35,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "elf"
+version = "0.1.0"
+
+[[package]]
 name = "ext4"
 version = "0.1.0"
 
@@ -118,6 +122,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-elf"
+version = "0.1.0"
+dependencies = [
+ "elf",
+]
+
+[[package]]
 name = "mobile-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -128,6 +139,7 @@ dependencies = [
  "filesystem-abi",
  "ipc",
  "libfuzzer-sys",
+ "linux-elf",
  "syscall",
  "userland",
  "userland-image",
@@ -154,6 +166,7 @@ name = "userland"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "elf",
  "syscall",
 ]
 

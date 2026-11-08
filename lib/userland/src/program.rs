@@ -1,8 +1,10 @@
 use component_abi::{COMPONENT_MANIFEST_SECTION, encode_manifest, manifest_len};
+use elf::{
+    ERROR_TYPE, ElfError, ElfFile, ElfKind, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_LOAD, ProgramHeader,
+};
 
 use crate::{
     ProgramView, Segment, SegmentPermissions, USERLAND_PAGE_SIZE, UserlandValidationError,
-    elf::{ElfError, ElfFile, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_LOAD, ProgramHeader},
     validate_program,
 };
 
@@ -72,21 +74,35 @@ impl<'a> ProgramView<'a> for DecodedProgram<'a> {
 
 pub fn decode_program(data: &[u8]) -> Result<DecodedProgram<'_>, ProgramDecodeError> {
     let elf = ElfFile::parse(data)?;
-
-    let mut stack_size = None;
-    for header in elf.program_headers() {
-        match header.kind {
-            PT_LOAD => validate_load(header, elf.len())?,
-            PT_GNU_STACK => {
-                // Первый `PT_GNU_STACK` задаёт стек, остальные игнорируются.
-                stack_size.get_or_insert(header.mem_size);
-            }
-            _ => {}
-        }
+    // Нативная программа компонуется по фиксированным адресам.
+    if elf.kind() != ElfKind::Exec {
+        return Err(ProgramDecodeError::InvalidLayout(ERROR_TYPE));
     }
-    let stack_size = stack_size.ok_or(ProgramDecodeError::InvalidLayout("stack_header"))?;
 
-    let manifest = match elf.section_range(COMPONENT_MANIFEST_SECTION)? {
+    elf.program_headers()
+        .filter(|header| header.kind == PT_LOAD)
+        .try_for_each(|header| validate_load(header, elf.data_len()))?;
+    // Первый `PT_GNU_STACK` задаёт стек, остальные игнорируются.
+    let stack_size = elf
+        .program_headers()
+        .find(|header| header.kind == PT_GNU_STACK)
+        .map(|header| header.mem_size)
+        .ok_or(ProgramDecodeError::InvalidLayout("stack_header"))?;
+
+    let manifest = manifest(&elf)?;
+
+    let program = DecodedProgram {
+        elf,
+        stack_size,
+        manifest,
+    };
+    validate_program(&program).map_err(ProgramDecodeError::Semantic)?;
+
+    Ok(program)
+}
+
+fn manifest<'a>(elf: &ElfFile<'a>) -> Result<&'a [u8], ProgramDecodeError> {
+    match elf.section_range(COMPONENT_MANIFEST_SECTION)? {
         Some(range) => {
             // Секция в загружаемом сегменте попала бы в память процесса.
             let inside_segment = elf
@@ -97,19 +113,10 @@ pub fn decode_program(data: &[u8]) -> Result<DecodedProgram<'_>, ProgramDecodeEr
                 return Err(ProgramDecodeError::InvalidLayout("manifest_in_segment"));
             }
             elf.slice(range)
-                .ok_or(ProgramDecodeError::InvalidLayout("manifest_section"))?
+                .ok_or(ProgramDecodeError::InvalidLayout("manifest_section"))
         }
-        None => EMPTY_MANIFEST.as_slice(),
-    };
-
-    let program = DecodedProgram {
-        elf,
-        stack_size,
-        manifest,
-    };
-    validate_program(&program).map_err(ProgramDecodeError::Semantic)?;
-
-    Ok(program)
+        None => Ok(EMPTY_MANIFEST.as_slice()),
+    }
 }
 
 fn validate_load(header: ProgramHeader, data_len: usize) -> Result<(), ProgramDecodeError> {
@@ -161,16 +168,14 @@ fn decode_permissions(flags: u32) -> Option<SegmentPermissions> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        Program, Segment,
-        elf::{
-            ELF_HEADER_SIZE, ERROR_MACHINE, FILE_MACHINE, PROGRAM_FILE_SIZE, PROGRAM_HEADER_SIZE,
-            PROGRAM_KIND, PROGRAM_MEM_SIZE, PROGRAM_OFFSET, PROGRAM_VA_BASE, SECTION_OFFSET,
-            section_header_at,
-        },
-        encode_elf_program,
+    use elf::{
+        ELF_HEADER_SIZE, ERROR_MACHINE, ET_DYN, FILE_MACHINE, FILE_TYPE, PROGRAM_FILE_SIZE,
+        PROGRAM_HEADER_SIZE, PROGRAM_KIND, PROGRAM_MEM_SIZE, PROGRAM_OFFSET, PROGRAM_VA_BASE,
+        SECTION_OFFSET,
     };
+
+    use super::*;
+    use crate::{Program, Segment, elf_write::section_header_at, encode_elf_program};
 
     const MANIFEST: &[u8] = b"MANIFEST";
     const PAGE: usize = syscall::PAGE_SIZE;
@@ -208,6 +213,12 @@ mod tests {
 
     fn header_at(index: usize) -> usize {
         ELF_HEADER_SIZE + index * PROGRAM_HEADER_SIZE
+    }
+
+    fn section_field(bytes: &[u8], field: usize) -> u64 {
+        let at = section_header_at(bytes, 1) + field;
+
+        u64::from_le_bytes(bytes[at..at + 8].try_into().expect("field"))
     }
 
     #[test]
@@ -249,6 +260,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_position_independent_program() {
+        let mut bytes = program_bytes();
+        put(&mut bytes, FILE_TYPE, &ET_DYN.to_le_bytes());
+
+        assert_eq!(
+            decode_program(&bytes).expect_err("native program has fixed addresses"),
+            ProgramDecodeError::InvalidLayout(ERROR_TYPE)
+        );
+    }
+
+    #[test]
     fn rejects_segment_reaching_past_the_program() {
         let mut bytes = program_bytes();
         put(
@@ -270,22 +292,66 @@ mod tests {
             segment(0x4000_1000, SegmentPermissions::ReadWrite, b""),
             segment(0x4000_2000, SegmentPermissions::ReadWrite, b"RW"),
         ];
-        let mut bytes = encode_elf_program(&Program {
+        let encoded = encode_elf_program(&Program {
             manifest: MANIFEST,
             entry_va: 0x4000_0000,
             stack_size: 0x4000,
             segments: &segments,
         })
         .expect("encode program");
+        let manifest_offset = section_field(&encoded, SECTION_OFFSET);
+
+        for offset in [u64::MAX, manifest_offset + 1] {
+            let mut bytes = encoded.clone();
+            put(
+                &mut bytes,
+                header_at(1) + PROGRAM_OFFSET,
+                &offset.to_le_bytes(),
+            );
+
+            let program = decode_program(&bytes).expect("empty segment ignores its offset");
+            let loaded: Vec<_> = program.segments().map(|segment| segment.bytes).collect();
+            assert_eq!(
+                loaded,
+                [b"CODE".as_slice(), b"", b"RW"],
+                "offset {offset:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_ending_at_a_segment_is_outside_it() {
+        let mut bytes = program_bytes();
+        let manifest_offset = PAGE as u64 - MANIFEST.len() as u64;
+        let section = section_header_at(&bytes, 1);
         put(
             &mut bytes,
-            header_at(1) + PROGRAM_OFFSET,
-            &u64::MAX.to_le_bytes(),
+            section + SECTION_OFFSET,
+            &manifest_offset.to_le_bytes(),
         );
 
-        let program = decode_program(&bytes).expect("empty segment ignores its offset");
-        let loaded: Vec<_> = program.segments().map(|segment| segment.bytes).collect();
-        assert_eq!(loaded, [b"CODE".as_slice(), b"", b"RW"]);
+        assert!(decode_program(&bytes).is_ok());
+    }
+
+    #[test]
+    fn segment_may_end_at_the_end_of_the_program() {
+        let mut bytes = program_bytes();
+        // Манифест перенесён в заполнение перед первым сегментом, а второй сегмент продлён до
+        // конца файла.
+        let section = section_header_at(&bytes, 1);
+        put(
+            &mut bytes,
+            section + SECTION_OFFSET,
+            &0x100u64.to_le_bytes(),
+        );
+        let file_size = (bytes.len() - 2 * PAGE) as u64;
+        put(
+            &mut bytes,
+            header_at(1) + PROGRAM_FILE_SIZE,
+            &file_size.to_le_bytes(),
+        );
+
+        assert!(decode_program(&bytes).is_ok());
     }
 
     #[test]

@@ -1,11 +1,11 @@
 use alloc::vec::Vec;
 
 use component_abi::COMPONENT_MANIFEST_SECTION;
+use elf::{PF_R, PF_W, PF_X};
 
 use crate::{
     ProgramView, SegmentPermissions, SegmentView, USERLAND_PAGE_SIZE, UserlandValidationError,
-    elf::{PF_R, PF_W, PF_X},
-    elf_write::{ElfWriteError, Executable, LoadSegment, write_executable},
+    elf_write::{Executable, LoadSegment, write_executable},
     validate_program,
 };
 
@@ -17,15 +17,6 @@ pub enum ProgramEncodeError {
     SizeOverflow,
     /// Модель программы нарушает условия загрузки.
     Semantic(UserlandValidationError),
-}
-
-impl From<ElfWriteError> for ProgramEncodeError {
-    fn from(error: ElfWriteError) -> Self {
-        match error {
-            ElfWriteError::TooManyHeaders => Self::TooManySegments,
-            ElfWriteError::SizeOverflow => Self::SizeOverflow,
-        }
-    }
 }
 
 const fn encode_permissions(permissions: SegmentPermissions) -> u32 {
@@ -53,12 +44,12 @@ pub fn encode_elf_program<'a, E: ProgramView<'a>>(
         })
         .collect();
 
-    Ok(write_executable(&Executable {
+    write_executable(&Executable {
         entry: program.entry_va(),
         stack_size: program.stack_size(),
         segments: &segments,
         segment_align: USERLAND_PAGE_SIZE,
         section_name: COMPONENT_MANIFEST_SECTION,
         section: program.manifest(),
-    })?)
+    })
 }

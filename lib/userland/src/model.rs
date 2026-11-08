@@ -107,33 +107,11 @@ pub fn validate_program<'a, E: ProgramView<'a>>(
     let mut entry_is_executable = false;
     for (index, segment) in program.segments().enumerate() {
         segment_count += 1;
-        if !segment.va_base().is_multiple_of(USERLAND_PAGE_SIZE) {
-            return Err(UserlandValidationError::MisalignedSegment);
-        }
-        if segment.mem_size() == 0 {
-            return Err(UserlandValidationError::ZeroSegmentMemory);
-        }
-        if segment.mem_size() < segment.bytes().len() as u64 {
-            return Err(UserlandValidationError::InitBytesExceedMemory);
-        }
-        let segment_end = segment
-            .va_base()
-            .checked_add(segment.mem_size())
-            .ok_or(UserlandValidationError::SegmentRangeOverflow)?;
-
-        for other in program.segments().take(index) {
-            let other_end = other
-                .va_base()
-                .checked_add(other.mem_size())
-                .ok_or(UserlandValidationError::SegmentRangeOverflow)?;
-            if segment_end > other.va_base() && other_end > segment.va_base() {
-                return Err(UserlandValidationError::OverlappingSegments);
-            }
-        }
+        let segment_end = segment_end(segment)?;
+        check_no_overlap(program.segments().take(index), segment, segment_end)?;
 
         entry_is_executable |= segment.permissions().is_executable()
-            && program.entry_va() >= segment.va_base()
-            && program.entry_va() < segment_end;
+            && (segment.va_base()..segment_end).contains(&program.entry_va());
     }
 
     if segment_count == 0 {
@@ -181,6 +159,41 @@ pub fn user_vm_window(
     })
 }
 
+fn segment_end<'a>(segment: impl SegmentView<'a>) -> Result<u64, UserlandValidationError> {
+    if !segment.va_base().is_multiple_of(USERLAND_PAGE_SIZE) {
+        return Err(UserlandValidationError::MisalignedSegment);
+    }
+    if segment.mem_size() == 0 {
+        return Err(UserlandValidationError::ZeroSegmentMemory);
+    }
+    if segment.mem_size() < segment.bytes().len() as u64 {
+        return Err(UserlandValidationError::InitBytesExceedMemory);
+    }
+
+    segment
+        .va_base()
+        .checked_add(segment.mem_size())
+        .ok_or(UserlandValidationError::SegmentRangeOverflow)
+}
+
+fn check_no_overlap<'a, S: SegmentView<'a>>(
+    earlier: impl Iterator<Item = S>,
+    segment: S,
+    segment_end: u64,
+) -> Result<(), UserlandValidationError> {
+    for other in earlier {
+        let other_end = other
+            .va_base()
+            .checked_add(other.mem_size())
+            .ok_or(UserlandValidationError::SegmentRangeOverflow)?;
+        if segment_end > other.va_base() && other_end > segment.va_base() {
+            return Err(UserlandValidationError::OverlappingSegments);
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +223,13 @@ mod tests {
         let segments = [
             segment(0x4000_0000, PAGE, SegmentPermissions::ReadExecute),
             segment(0x4000_1000, PAGE, SegmentPermissions::ReadWrite),
+        ];
+        assert_eq!(validate_program(&program(&segments, 0x4000_0000)), Ok(()));
+
+        // Байты заполняют память сегмента целиком, и сегменты смежны в обратном порядке.
+        let segments = [
+            segment(0x4000_1000, 4, SegmentPermissions::ReadWrite),
+            segment(0x4000_0000, PAGE, SegmentPermissions::ReadExecute),
         ];
         assert_eq!(validate_program(&program(&segments, 0x4000_0000)), Ok(()));
     }

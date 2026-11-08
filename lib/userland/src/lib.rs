@@ -11,7 +11,6 @@
 #[cfg(any(test, feature = "alloc"))]
 extern crate alloc;
 
-mod elf;
 #[cfg(any(test, feature = "alloc"))]
 mod elf_write;
 mod model;
