@@ -4,7 +4,7 @@
 use alloc::{vec, vec::Vec};
 use core::{cell::RefCell, num::NonZeroU64};
 
-use component_abi::SessionError;
+use component_abi::{AcceptError, SessionError};
 use component_startup::STARTUP_REQUEST_TIMEOUT;
 use ipc::{
     CallError, Listener as _, Protocol as _, RecvError,
@@ -775,6 +775,23 @@ fn a_child_terminated_by_its_parent_departs_with_the_named_code() {
     parent.terminate(provider, TERMINATE_EXIT_CODE);
     test_harness::check_eq!(parent.status(provider), Some(Status::Departed));
     test_harness::check_eq!(parent.departure(NO_DEPARTURE_TIMEOUT), None);
+}
+
+// Снимаемая incarnation забирала заявки, поданные до обработки её ухода.
+#[test_harness::test]
+fn a_terminated_child_accepts_no_requests_before_its_departure() {
+    let parent = Parent::start();
+    let mut steps = Steps::new();
+    let provider = parent.add(steps.child(PROVIDER));
+    test_harness::check_eq!(steps.next(), started(true));
+
+    let accepted = parent.terminate_and_accept(provider, TERMINATE_EXIT_CODE, probe::Protocol::ID);
+
+    test_harness::check_eq!(accepted, Err(AcceptError::Refused));
+    test_harness::check_eq!(
+        parent.departure(DEPARTURE_TIMEOUT),
+        Some(departed(provider, Outcome::Exit(TERMINATE_EXIT_CODE)))
+    );
 }
 
 #[test_harness::test]

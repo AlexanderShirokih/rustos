@@ -228,6 +228,26 @@ impl Parent {
             .terminate(Key::Record(child), code);
     }
 
+    pub(crate) fn terminate_and_accept(
+        &self,
+        child: u16,
+        code: u32,
+        export: &str,
+    ) -> Result<(), AcceptError> {
+        let mut state = self.state.lock();
+        let badge = state
+            .records
+            .get(usize::from(child))
+            .and_then(|record| record.badge)
+            .expect("child is running");
+        state.children.terminate(Key::Record(child), code);
+
+        state
+            .children
+            .accept(Key::Record(child), badge, export)
+            .map(drop)
+    }
+
     pub(crate) fn status(&self, child: u16) -> Option<Status> {
         self.state.lock().children.status(Key::Record(child))
     }

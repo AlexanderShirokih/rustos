@@ -110,6 +110,7 @@ struct Entry<'a, C, V> {
 enum State {
     Waiting { exhausted_since: Option<Instant> },
     Running { badge: u64, process: Process },
+    Terminating { badge: u64, process: Process },
     Departed,
     Removed,
 }
@@ -293,13 +294,18 @@ impl<'a, C: Copy + Eq, V: ProgramView<'a>> Children<'a, C, V> {
     }
 
     /// Ждёт первую заявку на экспорт `protocol`. Ожидание не заимствует таблицу процессов.
-    /// Его отмена оставляет импортёрские заявки в очереди.
+    /// Его отмена оставляет импортёрские заявки в очереди. Incarnation, снимаемая
+    /// [`terminate`](Self::terminate), получает `AcceptError::Refused`.
     pub fn accept(
         &mut self,
         provider: C,
         badge: u64,
         protocol: &str,
     ) -> Result<Accept<C>, AcceptError> {
+        if self.entries.iter().any(|entry| entry.terminating(badge)) {
+            return Err(AcceptError::Refused);
+        }
+
         self.requests.accept(provider, badge, protocol)
     }
 
@@ -320,7 +326,8 @@ impl<'a, C: Copy + Eq, V: ProgramView<'a>> Children<'a, C, V> {
             .entries
             .iter_mut()
             .find(|entry| entry.running_badge() == Some(badge))?;
-        let State::Running { process, .. } = core::mem::replace(&mut entry.state, State::Departed)
+        let (State::Running { process, .. } | State::Terminating { process, .. }) =
+            core::mem::replace(&mut entry.state, State::Departed)
         else {
             return None;
         };
@@ -366,13 +373,26 @@ impl<'a, C: Copy + Eq, V: ProgramView<'a>> Children<'a, C, V> {
     }
 
     /// Завершает процесс записи `child` в [`Status::Running`] кодом `code`. Исход приходит из
-    /// [`depart`](Self::depart).
+    /// [`depart`](Self::depart). До него заявки снимаемой incarnation не выдаются и ждут
+    /// следующего запуска.
     pub fn terminate(&mut self, child: C, code: u32) {
-        if let Some(entry) = self.entry_mut(child)
-            && let State::Running { process, .. } = &entry.state
-        {
-            let _ = process.terminate(code);
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.child == child) else {
+            return;
+        };
+        let State::Running { process, .. } = &entry.state else {
+            return;
+        };
+        if process.terminate(code).is_err() {
+            return;
         }
+
+        let State::Running { badge, process } =
+            core::mem::replace(&mut entry.state, State::Departed)
+        else {
+            return;
+        };
+        entry.state = State::Terminating { badge, process };
+        self.requests.release(badge);
     }
 
     /// Выдаёт incarnation со значком `badge` копию `source` с правами `rights` под требование
@@ -481,7 +501,7 @@ impl<'a, C: Copy + Eq, V: ProgramView<'a>> Children<'a, C, V> {
 
         Some(match entry.state {
             State::Waiting { .. } => Status::Waiting,
-            State::Running { .. } => Status::Running,
+            State::Running { .. } | State::Terminating { .. } => Status::Running,
             State::Departed => Status::Departed,
             State::Removed => Status::Removed,
         })
@@ -546,9 +566,13 @@ impl<C, V> Drop for Children<'_, C, V> {
 impl<'a, C, V: ProgramView<'a>> Entry<'a, C, V> {
     const fn running_badge(&self) -> Option<u64> {
         match self.state {
-            State::Running { badge, .. } => Some(badge),
+            State::Running { badge, .. } | State::Terminating { badge, .. } => Some(badge),
             _ => None,
         }
+    }
+
+    const fn terminating(&self, badge: u64) -> bool {
+        matches!(self.state, State::Terminating { badge: terminating, .. } if terminating == badge)
     }
 
     fn launch_wait(&self) -> Option<Timeout> {
