@@ -1,16 +1,14 @@
 //! Переменная `errno` библиотеки C и запись в неё кодов системного слоя.
 //!
 //! Библиотека C читает и пишет `errno` по адресу из [`__errno_location`]: у каждого потока
-//! своя `errno` в его записи. Значения кодов приходят из её заголовков через `errno.c`. Отказ
-//! файловой системы получает код POSIX того же смысла, отказ транспорта и отказ без такого
-//! кода - `EIO`.
+//! своя `errno` в его записи. Вид ошибки даёт `posix`, его номер приходит из заголовков
+//! библиотеки C через `errno.c`.
 
 #![allow(unsafe_code)]
 
 use core::ffi::c_int;
 
-use filesystem_abi::FileSystemError;
-use filesystem_client::Failure;
+pub(crate) use posix::Errno;
 
 use crate::thread;
 
@@ -40,34 +38,12 @@ unsafe extern "C" {
     safe static c_library_enosys: c_int;
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Errno {
-    BadDescriptor,
-    InvalidArgument,
-    Io,
-    OutOfMemory,
-    IllegalSeek,
-    NotFound,
-    NotADirectory,
-    IsADirectory,
-    NotEmpty,
-    Exists,
-    TooManyFiles,
-    ReadOnly,
-    NoSpace,
-    CrossDevice,
-    NotSupported,
-    TimedOut,
-    NotConnected,
-    Again,
-    Deadlock,
-    Busy,
-    NotPermitted,
-    NoSystem,
+pub(crate) trait ErrorCode {
+    fn code(self) -> c_int;
 }
 
-impl Errno {
-    pub(crate) fn code(self) -> c_int {
+impl ErrorCode for Errno {
+    fn code(self) -> c_int {
         match self {
             Self::BadDescriptor => c_library_ebadf,
             Self::InvalidArgument => c_library_einval,
@@ -91,39 +67,6 @@ impl Errno {
             Self::Busy => c_library_ebusy,
             Self::NotPermitted => c_library_eperm,
             Self::NoSystem => c_library_enosys,
-        }
-    }
-}
-
-impl From<Failure> for Errno {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::FileSystem(error) => Self::from(error),
-            Failure::Transport(_) => Self::Io,
-        }
-    }
-}
-
-impl From<FileSystemError> for Errno {
-    fn from(error: FileSystemError) -> Self {
-        match error {
-            FileSystemError::NotFound => Self::NotFound,
-            FileSystemError::NotADirectory => Self::NotADirectory,
-            FileSystemError::IsADirectory => Self::IsADirectory,
-            FileSystemError::NotEmpty => Self::NotEmpty,
-            FileSystemError::AlreadyExists => Self::Exists,
-            FileSystemError::InvalidPath => Self::InvalidArgument,
-            FileSystemError::TooManyOpenFiles => Self::TooManyFiles,
-            FileSystemError::ReadOnly => Self::ReadOnly,
-            FileSystemError::NoSpace => Self::NoSpace,
-            FileSystemError::CrossMount => Self::CrossDevice,
-            FileSystemError::NotSupported => Self::NotSupported,
-            FileSystemError::Unresponsive => Self::TimedOut,
-            FileSystemError::WrongMode => Self::BadDescriptor,
-            FileSystemError::BadDescriptor
-            | FileSystemError::NoSession
-            | FileSystemError::NoBuffer
-            | FileSystemError::BufferTooSmall => Self::Io,
         }
     }
 }

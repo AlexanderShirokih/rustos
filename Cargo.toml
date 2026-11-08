@@ -17,6 +17,7 @@ members = [
     "lib/mmio",
     "lib/log-abi",
     "lib/platform-abi",
+    "lib/posix",
     "lib/program-entry",
     "lib/rtc-abi",
     "lib/syscall",
@@ -104,6 +105,7 @@ display-abi = { path = "lib/display-abi" }
 input-abi = { path = "lib/input-abi" }
 log-abi = { path = "lib/log-abi" }
 platform-abi = { path = "lib/platform-abi" }
+posix = { path = "lib/posix" }
 component-abi = { path = "lib/component-abi" }
 device-resolver = { path = "lib/device-resolver" }
 io = { path = "lib/io" }

@@ -14,7 +14,7 @@ use core::{
 
 use runtime::{Condvar, Mutex};
 
-use crate::errno::Errno;
+use crate::errno::{Errno, ErrorCode};
 
 const _: () = assert!(size_of::<RwLock>() == 20 && align_of::<RwLock>() == 4);
 

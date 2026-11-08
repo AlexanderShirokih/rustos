@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "posix"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+filesystem-abi = { workspace = true }
+filesystem-client = { workspace = true }
+
+[lints]
+workspace = true

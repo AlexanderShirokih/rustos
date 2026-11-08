@@ -30,7 +30,10 @@ use core::{
 use runtime::{JoinHandle, Mutex, Timeout, thread::Builder, tls};
 use syscall::PAGE_SIZE;
 
-use crate::{errno::Errno, process};
+use crate::{
+    errno::{Errno, ErrorCode},
+    process,
+};
 
 type Start = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 

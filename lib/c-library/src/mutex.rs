@@ -7,7 +7,7 @@ use core::{ffi::c_int, mem::MaybeUninit};
 
 use crate::{
     clock::{self, Clock},
-    errno::Errno,
+    errno::{Errno, ErrorCode},
     lock::Lock,
 };
 

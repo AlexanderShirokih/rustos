@@ -373,6 +373,8 @@ static void check_read_write(void)
 
     fd = open(SCRATCH "/data", O_RDONLY);
     check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 11, "fstat reports the appended size");
+    check(lseek(fd, -5, SEEK_END) == 6, "lseek counts from the end of the file");
+    check(fails_with(lseek(fd, -7, SEEK_CUR), EINVAL), "lseek before the start fails with EINVAL");
     errno = 0;
     check(fails_with((int)write(fd, "x", 1), EBADF), "write to an O_RDONLY descriptor fails with EBADF");
     close(fd);

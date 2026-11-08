@@ -13,7 +13,7 @@ use core::{
     ptr,
 };
 
-use crate::errno::{self, Errno};
+use crate::errno::{self, Errno, ErrorCode};
 
 const MIN_ALIGN: usize = 16;
 

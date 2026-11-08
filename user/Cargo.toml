@@ -107,6 +107,7 @@ mmio = { path = "../lib/mmio" }
 log-abi = { path = "../lib/log-abi" }
 pins-abi = { path = "../lib/pins-abi" }
 platform-abi = { path = "../lib/platform-abi" }
+posix = { path = "../lib/posix" }
 program-entry = { path = "../lib/program-entry" }
 rtc-abi = { path = "../lib/rtc-abi" }
 i2c-abi = { path = "../lib/i2c-abi" }

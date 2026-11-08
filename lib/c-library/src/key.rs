@@ -9,7 +9,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 use runtime::tls::{self, Dtor};
 
-use crate::errno::Errno;
+use crate::errno::{Errno, ErrorCode};
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_key_create(key: Option<&mut c_uint>, destructor: Option<Dtor>) -> c_int {

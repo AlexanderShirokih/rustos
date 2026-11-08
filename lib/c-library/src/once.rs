@@ -12,7 +12,7 @@ use core::{
 
 use runtime::{futex_wait, futex_wake_all};
 
-use crate::errno::Errno;
+use crate::errno::{Errno, ErrorCode};
 
 const INCOMPLETE: u32 = 0;
 const RUNNING: u32 = 1;

@@ -9,7 +9,7 @@ use runtime::{RawCondvar, RawMutex};
 
 use crate::{
     clock::{self, Clock, ClockId},
-    errno::Errno,
+    errno::{Errno, ErrorCode},
     mutex::Mutex,
 };
 
