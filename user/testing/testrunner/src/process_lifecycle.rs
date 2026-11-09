@@ -12,13 +12,12 @@ use runtime::{
 use syscall::{Rights, SIGNALED, SyscallError};
 
 use crate::{
-    fixture::{Fixture, JOIN_TIMEOUT},
+    fixture::{FIXTURE_ENTRY, Fixture, JOIN_TIMEOUT, process_bytes, program},
     fixture_protocol::{
         OP_CALL_SIBLING, OP_CLOSE_CAP, OP_EXIT, OP_HOLD_CAP, OP_HOLD_SELF, OP_PROCESS_EXIT,
         OP_RECV_SIBLING, OP_SPIN_SIBLING, OP_WRITE_SLOT, REPLY_OK, encode_request,
     },
     ipc_raw,
-    system_info_session::{settled_snapshot, system_info},
 };
 
 const STACK_SIZE: u64 = 0x4000;
@@ -28,6 +27,7 @@ const REMOVAL_TIMEOUT: Timeout = Timeout::from_secs(5);
 const LIFETIME_PROBE: u64 = 0xA11FE;
 const TERMINATE_EXIT_CODE: u32 = 55;
 const RELAUNCHES: usize = 8;
+const RELAUNCH_SLACK_BYTES: u64 = 256 * 1024;
 
 fn terminate(fixture: &Fixture) {
     fixture
@@ -44,8 +44,7 @@ fn terminate(fixture: &Fixture) {
     );
 }
 
-fn fixture_with_receiving_sibling() -> Fixture {
-    let fixture = Fixture::spawn();
+fn with_receiving_sibling(fixture: Fixture) -> Fixture {
     test_harness::check_eq!(fixture.request_status(OP_RECV_SIBLING, 0, &[]), REPLY_OK);
     fixture
 }
@@ -64,6 +63,20 @@ fn refused_by_removal(outcome: Result<(), Error>) -> bool {
             SyscallError::Revoked | SyscallError::PeerClosed
         ))
     )
+}
+
+fn budget_returns(budget: &Resource, bytes: u64) -> bool {
+    // Регионы снятого процесса возвращают бюджет, когда планировщик удаляет процесс, уже после
+    // `join`.
+    let start = Instant::now();
+    while budget.split(bytes).is_err() {
+        if Instant::now().since(start).raw() >= REMOVAL_TIMEOUT.raw() {
+            return false;
+        }
+        thread_yield();
+    }
+
+    true
 }
 
 fn assert_fixture_removed(port: &Port) {
@@ -207,7 +220,7 @@ fn a_self_capability_does_not_keep_the_child_alive() {
 
 #[test_harness::test]
 fn terminate_takes_down_a_sibling_waiting_in_recv() {
-    terminate(&fixture_with_receiving_sibling());
+    terminate(&with_receiving_sibling(Fixture::spawn()));
 }
 
 #[test_harness::test]
@@ -282,16 +295,15 @@ fn terminate_takes_down_a_sibling_spinning_in_el0() {
 }
 
 #[test_harness::test]
-fn relaunching_a_process_with_a_waiting_thread_returns_its_frames() {
-    let system_info = system_info();
-    // Первый запуск прогревает кучи testrunner и ядра.
-    terminate(&fixture_with_receiving_sibling());
-    let before = settled_snapshot(&system_info).free_frames;
+fn relaunching_a_process_with_a_waiting_thread_returns_its_budget() {
+    // Поток, оставшийся в планировщике после снятия, держит процесс и регионы, оплаченные его
+    // бюджетом.
+    let bytes = process_bytes(&program(FIXTURE_ENTRY)) + RELAUNCH_SLACK_BYTES;
+    let origin = Resource::self_resource().expect("self metering resource");
+    let budget = origin.split(bytes).expect("split the relaunch budget");
 
     for _ in 0..RELAUNCHES {
-        terminate(&fixture_with_receiving_sibling());
+        terminate(&with_receiving_sibling(Fixture::spawn_on(&budget)));
+        test_harness::check!(budget_returns(&budget, bytes));
     }
-
-    let after = settled_snapshot(&system_info).free_frames;
-    test_harness::check_eq!(after, before);
 }
