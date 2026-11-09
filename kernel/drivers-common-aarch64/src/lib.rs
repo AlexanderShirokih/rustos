@@ -4,7 +4,8 @@
 //! [`adapt_to_fdt_tree`] переводит разобранное `fdt`-дерево в вид, который принимают
 //! probe-функции `drivers-common`. [`gic_interrupt::parse_gic_interrupt`] достаёт из свойства
 //! `interrupts` номер линии и её тип срабатывания.
-//! [`device_windows::enumerate_device_windows`] перечисляет MMIO-окна устройств дерева.
+//! [`device_memory::DescribedDeviceMemory`] допускает диапазоны регионов устройств по
+//! описанию машины.
 //!
 //! Крейт разбирает байты и не обращается к регистрам. Тесты крейта идут на host.
 
@@ -15,7 +16,7 @@ extern crate alloc;
 
 pub mod affinity_frames;
 mod commons;
-pub mod device_windows;
+pub mod device_memory;
 pub mod fdt_adapter;
 pub mod gic_interrupt;
 pub mod ipi_affinity;

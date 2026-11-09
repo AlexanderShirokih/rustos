@@ -1,6 +1,16 @@
 //! E2E проверка `CapabilityTarget::Memory` через типизированные обёртки
-//! `Resource`/`MemoryRegion`/`Mapping` из EL0.
+//! `Resource`/`MemoryRegion`/`Mapping` из EL0 и выдачи региона устройства по диапазону
+//! сессией `Hardware`.
 
+use core::num::NonZeroUsize;
+
+use bootstrap_abi::{DEVICE_RANGE_CLOSED, DEVICE_RANGE_INVALID};
+use fdt::{
+    devicetree::DeviceTree,
+    devicetreeext::{
+        AddressSpace, NodeExt, PropExt, find_ram_regions, page_span, translate_window,
+    },
+};
 use kernel_objects::{
     Error, Mapping, MemoryRegion, MmioWindow, ReadOnlyMapping, RegionInfo, RegionKind, Resource,
     WriteCombiningMapping,
@@ -8,10 +18,69 @@ use kernel_objects::{
 use runtime::{MemoryAccess, MemoryProfile, UserMemFlags, process_create};
 use syscall::SyscallError;
 
-use crate::filesystem::LEAK_ROUNDS;
+use crate::{boot_fdt::BootFdt, filesystem::LEAK_ROUNDS};
 
 const PAGE_SIZE: u64 = syscall::PAGE_SIZE as u64;
+const PAGE_BYTES: NonZeroUsize = NonZeroUsize::new(syscall::PAGE_SIZE).unwrap();
 const PATTERN: u64 = 0xDEAD_BEEF_CAFE_BABE;
+const VIRTIO_MMIO: &str = "virtio,mmio";
+
+fn virtio_pages() -> Option<AddressSpace> {
+    let fdt = BootFdt::map();
+    let tree = fdt.tree();
+    let root = tree.root()?;
+    let cells = root.cells_size().unwrap_or_default();
+
+    root.children()
+        .filter(|node| {
+            node.prop("compatible")
+                .and_then(PropExt::into_string_list_iter)
+                .is_some_and(|mut compatible| compatible.any(|entry| entry == VIRTIO_MMIO))
+        })
+        .find_map(|node| node.prop("reg")?.try_as_reg(cells, 0))
+        .and_then(|window| page_span(window, PAGE_BYTES))
+}
+
+fn interrupt_controller_pages(tree: &DeviceTree<'_>) -> AddressSpace {
+    let controller = tree
+        .root()
+        .and_then(|root| root.references("interrupt-parent"))
+        .and_then(|mut references| references.next().flatten())
+        .expect("boot fdt names the interrupt controller of the root");
+    let cells = controller
+        .ancestors()
+        .last()
+        .and_then(NodeExt::cells_size)
+        .unwrap_or_default();
+    let window = controller
+        .node()
+        .prop("reg")
+        .and_then(|reg| reg.try_as_reg(cells, 0))
+        .and_then(|window| translate_window(controller.ancestors(), window))
+        .expect("interrupt controller has a window");
+
+    page_span(window, PAGE_BYTES).expect("controller window fits the address space")
+}
+
+fn acquire(base: usize, size: usize) -> Option<MemoryRegion> {
+    crate::hardware_session()
+        .client()
+        .acquire_device_memory(base as u64, size as u64)
+        .wait()
+        .ok()
+        .map(MemoryRegion::from)
+}
+
+fn refusal(base: usize, size: usize) -> Option<u32> {
+    match crate::hardware_session()
+        .client()
+        .acquire_device_memory(base as u64, size as u64)
+        .wait()
+    {
+        Err(ipc::CallError::Remote(code)) => Some(code),
+        _ => None,
+    }
+}
 
 #[test_harness::test]
 fn memory_capability_target_map_and_inspect() {
@@ -79,14 +148,10 @@ fn a_write_combining_mapping_refuses_a_cached_region_and_returns_the_window() {
 // атрибуты этого отображения.
 #[test_harness::test]
 fn a_syscall_buffer_in_a_device_mapping_is_an_invalid_argument() {
-    let Ok(window) = crate::hardware_session()
-        .client()
-        .acquire_device_memory(0)
-        .wait()
-    else {
-        test_harness::skip!("the platform grants no device window");
+    let Some(pages) = virtio_pages() else {
+        test_harness::skip!("boot fdt describes no virtio,mmio device");
     };
-    let window = MemoryRegion::from(window);
+    let window = acquire(pages.offset, pages.size).expect("device page granted");
     let page = window
         .slice(0, PAGE_SIZE, MemoryAccess::READ)
         .expect("first page of the window");
@@ -100,6 +165,74 @@ fn a_syscall_buffer_in_a_device_mapping_is_an_invalid_argument() {
     test_harness::check_eq!(
         process_create(name).map(drop),
         Err(SyscallError::InvalidArgument)
+    );
+}
+
+#[test_harness::test]
+fn a_device_page_is_granted_as_a_region_of_that_range() {
+    let Some(pages) = virtio_pages() else {
+        test_harness::skip!("boot fdt describes no virtio,mmio device");
+    };
+
+    let info = acquire(pages.offset, pages.size)
+        .expect("device page granted")
+        .inspect()
+        .expect("inspect device region");
+
+    test_harness::check_eq!(info.base, pages.offset as u64);
+    test_harness::check_eq!(info.size_bytes, pages.size as u64);
+}
+
+#[test_harness::test]
+fn an_unaligned_range_is_invalid() {
+    let Some(pages) = virtio_pages() else {
+        test_harness::skip!("boot fdt describes no virtio,mmio device");
+    };
+
+    test_harness::check_eq!(
+        refusal(pages.offset + 0x200, 0x200),
+        Some(DEVICE_RANGE_INVALID)
+    );
+}
+
+#[test_harness::test]
+fn a_repeated_request_gets_a_region_of_the_same_pages() {
+    let Some(pages) = virtio_pages() else {
+        test_harness::skip!("boot fdt describes no virtio,mmio device");
+    };
+
+    let first = acquire(pages.offset, pages.size).expect("first request granted");
+    let second = acquire(pages.offset, pages.size).expect("second request granted");
+
+    for region in [first, second] {
+        let info = region.inspect().expect("inspect device region");
+        test_harness::check_eq!(info.base, pages.offset as u64);
+    }
+}
+
+#[test_harness::test]
+fn a_page_of_ram_is_closed() {
+    let fdt = BootFdt::map();
+    let tree = fdt.tree();
+    let ram = find_ram_regions(&tree)
+        .and_then(|mut ranges| ranges.next())
+        .and_then(|range| page_span(range, PAGE_BYTES))
+        .expect("boot fdt describes RAM");
+
+    test_harness::check_eq!(
+        refusal(ram.offset, PAGE_BYTES.get()),
+        Some(DEVICE_RANGE_CLOSED)
+    );
+}
+
+#[test_harness::test]
+fn the_interrupt_controller_page_is_closed() {
+    let fdt = BootFdt::map();
+    let controller = interrupt_controller_pages(&fdt.tree());
+
+    test_harness::check_eq!(
+        refusal(controller.offset, PAGE_BYTES.get()),
+        Some(DEVICE_RANGE_CLOSED)
     );
 }
 

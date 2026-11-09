@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod bootstrap;
+pub mod device_memory;
 pub mod driver_init;
 pub mod initial_process;
 pub mod irq_bridge;

@@ -34,6 +34,8 @@ pub(crate) trait TtbrSel {
     const TG_4K_VALUE: u64;
 }
 
+pub(crate) const IPS_40BIT_ADDRESS_BITS: u32 = 40;
+
 // Биты TTBR0 (lower half):
 impl TtbrSel for LowerHalf {
     const TNSZ_SHIFT: u64 = 0;

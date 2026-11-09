@@ -2,11 +2,11 @@
 //! расходом фреймов.
 
 use bootstrap_abi::{SystemSnapshot, system_info};
-use fdt::{devicetree::DeviceTree, devicetreeext::NodeExt};
-use kernel_objects::{MemoryRegion, ReadOnlyMapping, Resource, SessionTransport};
+use fdt::devicetreeext::NodeExt;
+use kernel_objects::{Resource, SessionTransport};
 use runtime::{Timeout, UserMemFlags};
 
-use crate::composition::pause;
+use crate::{boot_fdt::BootFdt, composition::pause};
 
 const ALLOCATION_PAGES: u64 = 16;
 
@@ -46,20 +46,8 @@ pub(crate) fn settled_snapshot(system_info: &SystemInfo) -> SystemSnapshot {
 }
 
 fn available_cpu_nodes() -> u32 {
-    let fdt = crate::hardware_session()
-        .client()
-        .acquire_boot_fdt()
-        .wait()
-        .expect("boot fdt granted");
-
-    let offset = usize::try_from(fdt.offset).expect("fdt offset fits usize");
-    let region = MemoryRegion::from(fdt.region);
-    let mapping = ReadOnlyMapping::new(region).expect("boot fdt maps read-only");
-    let tree = mapping
-        .as_bytes()
-        .get(offset..)
-        .and_then(|bytes| DeviceTree::from_bytes(bytes).ok())
-        .expect("boot fdt parses");
+    let fdt = BootFdt::map();
+    let tree = fdt.tree();
 
     let cpus = tree.find("/cpus").expect("boot fdt describes /cpus");
     let available = cpus

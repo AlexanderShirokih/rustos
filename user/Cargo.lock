@@ -2735,7 +2735,6 @@ dependencies = [
 name = "kernel-objects"
 version = "0.1.0"
 dependencies = [
- "bootstrap-abi",
  "io",
  "ipc",
  "log-abi",

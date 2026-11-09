@@ -2,6 +2,14 @@
 
 use syscall::kind;
 
+/// Код отказа `acquire_device_memory`: диапазон пустой, не выровнен на страницу либо его
+/// конец выходит за разрядность физического адреса машины.
+pub const DEVICE_RANGE_INVALID: u32 = 2;
+
+/// Код отказа `acquire_device_memory`: диапазон затрагивает RAM вне регионов `no-map` либо
+/// страницы устройств, которыми владеет ядро.
+pub const DEVICE_RANGE_CLOSED: u32 = 3;
+
 ipc::wire_value! {
     /// Boot FDT: регион поверх страниц с блобом и его начало внутри региона.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,9 +34,10 @@ ipc::protocol! {
         /// вместе со смещением блоба внутри региона.
         call fn acquire_boot_fdt() -> own Result<BootFdt, u32>;
 
-        /// Выдаёт capability на Device-MMIO регион `index` (kernel-owned
-        /// исключены). `Err` - индекс вне набора либо отказ выдачи.
-        call fn acquire_device_memory(index: u32) -> own Result<ipc::wire::Cap<kind::MemoryRegion>, u32>;
+        /// Выдаёт регион профиля `Device` над физическим диапазоном `base..base + size`.
+        /// Выданные диапазоны ядро не учитывает: повторный запрос получает новый регион.
+        /// `Err` - [`DEVICE_RANGE_INVALID`], [`DEVICE_RANGE_CLOSED`] либо отказ выдачи.
+        call fn acquire_device_memory(base: u64, size: u64) -> own Result<ipc::wire::Cap<kind::MemoryRegion>, u32>;
     }
 }
 
@@ -40,7 +49,7 @@ mod tests {
     use ipc_test::{MockHandle, MockResources};
     use syscall::{ObjectKind, kind};
 
-    use super::{BootFdt, hardware};
+    use super::{BootFdt, DEVICE_RANGE_CLOSED, hardware};
 
     fn cap<K: ObjectKind>(raw: u32) -> MockHandle<K> {
         MockHandle::new(raw)
@@ -69,13 +78,14 @@ mod tests {
         fn acquire_device_memory(
             &self,
             _frame: &MockResources,
-            index: u32,
+            base: u64,
+            size: u64,
         ) -> impl IntoWireValue<MockResources, Read = Result<Cap<kind::MemoryRegion>, u32>>
         {
-            if index >= 2 {
-                return Err(7);
+            if (base, size) != (0xa00_0000, 0x1000) {
+                return Err(DEVICE_RANGE_CLOSED);
             }
-            Ok(cap::<kind::MemoryRegion>(0x90 + index))
+            Ok(cap::<kind::MemoryRegion>(0x91))
         }
     }
 
@@ -100,10 +110,13 @@ mod tests {
                     offset: 0x600,
                 })
             );
-            assert_eq!(client.acquire_device_memory(1).wait(), Ok(cap(0x91)));
             assert_eq!(
-                client.acquire_device_memory(9).wait(),
-                Err(ipc::CallError::Remote(7))
+                client.acquire_device_memory(0xa00_0000, 0x1000).wait(),
+                Ok(cap(0x91))
+            );
+            assert_eq!(
+                client.acquire_device_memory(0x4000_0000, 0x1000).wait(),
+                Err(ipc::CallError::Remote(DEVICE_RANGE_CLOSED))
             );
         });
     }

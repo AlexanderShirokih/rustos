@@ -4,17 +4,23 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::panic)]
 
+use core::num::NonZeroUsize;
 use std::collections::BTreeSet;
 
 use drivers_common::{DeviceNode, probe::ProbeContext};
 use drivers_common_aarch64::{
     ProbeContextExt, adapt_to_fdt_tree,
-    device_windows::enumerate_device_windows,
+    device_memory::DescribedDeviceMemory,
     fdt_adapter::FdtNode,
     is_compatible, require_compatible,
     tree_ext::{AddressSpace, CellsSize, NodeAddressExt},
 };
 use fdt::devicetree::DeviceTree;
+use kernelspace::device_memory::{DeviceMemoryRule, RangeRefusal};
+
+const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(0x1000).unwrap();
+
+const ADDRESS_BITS: u32 = 40;
 
 const SOC_TREE: &[fdt_test::Token<'static>] = &fdt_test::tree! {
     #address-cells = <2>;
@@ -177,32 +183,22 @@ fn real_fdt_get_address_behind_a_bus_without_ranges_is_none() {
 }
 
 #[test]
-fn a_claimed_node_gives_marked_windows() {
+fn a_claimed_node_closes_the_pages_of_its_windows() {
     let dtb = fdt_test::build(SOC_TREE);
     let dt = DeviceTree::from_bytes(&dtb).unwrap();
     let root = adapt_to_fdt_tree(&dt).root().unwrap();
     let intc = find_child(&find_child(&root, "soc"), "intc@3000");
-    let windows = |claimed: &BTreeSet<usize>| -> Vec<(usize, usize, bool)> {
-        enumerate_device_windows(&root, claimed)
-            .iter()
-            .map(|window| (window.window.offset, window.window.size, window.excluded))
+    let admitted = |claimed: &BTreeSet<usize>| -> Vec<Result<(), RangeRefusal>> {
+        let rule = DescribedDeviceMemory::new(&dt, &root, claimed, PAGE_SIZE, ADDRESS_BITS);
+        [0x1000_2000, 0x1000_3000, 0x1000_4000]
+            .into_iter()
+            .map(|page| rule.admit(page..page + PAGE_SIZE.get()))
             .collect()
     };
 
+    assert_eq!(admitted(&BTreeSet::new()), [Ok(()), Ok(()), Ok(())]);
     assert_eq!(
-        windows(&BTreeSet::new()),
-        [
-            (0x1000_2000, 0x1000, false),
-            (0x1000_3000, 0x100, false),
-            (0x1000_4000, 0x1000, false)
-        ]
-    );
-    assert_eq!(
-        windows(&BTreeSet::from([intc.id()])),
-        [
-            (0x1000_2000, 0x1000, false),
-            (0x1000_3000, 0x100, true),
-            (0x1000_4000, 0x1000, true)
-        ]
+        admitted(&BTreeSet::from([intc.id()])),
+        [Ok(()), Err(RangeRefusal::Closed), Err(RangeRefusal::Closed)]
     );
 }

@@ -1,11 +1,12 @@
 //! Сессии `Platform` и описание, линии и регионы, которые они взяли.
 
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::RefCell, fmt};
+use core::{cell::RefCell, fmt, num::NonZeroUsize};
 
 use bootstrap_abi::hardware;
 use device_resolver::{DeviceTreePlatform, InterruptLine, PlatformDescription, ResolveError};
 use executor::PortChannel;
+use fdt::devicetreeext::{AddressSpace, page_span};
 use ipc::{IntoWireValue, wire::Cap};
 use kernel_objects::{
     Delivery, Error, IrqControl, IrqLine, MemoryRegion, ObjectKind, OwnedHandle, SessionTransport,
@@ -19,6 +20,8 @@ const RESOURCE_RIGHTS: Rights = Rights::READ
     .union(Rights::WRITE)
     .union(Rights::DUPLICATE)
     .union(Rights::TRANSFER);
+
+const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(syscall::PAGE_SIZE).unwrap();
 
 const DESCRIPTION_RIGHTS: Rights = Rights::READ
     .union(Rights::DUPLICATE)
@@ -42,7 +45,7 @@ struct HeldLine {
 }
 
 struct HeldRegion {
-    base: u64,
+    pages: AddressSpace,
     root: MemoryRegion,
 }
 
@@ -167,12 +170,8 @@ impl Platform {
         device: &DeviceId,
         resource: u16,
     ) -> Result<MmioWindow<MemoryRegion>, Refusal> {
-        if !self
-            .sessions
-            .borrow()
-            .iter()
-            .any(|record| record.badge == badge)
-        {
+        let mut sessions = self.sessions.borrow_mut();
+        if !sessions.iter().any(|record| record.badge == badge) {
             return Err(Refusal::NoSession);
         }
 
@@ -180,20 +179,10 @@ impl Platform {
             .resolver
             .mmio(device, resource)
             .map_err(Refusal::Resolve)?;
+        let (window, pages) = window_pages(mmio.base, mmio.size)?;
 
-        let found = self
-            .hardware
-            .acquire_device_memory_containing::<MemoryRegion>(mmio.base, mmio.size)
-            .ok()
-            .flatten()
-            .ok_or(Refusal::WindowNotGranted)?;
-
-        let base = mmio.base - found.offset;
-        let mut sessions = self.sessions.borrow_mut();
-
-        // Регионы набора ядра не пересекаются, и совпадение базы означает общий регион.
         if sessions.iter().any(|record| {
-            record.badge != badge && record.regions.iter().any(|held| held.base == base)
+            record.badge != badge && record.regions.iter().any(|held| overlap(held.pages, pages))
         }) {
             return Err(Refusal::WindowTaken);
         }
@@ -201,21 +190,38 @@ impl Platform {
             .iter_mut()
             .find(|record| record.badge == badge)
             .ok_or(Refusal::NoSession)?;
-        let region = if let Some(held) = record.regions.iter().find(|held| held.base == base) {
-            copy(&held.root, RESOURCE_RIGHTS)?
-        } else {
-            let region = copy(&found.window, RESOURCE_RIGHTS)?;
-            record.regions.push(HeldRegion {
-                base,
-                root: found.window,
-            });
-            region
-        };
+        let (region, base) = self.region_of(record, pages)?;
+
         Ok(MmioWindow {
             region,
-            offset: found.offset,
+            offset: (window.offset - base) as u64,
             size: mmio.size,
         })
+    }
+
+    fn region_of(
+        &self,
+        record: &mut SessionRecord,
+        pages: AddressSpace,
+    ) -> Result<(MemoryRegion, usize), Refusal> {
+        let held = record
+            .regions
+            .iter()
+            .find(|held| held.pages.start() <= pages.start() && pages.end() <= held.pages.end());
+        if let Some(held) = held {
+            return Ok((copy(&held.root, RESOURCE_RIGHTS)?, held.pages.start()));
+        }
+
+        let root = self
+            .hardware
+            .acquire_device_memory(pages.offset as u64, pages.size as u64)
+            .wait()
+            .map(MemoryRegion::from)
+            .map_err(|_| Refusal::WindowNotGranted)?;
+        let region = copy(&root, RESOURCE_RIGHTS)?;
+        record.regions.push(HeldRegion { pages, root });
+
+        Ok((region, pages.start()))
     }
 
     fn refuse(request: fmt::Arguments<'_>, refusal: Refusal) -> PlatformError {
@@ -293,8 +299,8 @@ impl Refusal {
             Self::Resolve(ResolveError::Untranslatable) => "device address not translatable",
             Self::Resolve(ResolveError::Malformed) => "device description malformed",
             Self::LineTaken => "irq line held by another session",
-            Self::WindowTaken => "mmio region held by another session",
-            Self::WindowNotGranted => "mmio window not granted by the kernel",
+            Self::WindowTaken => "mmio pages held by another session",
+            Self::WindowNotGranted => "kernel refused the region",
             Self::Mint => "irq line not minted",
             Self::Slice => "description region not derived",
             Self::Copy => "copy not created",
@@ -307,4 +313,19 @@ fn copy<K: ObjectKind + 'static>(
     rights: Rights,
 ) -> Result<OwnedHandle<K>, Refusal> {
     root.duplicate(rights, None).map_err(|_| Refusal::Copy)
+}
+
+fn window_pages(base: u64, size: u64) -> Result<(AddressSpace, AddressSpace), Refusal> {
+    let untranslatable = Refusal::Resolve(ResolveError::Untranslatable);
+    let window = AddressSpace {
+        offset: usize::try_from(base).map_err(|_| untranslatable)?,
+        size: usize::try_from(size).map_err(|_| untranslatable)?,
+    };
+    let pages = page_span(window, PAGE_SIZE).ok_or(untranslatable)?;
+
+    Ok((window, pages))
+}
+
+fn overlap(left: AddressSpace, right: AddressSpace) -> bool {
+    left.start() < right.end() && right.start() < left.end()
 }

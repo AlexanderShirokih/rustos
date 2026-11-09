@@ -2,7 +2,7 @@ use core::iter;
 
 use fdt::{
     devicetree::DeviceTree,
-    devicetreeext::{NodeExt, NodePath, PropExt, available_path, translate_window},
+    devicetreeext::{NodeExt, NodePath, PropExt, available_path, gives_windows, translate_window},
 };
 use platform_abi::DeviceId;
 
@@ -82,6 +82,10 @@ impl PlatformDescription for DeviceTreePlatform<'_> {
     fn mmio(&self, device: &DeviceId, resource: u16) -> Result<DeviceMmio, ResolveError> {
         let path = self.device(device)?;
         let buses = path.ancestors();
+        if !gives_windows(buses, &path.node()) {
+            return Err(ResolveError::NoMmio);
+        }
+
         let cells = buses
             .last()
             .and_then(NodeExt::cells_size)

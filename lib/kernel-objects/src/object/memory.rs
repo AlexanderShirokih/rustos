@@ -22,19 +22,13 @@
 //! чужое адресное пространство меняет во время такой копии, приходят в произвольной смеси
 //! старых и новых значений.
 
-use core::{
-    borrow::Borrow,
-    fmt, mem,
-    ops::{Deref, Range},
-    sync::atomic::AtomicU64,
-};
+use core::{borrow::Borrow, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 
 const _: () = assert!(
     usize::BITS >= u64::BITS,
     "userland runtime targets 64-bit only"
 );
 
-use bootstrap_abi::DeviceWindow;
 use io::mmio::Mmio;
 use log_abi::WordLoad;
 use syscall::{
@@ -404,13 +398,6 @@ impl OwnedHandle<kind::MemoryRegion> {
             profile,
             access,
         })
-    }
-}
-
-impl DeviceWindow<syscall_user::IssuedHandle<kind::MemoryRegion>> for MemoryRegion {
-    fn physical_range(&self) -> Option<Range<u64>> {
-        let info = self.inspect().ok()?;
-        Some(info.base..info.base.checked_add(info.size_bytes)?)
     }
 }
 

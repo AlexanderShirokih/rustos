@@ -2,10 +2,13 @@
 
 extern crate alloc;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::{marker::PhantomData, num::NonZeroUsize};
 
-use bootstrap_abi::{BootFdt, SystemSnapshot, bootstrap, hardware, system_info};
+use bootstrap_abi::{
+    BootFdt, DEVICE_RANGE_CLOSED, DEVICE_RANGE_INVALID, SystemSnapshot, bootstrap, hardware,
+    system_info,
+};
 use capability::{
     Capability, CapabilityTarget, HandleId, HandleTable, IpcError as KernelIpcError, IrqControl,
     KernelIpcBuffer, MeteringGrant, Port, Reply, Resource, Rights, ThreadTransport, deadline_after,
@@ -31,6 +34,7 @@ use userland::{ProgramDecodeError, decode_program};
 use userland_image::{ImageDecodeError, component_name, decode};
 
 use crate::{
+    device_memory::{DeviceMemoryRule, RangeRefusal},
     kernel_context::{BootDtb, UserlandImage},
     log_ring,
     user_process::{SpawnUserError, UserProcessLauncher},
@@ -72,7 +76,8 @@ pub struct BootstrapResources {
     pub fdt_region: Arc<MemoryRegion>,
     /// Смещение блоба DTB от начала `fdt_region`.
     pub fdt_offset: u32,
-    pub device_regions: Vec<Arc<MemoryRegion>>,
+    /// Правило допуска диапазонов `acquire_device_memory`.
+    pub device_memory: &'static dyn DeviceMemoryRule,
     /// Источник кап сессий `Hardware`.
     pub hardware_root: Capability,
     /// Источник кап сессий `SystemInfo`.
@@ -108,7 +113,7 @@ pub fn spawn_process(
     launcher: &dyn UserProcessLauncher,
     image: UserlandImage,
     dtb: BootDtb,
-    device_regions: Vec<Arc<MemoryRegion>>,
+    device_memory: &'static dyn DeviceMemoryRule,
     irq_lines: IrqLineSpan,
     system: SystemSources,
     user_va_end: usize,
@@ -193,7 +198,7 @@ pub fn spawn_process(
             image_region,
             fdt_region,
             fdt_offset,
-            device_regions,
+            device_memory,
             hardware_root,
             system_info_root,
             system,
@@ -259,7 +264,6 @@ pub fn drain_bootstrap_port(port: &Arc<Port>, timeout_ns: u64) -> Result<(), Ker
 }
 
 const ACQUIRE_FAILED: u32 = 1;
-const NO_SUCH_WINDOW: u32 = 2;
 
 struct BootstrapServer {
     table: Arc<MutexCell<HandleTable>>,
@@ -290,6 +294,36 @@ impl BootstrapServer {
 
     fn vend_root<K: ObjectKind>(&self, target: CapabilityTarget) -> Result<KernelEntry<K>, u32> {
         self.vend(Capability::new_with_default_rights(target))
+    }
+
+    fn device_region(&self, base: u64, size: u64) -> Result<Arc<MemoryRegion>, u32> {
+        let base = usize::try_from(base)
+            .ok()
+            .and_then(PageAlignedAddress::from_usize)
+            .ok_or(DEVICE_RANGE_INVALID)?;
+        let size = usize::try_from(size)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .filter(|size| size.get().is_multiple_of(PAGE_SIZE.get()))
+            .ok_or(DEVICE_RANGE_INVALID)?;
+        let end = base
+            .as_usize()
+            .checked_add(size.get())
+            .ok_or(DEVICE_RANGE_INVALID)?;
+
+        self.resources
+            .device_memory
+            .admit(base.as_usize()..end)
+            .map_err(|refusal| match refusal {
+                RangeRefusal::Invalid => DEVICE_RANGE_INVALID,
+                RangeRefusal::Closed => DEVICE_RANGE_CLOSED,
+            })?;
+
+        Ok(Arc::new(MemoryRegion::create_physical_device(
+            base,
+            size,
+            AccessMask::RW,
+        )))
     }
 }
 
@@ -411,15 +445,12 @@ impl hardware::Service<BootstrapFrame> for BootstrapServer {
     fn acquire_device_memory(
         &self,
         _frame: &BootstrapFrame,
-        index: u32,
+        base: u64,
+        size: u64,
     ) -> impl IntoWireValue<BootstrapFrame, Read = Result<Cap<kind::MemoryRegion>, u32>> {
-        self.resources
-            .device_regions
-            .get(index as usize)
-            .ok_or(NO_SUCH_WINDOW)
-            .and_then(|region| {
-                self.vend_root::<kind::MemoryRegion>(CapabilityTarget::Memory(region.clone()))
-            })
+        self.device_region(base, size).and_then(|region| {
+            self.vend_root::<kind::MemoryRegion>(CapabilityTarget::Memory(region))
+        })
     }
 }
 

@@ -321,3 +321,46 @@ fn a_window_behind_a_bus_without_ranges_is_untranslatable() {
 
     assert_eq!(mmio, Err(ResolveError::Untranslatable));
 }
+
+const WINDOWLESS_TREE: &[fdt_test::Token<'static>] = &fdt_test::tree! {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    sram@9050000 {
+        reg = <0x905_0000 0x1000>;
+    };
+    reserved-memory {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+        pool@b000000 {
+            compatible = "shared-dma-pool";
+            reg = <0xb00_0000 0x1000>;
+            no-map;
+        };
+    };
+};
+
+fn with_windowless<R>(body: impl FnOnce(&DeviceTreePlatform<'_>) -> R) -> R {
+    let bytes = fdt_test::build(WINDOWLESS_TREE);
+    let tree = DeviceTree::from_bytes(&bytes).expect("device tree parses");
+    let platform = DeviceTreePlatform::new(&tree, TEST_BINDINGS);
+    body(&platform)
+}
+
+#[test]
+fn a_node_without_compatible_has_no_mmio() {
+    let sram = id("/sram@9050000");
+
+    let mmio = with_windowless(|platform| platform.mmio(&sram, 0));
+
+    assert_eq!(mmio, Err(ResolveError::NoMmio));
+}
+
+#[test]
+fn a_reserved_memory_child_has_no_mmio() {
+    let pool = id("/reserved-memory/pool@b000000");
+
+    let mmio = with_windowless(|platform| platform.mmio(&pool, 0));
+
+    assert_eq!(mmio, Err(ResolveError::NoMmio));
+}

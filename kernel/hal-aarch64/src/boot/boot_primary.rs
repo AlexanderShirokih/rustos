@@ -1,26 +1,20 @@
 //! Post-MMU фаза загрузки: инициализация драйверов, подсистем и передача управления kmain.
 
-use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet};
 use core::num::NonZeroUsize;
 
 use drivers_aarch64::drivers;
 use drivers_common::scanner::EmbeddedDriversScanner;
-use drivers_common_aarch64::{
-    adapt_to_fdt_tree, device_windows::enumerate_device_windows, fdt_adapter::FdtNode,
-};
-use fdt::{
-    devicetree::DeviceTree,
-    devicetreeext::{self, SkippedWindow},
-};
+use drivers_common_aarch64::{adapt_to_fdt_tree, device_memory::DescribedDeviceMemory};
 use hal_common::cpu::CpuTopology;
 use kernelspace::{
     kernel_context::{BootDtb, KernelContext, KmmioArena, PhysicalFrames, UserlandImage},
     kmain::kmain,
     scheduler_bootstrap::KernelTimerSource,
 };
-use klog::{BufferedWriter, info, warn};
+use klog::{BufferedWriter, info};
 use memory::{
-    AccessMask, MemoryRegion, PAGE_SIZE,
+    PAGE_SIZE,
     physical_address::{PageAlignedAddress, PhysicalAddress},
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
@@ -31,7 +25,10 @@ use crate::{
     consts::{HIGHER_HALF_BASE, KMMIO_BASE, KMMIO_MAX_SIZE},
     cpu,
     exception::ExceptionVectors,
-    memory::memory_setup::{Enabled, MemorySetup},
+    memory::{
+        memory_setup::{Enabled, MemorySetup},
+        regs::tcr::IPS_40BIT_ADDRESS_BITS,
+    },
     sched::Aarch64Context,
 };
 
@@ -179,12 +176,17 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
         .scan_and_probe(root, drivers())
         .map_err(|_| PrimaryBootError::DtbScanDepth)?;
 
-    // Device-MMIO регионы для userspace-драйверов из целых страниц: окна узлов, под которые
-    // ядро подобрало драйвер (GIC, PL011), и их поддеревья исключены. Окно в странице такого
-    // узла либо его потомка и окно поверх RAM вне `no-map` региона пропускаются, загрузка
-    // продолжается.
+    // Страницы окон узлов, под которые ядро подобрало драйвер, закрыты для регионов устройств
+    // держателя `Hardware`.
     let claimed: BTreeSet<usize> = driver_scanner.claimed_node_ids().collect();
-    let device_regions = collect_device_regions(device_tree, &root, &claimed);
+    let device_memory: &'static DescribedDeviceMemory<'static> =
+        Box::leak(Box::new(DescribedDeviceMemory::new(
+            device_tree,
+            &root,
+            &claimed,
+            PAGE_SIZE,
+            IPS_40BIT_ADDRESS_BITS,
+        )));
 
     let memory_mapper: &'static (dyn memory::memory_mapper::MemoryMapper + Send + Sync) =
         result.memory_mapper;
@@ -222,7 +224,7 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
             size: KMMIO_MAX_SIZE,
         },
         userland_image,
-        device_regions,
+        device_memory,
         boot_dtb,
     )));
 
@@ -292,44 +294,6 @@ fn init_cpu_topology(device_tree: &'static fdt::devicetree::DeviceTree<'static>)
         cpu::count(),
         boot.raw()
     );
-}
-
-fn collect_device_regions(
-    device_tree: &DeviceTree,
-    root: &FdtNode,
-    claimed: &BTreeSet<usize>,
-) -> Vec<Arc<MemoryRegion>> {
-    let mut windows = enumerate_device_windows(root, claimed);
-    let regions =
-        devicetreeext::page_regions(device_tree, &mut windows, PAGE_SIZE, |window, reason| {
-            warn!(
-                "device window {:#x}+{:#x} skipped: {}",
-                window.offset,
-                window.size,
-                skip_reason(reason)
-            );
-        });
-
-    regions
-        .filter_map(|region| {
-            let base = PageAlignedAddress::from_usize(region.offset)?;
-            let size = NonZeroUsize::new(region.size)?;
-            Some(Arc::new(MemoryRegion::create_physical_device(
-                base,
-                size,
-                AccessMask::RW,
-            )))
-        })
-        .collect()
-}
-
-const fn skip_reason(reason: SkippedWindow) -> &'static str {
-    match reason {
-        SkippedWindow::SharesExcludedPage => "shares a page with a kernel-owned device",
-        SkippedWindow::Inadmissible => {
-            "pages overlap RAM outside a no-map region or exceed the address space"
-        }
-    }
 }
 
 type InitialProcess = fn(

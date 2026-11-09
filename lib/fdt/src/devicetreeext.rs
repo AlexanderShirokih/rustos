@@ -1,8 +1,4 @@
-use core::{
-    cmp::{max, min},
-    num::NonZeroUsize,
-    str::Split,
-};
+use core::{cmp::min, num::NonZeroUsize, str::Split};
 
 use io::Vec;
 
@@ -146,16 +142,6 @@ pub struct DeviceWindow {
     pub window: AddressSpace,
     /// Предикат `excluded` из [`device_windows`] вернул `true` для узла окна либо его предка.
     pub excluded: bool,
-}
-
-/// Причина, по которой [`page_regions`] не включает окно в регионы.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum SkippedWindow {
-    /// Страницы окна пересекают страницы окна исключённого узла.
-    SharesExcludedPage,
-    /// Страницы окна недопустимы по [`is_window_admissible`] либо выходят за разрядность
-    /// `usize`.
-    Inadmissible,
 }
 
 /// Узлы по ссылкам свойства из [`NodeExt::references`].
@@ -389,9 +375,12 @@ pub fn is_window_admissible(dt: &DeviceTree<'_>, window: AddressSpace) -> bool {
 
 impl<'a, F> DeviceWindows<'a, F> {
     fn next_window(&mut self, device: &Node<'a>) -> Option<AddressSpace> {
-        device.prop("compatible")?;
-        let reg = device.prop("reg")?;
         let path = self.path.get(..self.depth)?;
+        if !gives_windows(path, device) {
+            return None;
+        }
+
+        let reg = device.prop("reg")?;
         let cells = path.last()?.cells_size().unwrap_or_default();
 
         while self.reg_index < reg_entry_count(&reg, cells) {
@@ -410,8 +399,7 @@ impl<'a, F> DeviceWindows<'a, F> {
     }
 
     fn descend(&mut self, node: Node<'a>) {
-        let reserved_memory = self.depth == 1 && node.name() == "reserved-memory";
-        if node.prop("ranges").is_none() || reserved_memory {
+        if node.prop("ranges").is_none() {
             return;
         }
 
@@ -547,13 +535,28 @@ impl<'a> Iterator for StringList<'a> {
     }
 }
 
-/// Перечисляет окна `reg` узлов с `compatible` в адресном пространстве корня `root`.
+/// Проверяет, даёт ли узел `node` окна устройства. `path` перечисляет узлы от корня дерева до
+/// родителя `node`.
 ///
-/// Обход спускается только в узлы со свойством `ranges` и не спускается в `/reserved-memory`.
-/// Узел, для которого `excluded` возвращает `true`, и его поддерево дают окна с пометкой
-/// [`DeviceWindow::excluded`]. Окно нулевого размера и окно, которое [`translate_window`] не
-/// переводит, пропускаются. Устройство за путём длиннее [`BUS_PATH_MAX_NODES`] узлов не даёт
-/// окон.
+/// Узел даёт окна, если у него есть `compatible` и он лежит вне `/reserved-memory`. Корень
+/// дерева окон не даёт.
+pub fn gives_windows(path: &[Node<'_>], node: &Node<'_>) -> bool {
+    let top = match path {
+        [] => return false,
+        [_root] => node,
+        [_root, top, ..] => top,
+    };
+
+    top.name() != "reserved-memory" && node.prop("compatible").is_some()
+}
+
+/// Перечисляет окна `reg` узлов, которые дают окна по [`gives_windows`], в адресном
+/// пространстве корня `root`.
+///
+/// Обход спускается только в узлы со свойством `ranges`. Узел, для которого `excluded`
+/// возвращает `true`, и его поддерево дают окна с пометкой [`DeviceWindow::excluded`]. Окно
+/// нулевого размера и окно, которое [`translate_window`] не переводит, пропускаются.
+/// Устройство за путём длиннее [`BUS_PATH_MAX_NODES`] узлов не даёт окон.
 pub fn device_windows<'a, F>(root: Node<'a>, excluded: F) -> DeviceWindows<'a, F>
 where
     F: FnMut(&Node<'a>) -> bool,
@@ -573,48 +576,6 @@ where
         reg_index: 0,
         excluded,
     }
-}
-
-/// Строит из окон `windows` регионы из целых страниц `page_size` по возрастанию базы и
-/// перезаписывает элементы `windows`. Окна с общей страницей входят в один регион. Окна
-/// исключённых узлов в регионы не входят, а окно, отвергнутое по странице такого узла либо по
-/// [`is_window_admissible`], передаётся в `skipped`.
-pub fn page_regions<'w>(
-    dt: &DeviceTree<'_>,
-    windows: &'w mut [DeviceWindow],
-    page_size: NonZeroUsize,
-    mut skipped: impl FnMut(AddressSpace, SkippedWindow),
-) -> impl Iterator<Item = AddressSpace> + 'w {
-    windows.sort_unstable_by_key(|window| (!window.excluded, window.window.offset));
-    let (excluded, free) = windows.split_at_mut(windows.partition_point(|window| window.excluded));
-
-    let mut merged: usize = 0;
-    for index in 0..free.len() {
-        let Some(window) = free.get(index).map(|window| window.window) else {
-            break;
-        };
-        let pages = match admitted_pages(dt, excluded, window, page_size) {
-            Ok(pages) => pages,
-            Err(reason) => {
-                skipped(window, reason);
-                continue;
-            }
-        };
-        match merged.checked_sub(1).and_then(|last| free.get_mut(last)) {
-            Some(last) if pages.start() < last.window.end() => {
-                last.window.size = max(last.window.end(), pages.end()) - last.window.start();
-            }
-            _ => {
-                if let Some(slot) = free.get_mut(merged) {
-                    slot.window = pages;
-                }
-                merged += 1;
-            }
-        }
-    }
-
-    let free: &'w [DeviceWindow] = free;
-    free.iter().take(merged).map(|window| window.window)
 }
 
 /// Переводит окно `window` в адресное пространство корня дерева.
@@ -683,30 +644,9 @@ fn translate_through(
     })
 }
 
-fn admitted_pages(
-    dt: &DeviceTree<'_>,
-    excluded: &[DeviceWindow],
-    window: AddressSpace,
-    page_size: NonZeroUsize,
-) -> Result<AddressSpace, SkippedWindow> {
-    let pages = page_span(window, page_size).ok_or(SkippedWindow::Inadmissible)?;
-
-    let shares_excluded_page = excluded
-        .iter()
-        .filter_map(|excluded| page_span(excluded.window, page_size))
-        .any(|excluded| excluded.start() < pages.end() && pages.start() < excluded.end());
-    if shares_excluded_page {
-        return Err(SkippedWindow::SharesExcludedPage);
-    }
-
-    if !is_window_admissible(dt, pages) {
-        return Err(SkippedWindow::Inadmissible);
-    }
-
-    Ok(pages)
-}
-
-fn page_span(window: AddressSpace, page_size: NonZeroUsize) -> Option<AddressSpace> {
+/// Расширяет окно `window` до целых страниц `page_size`: базу выравнивает вниз, конец
+/// округляет вверх. Возвращает `None`, если округлённый конец выходит за разрядность `usize`.
+pub fn page_span(window: AddressSpace, page_size: NonZeroUsize) -> Option<AddressSpace> {
     let start = window.offset - window.offset % page_size;
     let end = window
         .offset

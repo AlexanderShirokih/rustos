@@ -41,6 +41,7 @@ mod application;
 mod async_component;
 mod async_component_protocol;
 mod bench;
+mod boot_fdt;
 mod c_selftest;
 mod child_steps_protocol;
 mod clock;

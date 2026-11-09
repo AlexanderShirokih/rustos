@@ -1,4 +1,4 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 
 use drivers_common::{
@@ -6,7 +6,6 @@ use drivers_common::{
     services::{interrupts::IrqLineSpan, mmio::MmioService},
 };
 use memory::{
-    MemoryRegion,
     frame_allocator::{FrameAllocator, FrameCount},
     memory_mapper::{AddressSpaceFactory, MemoryMapper},
     page_round_up,
@@ -15,7 +14,7 @@ use memory::{
 };
 use spin::Mutex;
 
-use crate::{services::mmio::MmioServiceImpl, syscall_bridge};
+use crate::{device_memory::DeviceMemoryRule, services::mmio::MmioServiceImpl, syscall_bridge};
 
 /// Образ userland из initrd. База приходит от загрузчика и на страницу не выровнена.
 #[derive(Clone, Copy)]
@@ -94,7 +93,7 @@ pub struct KernelContext {
     address_space_factory: &'static (dyn AddressSpaceFactory + Send + Sync),
     frame_count: &'static (dyn FrameCount + Send + Sync),
     userland_image: Option<UserlandImage>,
-    device_regions: Vec<Arc<MemoryRegion>>,
+    device_memory: &'static dyn DeviceMemoryRule,
     dtb: BootDtb,
 }
 
@@ -105,7 +104,7 @@ impl KernelContext {
         frames: PhysicalFrames,
         mmio_arena: KmmioArena,
         userland_image: Option<UserlandImage>,
-        device_regions: Vec<Arc<MemoryRegion>>,
+        device_memory: &'static dyn DeviceMemoryRule,
         dtb: BootDtb,
     ) -> KernelContext {
         // Публикуем глобальные слоты для модулей без KernelContext.
@@ -126,7 +125,7 @@ impl KernelContext {
             address_space_factory,
             frame_count: frames.count,
             userland_image,
-            device_regions,
+            device_memory,
             dtb,
         }
     }
@@ -150,10 +149,10 @@ impl KernelContext {
         self.userland_image
     }
 
-    /// Device-MMIO регионы из FDT (kernel-owned исключены), вендимые
-    /// userspace-драйверам по индексу через bootstrap-протокол.
-    pub fn device_regions(&self) -> Vec<Arc<MemoryRegion>> {
-        self.device_regions.clone()
+    /// Правило допуска диапазона, по которому ядро выдаёт регионы устройств держателю
+    /// `Hardware`.
+    pub fn device_memory(&self) -> &'static dyn DeviceMemoryRule {
+        self.device_memory
     }
 
     /// Полоса линий прерываний, которую контроллер платформы отдаёт наружу.

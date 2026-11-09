@@ -13,7 +13,6 @@
 extern crate std;
 
 mod bootstrap_session;
-mod device_window;
 mod features_session;
 mod hardware_session;
 mod image_session;
@@ -21,9 +20,8 @@ mod log;
 mod system_info_session;
 
 pub use bootstrap_session::bootstrap;
-pub use device_window::{ContainingWindow, DeviceWindow};
 pub use features_session::{FEATURE_MAX_BYTES, FeaturesError, features};
-pub use hardware_session::{BootFdt, hardware};
+pub use hardware_session::{BootFdt, DEVICE_RANGE_CLOSED, DEVICE_RANGE_INVALID, hardware};
 pub use image_session::{ImageError, image};
 pub use log::log_message_max;
 pub use system_info_session::{SystemSnapshot, system_info};

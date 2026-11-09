@@ -5,18 +5,19 @@
 
 extern crate alloc;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 use capability::{Capability, CapabilityTarget, Rights, SIGNALED, install_handle, signal_wait_one};
 use drivers_common::services::interrupts::IrqLineSpan;
 use klog::{info, warn};
-use memory::{MemoryRegion, frame_allocator::FrameCount};
+use memory::frame_allocator::FrameCount;
 use scheduler::{ArchContext, Bootstrapped, Priority, Scheduler, SchedulerServiceExt, SpawnConfig};
 
 use crate::{
     bootstrap::{
         SERVER_STACK_PAGES, SystemSources, drain_bootstrap_port, run_bootstrap, spawn_process,
     },
+    device_memory::DeviceMemoryRule,
     kernel_context::{BootDtb, KernelContext, UserlandImage},
     power,
     scheduler_bootstrap::KernelTimerSource,
@@ -42,7 +43,7 @@ where
 
     let image = kernel.userland_image();
     let dtb = kernel.dtb();
-    let device_regions = kernel.device_regions();
+    let device_memory = kernel.device_memory();
     let irq_lines = kernel.assignable_irq_lines();
     let frames = kernel.frame_count();
     let user_va_end = A::USER_VA_END;
@@ -55,7 +56,7 @@ where
                     launcher.as_ref(),
                     image,
                     dtb,
-                    device_regions,
+                    device_memory,
                     irq_lines,
                     frames,
                     user_va_end,
@@ -69,7 +70,7 @@ fn start_bootstrap_chain(
     launcher: &dyn UserProcessLauncher,
     image: Option<UserlandImage>,
     dtb: BootDtb,
-    device_regions: Vec<Arc<MemoryRegion>>,
+    device_memory: &'static dyn DeviceMemoryRule,
     irq_lines: Option<IrqLineSpan>,
     frames: &'static (dyn FrameCount + Send + Sync),
     user_va_end: usize,
@@ -78,7 +79,7 @@ fn start_bootstrap_chain(
         launcher,
         image,
         dtb,
-        device_regions,
+        device_memory,
         irq_lines,
         frames,
         user_va_end,
@@ -91,7 +92,7 @@ fn bootstrap_chain(
     launcher: &dyn UserProcessLauncher,
     image: Option<UserlandImage>,
     dtb: BootDtb,
-    device_regions: Vec<Arc<MemoryRegion>>,
+    device_memory: &'static dyn DeviceMemoryRule,
     irq_lines: Option<IrqLineSpan>,
     frames: &'static (dyn FrameCount + Send + Sync),
     user_va_end: usize,
@@ -107,7 +108,7 @@ fn bootstrap_chain(
         launcher,
         image,
         dtb,
-        device_regions,
+        device_memory,
         irq_lines,
         SystemSources {
             scheduler: scheduler.clone(),

@@ -38,7 +38,8 @@ pub enum ResolveError {
     DeviceNotFound,
     /// Устройство описано без линий прерываний.
     NoInterrupts,
-    /// Устройство описано без MMIO-окон.
+    /// Устройство описано без MMIO-окон либо не даёт окон по
+    /// [`gives_windows`](fdt::devicetreeext::gives_windows).
     NoMmio,
     /// У устройства нет ресурса с таким номером.
     ResourceOutOfRange,
