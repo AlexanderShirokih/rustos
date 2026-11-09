@@ -139,8 +139,8 @@ pub fn load_program<'a, E: ProgramView<'a>, K: ObjectKind>(
         segment_count,
         segments_va: segment_abi.as_ptr() as u64,
         entry_va: program.entry_va(),
-        user_vm_base: window.start,
-        user_vm_size: window.end - window.start,
+        user_vm_base: window.start().get(),
+        user_vm_size: window.size().get(),
     };
 
     let pending = PendingProcess::new(Process::create(name)?);

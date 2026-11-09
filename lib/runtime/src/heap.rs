@@ -16,10 +16,12 @@
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
+    num::NonZeroU64,
     sync::atomic::{AtomicBool, Ordering, compiler_fence},
 };
 
-use syscall::{PAGE_SIZE, UserMemFlags};
+use io::MemoryRange;
+use syscall::{PAGE_SIZE, PageAlignedU64, UserMemFlags};
 
 use crate::{
     svc::{memory_allocate, memory_free},
@@ -207,7 +209,7 @@ pub unsafe fn alloc(size: usize, align: usize) -> *mut u8 {
 /// `block` выдан [`alloc()`] с этими `size` и `align` и ещё не освобождался.
 pub unsafe fn dealloc(block: *mut u8, size: usize, align: usize) {
     let Some(class) = class_of(size, align) else {
-        let _ = memory_free(block as usize as u64, page_aligned(size) as u64);
+        let _ = large_pages(block, size).map(memory_free);
         return;
     };
 
@@ -344,6 +346,12 @@ fn request_bytes(bytes: usize) -> Option<*mut u8> {
     let va = memory_allocate(resource, bytes as u64, UserMemFlags::ReadWrite.raw());
     let address = usize::try_from(va).ok().filter(|value| *value != 0)?;
     Some(address as *mut u8)
+}
+
+fn large_pages(block: *mut u8, size: usize) -> Option<MemoryRange<PageAlignedU64>> {
+    let bytes = MemoryRange::new(block as usize as u64, NonZeroU64::new(size as u64)?)?;
+
+    MemoryRange::enclosing(&bytes)
 }
 
 // SAFETY: `block` - свободный блок класса: не меньше `MIN_CLASS` и выровнен по классу, а класс

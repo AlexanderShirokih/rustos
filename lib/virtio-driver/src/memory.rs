@@ -20,7 +20,7 @@ impl DmaRegion {
             .checked_next_multiple_of(PAGE_SIZE as u64)
             .ok_or(kernel_objects::Error::OutOfBounds)?;
         let region = Resource::self_resource()?.create_contiguous(size, MemoryAccess::RW)?;
-        let address = region.inspect()?.base;
+        let address = region.inspect()?.range.start();
         let mapping = Mapping::new(region, size, UserMemFlags::ReadWrite)?;
         Ok(Self { mapping, address })
     }

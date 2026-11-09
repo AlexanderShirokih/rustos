@@ -45,7 +45,7 @@ pub use ipc_buffer::{
 };
 pub use irq::IrqTrigger;
 pub use kind::{ObjectKind, WaitableKind};
-pub use memory::{MemoryAccess, PAGE_SIZE, USER_VA_END};
+pub use memory::{MemoryAccess, PAGE_SIZE, PageAlignedU64, USER_VA_END};
 pub use priority::Priority;
 pub use process_name::ProcessName;
 pub use profile::{InvalidMemoryProfile, MemoryProfile};

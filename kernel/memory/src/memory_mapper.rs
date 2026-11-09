@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
 use core::fmt::{Display, Formatter};
 
+use io::MemoryRange;
+
 use crate::{
     MemFlags,
     physical_address::{PageAlignedAddress, PhysicalAddress},
@@ -77,8 +79,6 @@ pub enum MemoryUnmappingError {
     NotMapped,
     /// Запрошен частичный unmap внутри block-mapping. Split не поддерживается.
     UnsupportedBlockMapping,
-    /// Размер диапазона не кратен 4 КБ.
-    MisalignedRange,
 }
 
 impl Display for MemoryUnmappingError {
@@ -88,7 +88,6 @@ impl Display for MemoryUnmappingError {
             MemoryUnmappingError::UnsupportedBlockMapping => {
                 f.write_str("Partial block mapping cannot be unmapped without split")
             }
-            MemoryUnmappingError::MisalignedRange => f.write_str("Range size is not 4K aligned"),
         }
     }
 }
@@ -119,8 +118,6 @@ pub enum MemoryRemappingError {
     NotMapped,
     /// На пути встретился block-mapping (1G/2M). Split не поддерживается.
     UnsupportedBlockMapping,
-    /// Размер диапазона не кратен 4 КБ.
-    MisalignedRange,
 }
 
 impl Display for MemoryRemappingError {
@@ -130,7 +127,6 @@ impl Display for MemoryRemappingError {
             MemoryRemappingError::UnsupportedBlockMapping => {
                 f.write_str("Block mapping (1G/2M) cannot be remapped without split")
             }
-            MemoryRemappingError::MisalignedRange => f.write_str("Range size is not 4K aligned"),
         }
     }
 }
@@ -138,20 +134,16 @@ impl Display for MemoryRemappingError {
 /// Трейт маппера памяти для операций виртуальной памяти. Методы принимают `&self`.
 /// Реализация отвечает за синхронизацию доступа к таблицам трансляции.
 pub trait MemoryMapper {
-    /// Маппит `page_count` свежевыделенных 4К-фреймов на VA-диапазон
-    /// `[va, va + page_count * 4K)` со флагами `flags`.
+    /// Маппит свежевыделенные 4К-фреймы на каждую страницу `range` со флагами `flags`.
     ///
     /// Mapper аллоцирует фреймы из своего frame-аллокатора и владеет ими. При
     /// дропе AS все выделенные здесь фреймы возвращаются обратно. Перевыделение
     /// (повторный `map` на ту же VA) запрещено - возвращается
     /// [`MemoryMappingError::AlreadyMapped`].
     ///
-    /// `init` копируется в начало региона - байт `i` оказывается в `va + i`.
-    /// Хвост `[init.len(), page_count * 4K)` остаётся занулённым (страницы
-    /// свежие). `init` длиннее `page_count * 4K` отвергается как
-    /// [`MemoryMappingError::InitExceedsMapping`] до первого маппинга.
-    /// Непредставимый в `usize` размер или конец диапазона возвращает
-    /// [`MemoryMappingError::VirtualMappingError`].
+    /// `init` копируется в начало региона - байт `i` оказывается в `range.start() + i`.
+    /// Хвост за `init` остаётся занулённым (страницы свежие). `init` длиннее `range`
+    /// отвергается как [`MemoryMappingError::InitExceedsMapping`] до первого маппинга.
     ///
     /// **Атомарность leaf-страниц.** При ошибке посередине цикла уже
     /// замапленные leaf-страницы откатываются (PTE обнуляются, фреймы
@@ -162,25 +154,23 @@ pub trait MemoryMapper {
     /// повторному `map`.
     fn map(
         &self,
-        va: PageAlignedVirtualAddress,
-        page_count: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         init: &[u8],
         flags: MemFlags,
     ) -> Result<(), MemoryMappingError>;
 
-    /// Маппит `[source_address, source_address + size)` VA на `target_address` PA явно,
-    /// без выделения фрейма. `target_address` остаётся в собственности вызывающего -
-    /// `unmap` PA не освобождает, в отличие от [`Self::map`]. Отказывает
-    /// [`MemoryMappingError::AlreadyMapped`], если `source_address` уже замаплен.
+    /// Маппит `source` VA на PA от `target_address` явно, без выделения фрейма.
+    /// `target_address` остаётся в собственности вызывающего - `unmap` PA не освобождает,
+    /// в отличие от [`Self::map`]. Отказывает [`MemoryMappingError::AlreadyMapped`], если
+    /// `source` уже замаплен.
     fn map_exact(
         &self,
-        source_address: PageAlignedVirtualAddress,
+        source: MemoryRange<PageAlignedVirtualAddress>,
         target_address: PageAlignedAddress,
-        size: usize,
         mem_flags: MemFlags,
     ) -> Result<(), MemoryMappingError>;
 
-    /// Снимает маппинг в диапазоне `[address, address + size)`.
+    /// Снимает маппинг страниц `range`.
     ///
     /// **Lifecycle PA**: фрейм возвращается в `FrameAllocator` этого mapper
     /// тогда и только тогда, когда он был выделен через [`Self::map`]. Весь
@@ -190,29 +180,25 @@ pub trait MemoryMapper {
     /// фреймами на стороне caller (`MemoryRegion::Virtual`), возвращают свои
     /// фреймы при `Drop` региона.
     ///
-    /// `size` должен быть кратен размеру страницы. Диапазон может покрывать
-    /// 4К leaf-страницы и whole block leaf-маппинги. Частичный unmap внутри
-    /// block leaf возвращает [`MemoryUnmappingError::UnsupportedBlockMapping`].
+    /// Диапазон может покрывать 4К leaf-страницы и whole block leaf-маппинги. Частичный
+    /// unmap внутри block leaf возвращает [`MemoryUnmappingError::UnsupportedBlockMapping`].
     /// При первой незамапленной странице - [`MemoryUnmappingError::NotMapped`].
     /// Уже снятые с маппинга страницы при этом **не** возвращаются.
     fn unmap(
         &self,
-        address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), MemoryUnmappingError>;
 
     /// Меняет флаги уже замапленного 4К-диапазона на `new_flags` без перевыделения фреймов.
     ///
-    /// `size` должен быть кратен размеру страницы (4 КБ). Диапазон должен быть полностью
-    /// замаплен 4К-страницами. На L1/L2 block-mappings возвращается
+    /// Диапазон должен быть полностью замаплен 4К-страницами. На L1/L2 block-mappings возвращается
     /// [`MemoryRemappingError::UnsupportedBlockMapping`].
     ///
     /// При ошибке посередине диапазона уже применённые обновления не откатываются -
     /// вызывающий должен передавать диапазоны, в корректности которых уверен.
     fn remap(
         &self,
-        start_address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         new_flags: MemFlags,
     ) -> Result<(), MemoryRemappingError>;
 

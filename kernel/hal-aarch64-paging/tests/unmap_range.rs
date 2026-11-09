@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{allocate_buffer, make_mapper};
+use common::{allocate_buffer, make_mapper, va_range};
 use hal_aarch64_paging::{
     level::{L1, L2, L3, Level},
     mapper::{TableVisitor, UnmapError, free_all, unmap_range},
@@ -56,8 +56,7 @@ fn unmap_range_releases_4k_leaf_and_intermediate_tables() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            virt.as_usize(),
-            1usize << L3::SHIFT,
+            va_range(virt.as_usize(), 1usize << L3::SHIFT),
             &mut visitor,
         )
         .expect("unmap_range");
@@ -87,8 +86,7 @@ fn unmap_range_whole_l2_block() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            0x4000_0000,
-            1usize << L2::SHIFT,
+            va_range(0x4000_0000, 1usize << L2::SHIFT),
             &mut visitor,
         )
         .expect("unmap whole 2M block");
@@ -120,8 +118,7 @@ fn unmap_range_partial_inside_block_rejected() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            inside,
-            1usize << L3::SHIFT,
+            va_range(inside, 1usize << L3::SHIFT),
             &mut visitor,
         )
         .expect_err("partial unmap inside L2 block must reject")
@@ -142,8 +139,7 @@ fn unmap_range_unmapped_returns_not_mapped() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            0x4000_0000,
-            1usize << L3::SHIFT,
+            va_range(0x4000_0000, 1usize << L3::SHIFT),
             &mut visitor,
         )
         .expect_err("unmap of unmapped VA must fail")
@@ -213,8 +209,7 @@ fn unmap_range_higher_half_va() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            kernel_va_raw,
-            1usize << L3::SHIFT,
+            va_range(kernel_va_raw, 1usize << L3::SHIFT),
             &mut visitor,
         )
         .expect("unmap higher-half");
@@ -224,37 +219,4 @@ fn unmap_range_higher_half_va() {
     assert_eq!(visitor.leaves[0].0.as_usize(), kernel_va_raw);
     assert_eq!(visitor.leaves[0].1, L3::SHIFT);
     assert_eq!(visitor.tables.len(), 3);
-}
-
-/// Регресс на overflow: 1G block-leaf на последнем 1G канонического AS, где
-/// exclusive `entry_va + entry_size` заворачивал usize в 0.
-#[test]
-fn unmap_range_last_1g_block() {
-    let buf = allocate_buffer(8);
-    let (mut mapper, _) = make_mapper(buf);
-    let last_1g_va: usize = 0xFFFF_FFFF_C000_0000;
-    let virt =
-        memory::virtual_address::AlignedVirtualAddress::<{ L1::SHIFT }>::from_usize(last_1g_va)
-            .unwrap();
-    let phys = AlignedPhysicalAddress::<{ L1::SHIFT }>::from_usize(0x4000_0000).unwrap();
-    mapper
-        .map_page(virt, phys, user_rw())
-        .expect("map last 1G block");
-
-    let mut visitor = Counter::default();
-    // SAFETY: mapper эксклюзивен в тесте.
-    unsafe {
-        unmap_range(
-            mapper.root_ptr(),
-            mapper.alloc(),
-            last_1g_va,
-            1usize << L1::SHIFT,
-            &mut visitor,
-        )
-        .expect("unmap last 1G block");
-    }
-    assert_eq!(visitor.leaves.len(), 1);
-    assert_eq!(visitor.leaves[0].1, L1::SHIFT);
-    assert_eq!(visitor.leaves[0].0.as_usize(), last_1g_va);
-    assert_eq!(visitor.tables.len(), 1);
 }

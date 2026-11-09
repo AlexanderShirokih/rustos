@@ -37,6 +37,6 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Failed> {
     let region = MemoryRegion::from(window.region)
         .inspect()
         .map_err(|_| Failed)?;
-    log_fmt(format_args!("line and region {:#x}", region.base));
+    log_fmt(format_args!("line and region {:#x}", region.range.start()));
     Err(Failed)
 }

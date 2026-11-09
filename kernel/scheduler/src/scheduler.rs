@@ -18,7 +18,7 @@ use memory::{
     range_allocator::AllocateError,
     user_vm_allocator::{UserVmAllocator, UserVmEntry},
     user_vm_context::UserVmContext,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    virtual_address::VirtualAddress,
 };
 use syscall::{MAX_PROCESS_NAME_LEN, ProcessName};
 
@@ -1363,7 +1363,7 @@ where
     pub(super) fn current_ipc_parts(&self) -> Option<IpcContextParts> {
         let current_id = self.current_cpu()?.current();
         let thread = self.threads.get(current_id)?;
-        let ipc_buffer_va = thread.ipc_buffer_va()?.as_virtual();
+        let ipc_buffer_va = thread.ipc_buffer()?.start().as_virtual();
         let process = self.processes.get(thread.process())?;
         Some(IpcContextParts {
             address_space: process.address_space().clone(),
@@ -1582,17 +1582,16 @@ where
             .zero(user_vm.mapper());
         let region = Arc::new(region);
 
-        let base = user_vm.install_range(
-            PAGE_SIZE,
+        let range = user_vm.install_range(
             |alloc| {
                 alloc
                     .allocate(PAGE_SIZE, UserVmEntry::IpcBuffer(region.clone()))
-                    .map(|allocated| allocated.base())
+                    .map(|allocated| allocated.range())
                     .map_err(ipc_buffer_allocate_err)
             },
-            |mapper, base| {
+            |mapper, range| {
                 region
-                    .install(mapper, base, MemFlags::user_rw())
+                    .install(mapper, range.start(), MemFlags::user_rw())
                     .map_err(|_| SpawnError::IpcBufferAllocationFailed)
             },
         )?;
@@ -1600,10 +1599,10 @@ where
         let Some(thread) = self.threads.get_mut(thread_id) else {
             // Буфер без потока занимал бы VA и кадр до сноса адресного пространства.
             debug_assert!(false, "ipc-buffer target thread must exist");
-            user_vm.unmap_ipc_buffer(base, PAGE_SIZE);
+            user_vm.unmap_ipc_buffer(range);
             return Err(SpawnError::IpcBufferAllocationFailed);
         };
-        thread.set_ipc_buffer(base);
+        thread.set_ipc_buffer(range);
 
         Ok(())
     }
@@ -1614,12 +1613,12 @@ where
         let Some(thread) = self.threads.get(thread_id) else {
             return;
         };
-        let Some(base) = thread.ipc_buffer_va() else {
+        let Some(buffer) = thread.ipc_buffer() else {
             return;
         };
 
         if let Ok(Some(user_vm)) = self.process_user_vm(thread.process()) {
-            user_vm.unmap_ipc_buffer(base, PAGE_SIZE);
+            user_vm.unmap_ipc_buffer(buffer);
         }
         if let Some(thread) = self.threads.get_mut(thread_id) {
             let _ = thread.take_ipc_buffer();
@@ -1752,7 +1751,13 @@ where
 
     pub(super) fn current_ipc_buffer_va(&self) -> Option<VirtualAddress> {
         let current_id = self.current_cpu()?.current();
-        Some(self.threads.get(current_id)?.ipc_buffer_va()?.as_virtual())
+        Some(
+            self.threads
+                .get(current_id)?
+                .ipc_buffer()?
+                .start()
+                .as_virtual(),
+        )
     }
 
     pub(crate) fn enqueue_user_thread_ready(&mut self, thread_id: ThreadId) {
@@ -1805,26 +1810,18 @@ where
             .ok_or(LoadImageError::NoUserAddressSpace)?;
         let mapper: &(dyn memory::memory_mapper::MemoryMapper + Send + Sync) = &*mapper_arc;
 
-        // Overflow до маппинга: set_user_vm идёт последним, частичное состояние недопустимо.
-        let user_vm_end_usize = install
-            .user_vm_base
-            .as_usize()
-            .checked_add(install.user_vm_size)
-            .ok_or(LoadImageError::UserVmRangeOverflow)?;
-
-        let mut installed: Vec<(PageAlignedVirtualAddress, usize)> =
-            Vec::with_capacity(install.segments.len());
+        let mut installed = Vec::with_capacity(install.segments.len());
         for seg in &install.segments {
-            if let Err(e) = seg.region.install(mapper, seg.va_base, seg.flags) {
-                for (va, size) in installed.iter().rev() {
-                    let _ = mapper.unmap(*va, *size);
+            if let Err(e) = seg.region.install(mapper, seg.range.start(), seg.flags) {
+                for range in installed.iter().rev() {
+                    let _ = mapper.unmap(*range);
                 }
                 return Err(LoadImageError::MappingFailed(e));
             }
-            installed.push((seg.va_base, seg.mapped_size));
+            installed.push(seg.range);
         }
 
-        let vm = UserVmAllocator::new(install.user_vm_base, VirtualAddress::new(user_vm_end_usize));
+        let vm = UserVmAllocator::new(install.user_vm);
         process
             .set_user_vm(vm)
             .map_err(|_| LoadImageError::WrongState)?;

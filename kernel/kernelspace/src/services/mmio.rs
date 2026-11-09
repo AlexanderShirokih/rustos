@@ -1,17 +1,16 @@
 use alloc::{boxed::Box, format, sync::Arc};
 use core::num::NonZeroUsize;
 
-use drivers_common::services::mmio::{
-    CleanupCallback, MmioAddress, MmioBound, MmioMapError, MmioService,
-};
+use drivers_common::services::mmio::{CleanupCallback, MmioBound, MmioMapError, MmioService};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
 use memory::{
-    AccessMask, MemFlags, MemoryRegion, PAGE_SIZE,
+    AccessMask, MemFlags, MemoryRegion,
     mem_flags::{AccessMode, CachedPermission, Executable, Owners, UncachedPermission},
     memory_mapper::MemoryMapper,
-    physical_address::PageAlignedAddress,
+    physical_address::{PageAlignedAddress, PhysicalAddress},
     range_allocator::RangeAllocator,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    virtual_address::PageAlignedVirtualAddress,
 };
 
 pub(crate) type KernelMmioVaAllocator = MutexCell<RangeAllocator<()>>;
@@ -24,13 +23,11 @@ pub(crate) struct MmioServiceImpl {
 impl MmioServiceImpl {
     pub(crate) fn new(
         memory_mapper: &'static (dyn MemoryMapper + Send + Sync),
-        arena_base: PageAlignedVirtualAddress,
-        arena_size: NonZeroUsize,
+        arena: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Self {
-        let arena_end = VirtualAddress::new(arena_base.as_usize().saturating_add(arena_size.get()));
         Self {
             memory_mapper,
-            va_allocator: Arc::new(MutexCell::new(RangeAllocator::new(arena_base, arena_end))),
+            va_allocator: Arc::new(MutexCell::new(RangeAllocator::new(arena))),
         }
     }
 
@@ -42,81 +39,72 @@ impl MmioServiceImpl {
         &self,
         region: &MemoryRegion,
     ) -> Result<PageAlignedVirtualAddress, MmioMapError> {
-        let size = region.size_bytes();
-        let address = self.allocate_va(size)?;
+        let range = self.allocate_va(region.size_bytes())?;
         let flags = MemFlags::Cached(Owners::kernel(CachedPermission {
             access: AccessMode::Writable,
             executable: Executable::NotAllowed,
         }));
 
-        if let Err(err) = region.install(self.memory_mapper, address, flags) {
-            self.free_va(address, size);
+        if let Err(err) = region.install(self.memory_mapper, range.start(), flags) {
+            self.free_va(range);
             return Err(MmioMapError(format!("Mapping error: {err}")));
         }
 
-        Ok(address)
+        Ok(range.start())
     }
 
-    fn allocate_va(&self, size: NonZeroUsize) -> Result<PageAlignedVirtualAddress, MmioMapError> {
+    fn allocate_va(
+        &self,
+        size: NonZeroUsize,
+    ) -> Result<MemoryRange<PageAlignedVirtualAddress>, MmioMapError> {
         self.va_allocator
             .with_lock(|alloc| alloc.allocate(size, ()))
-            .map(|range| range.base())
+            .map(|range| range.range())
             .map_err(|err| MmioMapError(format!("VA arena: {err}")))
     }
 
-    fn free_va(&self, address: PageAlignedVirtualAddress, size: NonZeroUsize) {
-        let _ = self
-            .va_allocator
-            .with_lock(|alloc| alloc.free(address, size));
+    fn free_va(&self, range: MemoryRange<PageAlignedVirtualAddress>) {
+        let _ = self.va_allocator.with_lock(|alloc| alloc.free(range));
     }
 }
 
 impl MmioService for MmioServiceImpl {
     fn map_mmio(
         &self,
-        address: MmioAddress,
+        address: MemoryRange<PhysicalAddress>,
         permissions: Owners<UncachedPermission>,
     ) -> Result<MmioBound, MmioMapError> {
-        let target_address = PageAlignedAddress::from_usize(address.base())
+        // Смещения регистров отсчитываются от базы окна, а отображение начинается с границы
+        // страницы.
+        PageAlignedAddress::new(address.start())
             .ok_or_else(|| MmioMapError("Mmio address is not aligned to 4K boundary".into()))?;
-        let raw_size = NonZeroUsize::new(address.size())
-            .ok_or_else(|| MmioMapError("Mmio region size must be non-zero".into()))?;
-
-        // `pages * PAGE_SIZE` может переполниться при близком к usize::MAX
-        // размере региона - тогда округление вверх некорректно; отвергаем.
-        let pages = raw_size.get().div_ceil(PAGE_SIZE.get());
-        let size = NonZeroUsize::new(pages)
-            .and_then(|pages| pages.checked_mul(PAGE_SIZE))
-            .ok_or_else(|| MmioMapError("Mmio region size overflows when rounded up".into()))?;
-
-        let source_address = self.allocate_va(size)?;
+        let target = MemoryRange::<PageAlignedAddress>::enclosing(&address)
+            .ok_or_else(|| MmioMapError("Mmio region end overflows the address space".into()))?;
+        let source = self.allocate_va(target.size())?;
 
         let region = Arc::new(MemoryRegion::create_physical_device(
-            target_address,
-            size,
+            target,
             access_mask_for_device(permissions),
         ));
 
         if let Err(err) = region.install(
             self.memory_mapper,
-            source_address,
+            source.start(),
             MemFlags::Device(permissions),
         ) {
-            self.free_va(source_address, size);
+            self.free_va(source);
             return Err(MmioMapError(format!("Mapping error: {err}")));
         }
 
         let mapper = self.memory_mapper;
-        let region_for_cleanup = region.clone();
         let va_allocator = self.va_allocator.clone();
-        let cleanup: Box<CleanupCallback> = Box::new(
-            move |virtual_address: PageAlignedVirtualAddress, _size: usize| {
-                let _ = region_for_cleanup.uninstall(mapper, virtual_address);
-                let _ = va_allocator.with_lock(|alloc| alloc.free(virtual_address, size));
-            },
-        );
+        let cleanup: Box<CleanupCallback> =
+            Box::new(move |mapping: MemoryRange<PageAlignedVirtualAddress>| {
+                let _ = region.uninstall(mapper, mapping.start());
+                let _ = va_allocator.with_lock(|alloc| alloc.free(mapping));
+            });
 
-        Ok(MmioBound::new(address, source_address, cleanup))
+        Ok(MmioBound::new(address, source, cleanup))
     }
 }
 
@@ -132,19 +120,30 @@ fn access_mask_for_device(permissions: Owners<UncachedPermission>) -> AccessMask
 mod tests {
     extern crate std;
 
-    use memory::testing::{Call, MapExactCall, PageMapper, UnmapCall};
+    use memory::{
+        PAGE_SIZE,
+        testing::{Call, MapExactCall, PageMapper, UnmapCall},
+    };
 
     use super::*;
 
     const ARENA_BASE: usize = 0xffff_fffc_0000_0000;
     const ARENA_SIZE: usize = 0x1_0000_0000;
 
-    fn make_service(mapper: &'static PageMapper) -> MmioServiceImpl {
-        MmioServiceImpl::new(
-            mapper,
+    fn arena() -> MemoryRange<PageAlignedVirtualAddress> {
+        MemoryRange::new(
             PageAlignedVirtualAddress::from_usize(ARENA_BASE).unwrap(),
             NonZeroUsize::new(ARENA_SIZE).unwrap(),
         )
+        .unwrap()
+    }
+
+    fn window(base: usize, size: usize) -> MemoryRange<PhysicalAddress> {
+        MemoryRange::new(PhysicalAddress::new(base), NonZeroUsize::new(size).unwrap()).unwrap()
+    }
+
+    fn make_service(mapper: &'static PageMapper) -> MmioServiceImpl {
+        MmioServiceImpl::new(mapper, arena())
     }
 
     #[test]
@@ -152,7 +151,7 @@ mod tests {
         let mapper = Box::leak(Box::new(PageMapper::new()));
         let service = make_service(mapper);
 
-        let address = MmioAddress::new(0x0c17_0000, 0x1000).unwrap();
+        let address = window(0x0c17_0000, 0x1000);
         let bound = service
             .map_mmio(
                 address,
@@ -200,7 +199,7 @@ mod tests {
         let mapper = Box::leak(Box::new(PageMapper::new()));
         let service = make_service(mapper);
 
-        let address = MmioAddress::new(0x0c16_f000, 0x200).unwrap();
+        let address = window(0x0c16_f000, 0x200);
         let bound = service
             .map_mmio(
                 address,
@@ -228,7 +227,7 @@ mod tests {
         let mapper = Box::leak(Box::new(PageMapper::new()));
         let service = make_service(mapper);
 
-        let address = MmioAddress::new(0x0c17_0000, 0x1000).unwrap();
+        let address = window(0x0c17_0000, 0x1000);
         let first = service
             .map_mmio(
                 address,
@@ -264,13 +263,9 @@ mod tests {
     fn map_mmio_rolls_back_va_when_install_fails() {
         let mapper = Box::leak(Box::new(PageMapper::new()));
         mapper.fail_map_exact_after(0);
-        let service = MmioServiceImpl::new(
-            mapper,
-            PageAlignedVirtualAddress::from_usize(ARENA_BASE).unwrap(),
-            NonZeroUsize::new(ARENA_SIZE).unwrap(),
-        );
+        let service = MmioServiceImpl::new(mapper, arena());
 
-        let address = MmioAddress::new(0x0c17_0000, 0x1000).unwrap();
+        let address = window(0x0c17_0000, 0x1000);
         let perms = Owners::<UncachedPermission>::kernel(UncachedPermission::writable());
 
         let Err(err) = service.map_mmio(address, perms) else {
@@ -286,8 +281,11 @@ mod tests {
         let remaining = service.va_allocator.with_lock(|alloc| {
             alloc
                 .lookup(
-                    PageAlignedVirtualAddress::from_usize(ARENA_BASE).unwrap(),
-                    PAGE_SIZE,
+                    MemoryRange::new(
+                        PageAlignedVirtualAddress::from_usize(ARENA_BASE).unwrap(),
+                        PAGE_SIZE,
+                    )
+                    .unwrap(),
                 )
                 .map(|_| ())
         });
@@ -303,7 +301,7 @@ mod tests {
         let mapper = Box::leak(Box::new(PageMapper::new()));
         let service = make_service(mapper);
         // 0x0c17_0001 не выровнен на 4К.
-        let address = MmioAddress::new(0x0c17_0001, 0x1000).unwrap();
+        let address = window(0x0c17_0001, 0x1000);
         let Err(err) = service.map_mmio(
             address,
             Owners::<UncachedPermission>::kernel(UncachedPermission::writable()),
@@ -311,21 +309,6 @@ mod tests {
             panic!("unaligned MMIO base must be rejected");
         };
         assert!(format!("{err}").contains("not aligned"));
-        assert!(mapper.calls().is_empty());
-    }
-
-    #[test]
-    fn map_mmio_rejects_zero_size() {
-        let mapper = Box::leak(Box::new(PageMapper::new()));
-        let service = make_service(mapper);
-        let address = MmioAddress::new(0x0c17_0000, 0).unwrap();
-        let Err(err) = service.map_mmio(
-            address,
-            Owners::<UncachedPermission>::kernel(UncachedPermission::writable()),
-        ) else {
-            panic!("zero-size MMIO must be rejected");
-        };
-        assert!(format!("{err}").contains("non-zero"));
         assert!(mapper.calls().is_empty());
     }
 

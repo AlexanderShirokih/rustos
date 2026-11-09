@@ -736,7 +736,7 @@ handle объекта `IrqControl` и попадания `irq` в его диа�
 |      8 | `segments_va`   | `u64` | user-указатель на массив `[UserSegmentAbi; segment_count]` |
 |     16 | `entry_va`      | `u64` | PC первой инструкции в child AS                            |
 |     24 | `user_vm_base`  | `u64` | база `user_vm`-аллокатора (4K-выровнена)                   |
-|     32 | `user_vm_size`  | `u64` | размер `user_vm`-диапазона                                 |
+|     32 | `user_vm_size`  | `u64` | размер `user_vm`-диапазона (ненулевой, кратен 4K)          |
 
 ### Layout `UserSegmentAbi` (32 B)
 
@@ -751,7 +751,8 @@ handle объекта `IrqControl` и попадания `irq` в его диа�
 |     24 | `reserved`      | `u64` | `0`                                         |
 
 Некорректная версия ABI, нулевой/слишком большой `segment_count`,
-невыровненные адреса, несовпадающий размер региона, ненулевой `reserved`
+невыровненные адреса, диапазон с непредставимым концом, несовпадающий размер
+региона, ненулевой `reserved`
 или несовместимый `access_mask` региона возвращают `InvalidArgument` /
 `AccessDenied`.
 

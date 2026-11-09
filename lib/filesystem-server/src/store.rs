@@ -57,9 +57,9 @@ impl StoreTable {
         region: MemoryRegion,
     ) -> Result<(StoreId, u64), FileSystemError> {
         let info = region.inspect().map_err(no_space)?;
+        let size = info.range.size().get();
         if info.kind != RegionKind::Virtual
-            || info.size_bytes == 0
-            || !info.size_bytes.is_multiple_of(USERLAND_PAGE_SIZE)
+            || !size.is_multiple_of(USERLAND_PAGE_SIZE)
             || info.access.raw() & MemoryAccess::RW.raw() != MemoryAccess::RW.raw()
         {
             return Err(FileSystemError::NotSupported);
@@ -69,7 +69,6 @@ impl StoreTable {
             .duplicate(Rights::READ | Rights::WRITE | Rights::TRANSFER, None)
             .map_err(no_space)?;
         drop(probe);
-        let size = info.size_bytes;
         let id = self.insert(Store::Mutable(region))?;
         Ok((id, size))
     }
@@ -93,7 +92,7 @@ impl StoreTable {
                 .slice(window.offset, size, access_for(mode, info.access))
                 .map_err(no_space);
         }
-        if window.offset != 0 || size != info.size_bytes {
+        if window.offset != 0 || size != info.range.size().get() {
             return Err(FileSystemError::NotSupported);
         }
 

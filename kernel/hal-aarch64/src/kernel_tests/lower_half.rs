@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use io::MemoryRange;
 use kbase::{CriticalSection as _, DaifCriticalSection};
 use kernelspace::syscall_bridge;
 use memory::{MemFlags, virtual_address::PageAlignedVirtualAddress};
@@ -20,9 +21,9 @@ use crate::{
 
 type Ttbr0 = TranslationTableBaseRegister<EL1, LowerHalf>;
 
-const PAGE_SIZE: usize = memory::PAGE_SIZE.get();
-
-const PROBE_VA: usize = probe_va::LOWER_HALF_WALK.base();
+fn probe_address() -> usize {
+    probe_va::lower_half_walk().start().as_usize()
+}
 
 const PAR_FAULT: u64 = 1;
 const PAR_FST_SHIFT: u64 = 1;
@@ -62,9 +63,13 @@ fn lower_half_walks_follow_address_space_and_stay_off_after_disable() {
     let user_as = AddressSpace::new_user(factory).expect("create user AS");
     let mapper = user_as.mapper().expect("user variant has mapper");
     let frame = fa.allocate_frame().expect("RAM frame available");
-    let va = PageAlignedVirtualAddress::from_usize(PROBE_VA).expect("PROBE_VA aligned");
+    let va = PageAlignedVirtualAddress::from_usize(probe_address()).expect("probe VA aligned");
     mapper
-        .map_exact(va, frame.page_address(), PAGE_SIZE, MemFlags::user_rw())
+        .map_exact(
+            MemoryRange::new(va, memory::PAGE_SIZE).expect("probe page range"),
+            frame.page_address(),
+            MemFlags::user_rw(),
+        )
         .expect("map_exact probe page as UserRW");
 
     let handle = user_as.handle().expect("user variant has handle");
@@ -72,21 +77,21 @@ fn lower_half_walks_follow_address_space_and_stay_off_after_disable() {
     let irq_mask = DaifCriticalSection::enter();
 
     Aarch64Context::switch_address_space(Some(handle));
-    let mapped = translate_read(PROBE_VA);
+    let mapped = translate_read(probe_address());
 
     Aarch64Context::switch_address_space(None);
     TranslationLookasideBuffer::<EL1>::invalidate();
     Ttbr0::set(handle.root);
-    let after_kernel_switch = translate_read(PROBE_VA);
+    let after_kernel_switch = translate_read(probe_address());
 
     Aarch64Context::switch_address_space(None);
     Aarch64Context::switch_address_space(Some(handle));
-    let remapped = translate_read(PROBE_VA);
+    let remapped = translate_read(probe_address());
 
     // SAFETY: тест исполняется в higher half, IRQ замаскированы `irq_mask`.
     unsafe { Mmu::<EL1>::disable_lower_half() };
     Ttbr0::set(handle.root);
-    let after_disable = translate_read(PROBE_VA);
+    let after_disable = translate_read(probe_address());
 
     Aarch64Context::switch_address_space(None);
     drop(irq_mask);

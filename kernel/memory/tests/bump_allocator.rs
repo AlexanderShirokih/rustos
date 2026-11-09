@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used)]
 
-use core::alloc::Layout;
+use core::{alloc::Layout, num::NonZeroUsize};
 
+use io::MemoryRange;
 use memory::{
     aligned::Aligned,
     bump_allocator::{BumpAllocError, BumpAllocator},
@@ -14,15 +15,17 @@ fn aligned(addr: usize) -> PageAlignedAddress {
     PageAlignedAddress::from_usize(addr).expect("address must be page-aligned")
 }
 
+fn bump(start: usize, end: usize) -> BumpAllocator {
+    BumpAllocator::new(MemoryRange::from_bounds(aligned(start), aligned(end)).expect("range"))
+}
+
 #[test]
 fn allocate_detects_address_overflow() {
-    let align = PAGE;
-    let base = usize::MAX - (align - 1);
-    let start = aligned(base);
-    let end = start;
+    let start = aligned(usize::MAX - (2 * PAGE - 1));
+    let range = MemoryRange::new(start, NonZeroUsize::new(PAGE).expect("page"));
 
-    let mut allocator = BumpAllocator::new(start, end);
-    let layout = Layout::from_size_align(align + 1, 8).expect("layout");
+    let mut allocator = BumpAllocator::new(range.expect("last page but one"));
+    let layout = Layout::from_size_align(2 * PAGE, 8).expect("layout");
 
     let err = allocator.allocate(layout).unwrap_err();
     assert!(matches!(err, BumpAllocError::AddressOverflow));
@@ -31,7 +34,7 @@ fn allocate_detects_address_overflow() {
 #[test]
 fn allocate_happy_path_advances_offset() {
     // Регион [0x1000, 0x1000 + 4 страницы).
-    let mut allocator = BumpAllocator::new(aligned(PAGE), aligned(PAGE * 5));
+    let mut allocator = bump(PAGE, PAGE * 5);
     assert_eq!(allocator.remaining(), PAGE * 4);
 
     let layout = Layout::from_size_align(64, 8).expect("layout");
@@ -43,7 +46,7 @@ fn allocate_happy_path_advances_offset() {
     assert_eq!(ptr.as_ptr() as usize, PAGE);
     // offset продвинулся ровно на запрошенный размер.
     assert_eq!(allocator.remaining(), PAGE * 4 - 64);
-    assert_eq!(allocator.used().size(), 64);
+    assert_eq!(allocator.used().expect("used").size().get(), 64);
 
     // Следующая аллокация идёт сразу после предыдущей (с учётом выравнивания).
     let ptr2 = allocator
@@ -56,7 +59,7 @@ fn allocate_happy_path_advances_offset() {
 fn allocate_aligns_returned_pointer() {
     // Старт выровнен на страницу, но запрашиваем выравнивание 256 после
     // нечётной аллокации - указатель должен быть подогнан вверх.
-    let mut allocator = BumpAllocator::new(aligned(PAGE), aligned(PAGE * 2));
+    let mut allocator = bump(PAGE, PAGE * 2);
 
     // Сдвигаем offset на 10 байт.
     let small = Layout::from_size_align(10, 1).expect("layout");
@@ -76,7 +79,7 @@ fn allocate_aligns_returned_pointer() {
 #[test]
 fn allocate_out_of_memory_reports_required_and_available() {
     // Маленький регион: ровно одна страница.
-    let mut allocator = BumpAllocator::new(aligned(PAGE), aligned(PAGE * 2));
+    let mut allocator = bump(PAGE, PAGE * 2);
     assert_eq!(allocator.remaining(), PAGE);
 
     // Запрашиваем больше, чем есть.
@@ -100,7 +103,7 @@ fn allocate_out_of_memory_reports_required_and_available() {
 
 #[test]
 fn allocate_exact_fit_succeeds_then_exhausted() {
-    let mut allocator = BumpAllocator::new(aligned(PAGE), aligned(PAGE * 2));
+    let mut allocator = bump(PAGE, PAGE * 2);
 
     let layout = Layout::from_size_align(PAGE, 8).expect("layout");
     allocator.allocate(layout).expect("exact fit succeeds");
@@ -116,30 +119,12 @@ fn allocate_exact_fit_succeeds_then_exhausted() {
 
 #[test]
 fn used_grows_with_allocations() {
-    let mut allocator = BumpAllocator::new(aligned(PAGE), aligned(PAGE * 4));
-    assert_eq!(allocator.used().size(), 0);
+    let mut allocator = bump(PAGE, PAGE * 4);
+    assert_eq!(allocator.used(), None);
 
     let layout = Layout::from_size_align(100, 8).expect("layout");
     allocator.allocate(layout).expect("alloc");
-    assert_eq!(allocator.used().start().as_usize(), PAGE);
-    assert_eq!(allocator.used().size(), 100);
-}
-
-#[test]
-fn degenerate_range_to_below_from_collapses_to_empty() {
-    let allocator = BumpAllocator::new(aligned(PAGE * 4), aligned(PAGE));
-    assert_eq!(allocator.remaining(), 0, "degenerate range must be empty");
-}
-
-#[test]
-fn degenerate_range_rejects_allocation_without_panic() {
-    let mut allocator = BumpAllocator::new(aligned(PAGE * 4), aligned(PAGE));
-    let layout = Layout::from_size_align(1, 1).expect("layout");
-    assert!(matches!(
-        allocator.allocate(layout),
-        Err(BumpAllocError::OutOfMemory {
-            available_size: 0,
-            ..
-        })
-    ));
+    let used = allocator.used().expect("used");
+    assert_eq!(used.start().as_usize(), PAGE);
+    assert_eq!(used.size().get(), 100);
 }

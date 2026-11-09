@@ -2,7 +2,10 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::indexing_slicing, clippy::panic)]
 
-use core::{num::NonZeroU64, sync::atomic::AtomicU32};
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::atomic::AtomicU32,
+};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use capability::{
@@ -10,13 +13,12 @@ use capability::{
     StartProcessError, ThreadObject, UserImageInstall, UserStartSpec, UserThreadEntry, WaitToken,
     install_runtime,
 };
+use io::MemoryRange;
 use kbase::MutexCell;
 use memory::{
-    UserVmContext,
-    frame_allocator::FrameAllocator,
-    memory_mapper::MemoryMapper,
-    user_vm_allocator::UserVmAllocator,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    UserVmContext, frame_allocator::FrameAllocator, memory_mapper::MemoryMapper,
+    physical_address::PageAlignedAddress, user_vm_allocator::UserVmAllocator,
+    virtual_address::PageAlignedVirtualAddress,
 };
 use syscall::{UserExceptionFrame, UserExceptionHandler};
 use syscall_kernel::{
@@ -271,10 +273,27 @@ pub(crate) fn runtimes() -> &'static (Arc<TableRuntime>, Arc<StubSyscallRuntime>
 }
 
 pub(crate) fn user_vm_allocator() -> Arc<MutexCell<UserVmAllocator>> {
-    Arc::new(MutexCell::new(UserVmAllocator::new(
+    let arena = MemoryRange::from_bounds(
         PageAlignedVirtualAddress::from_usize(USER_VM_ARENA_BASE).unwrap(),
-        VirtualAddress::new(USER_VM_ARENA_END),
-    )))
+        PageAlignedVirtualAddress::from_usize(USER_VM_ARENA_END).unwrap(),
+    )
+    .unwrap();
+
+    Arc::new(MutexCell::new(UserVmAllocator::new(arena)))
+}
+
+pub(crate) fn va_range(start: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    PageAlignedVirtualAddress::from_usize(start)
+        .zip(NonZeroUsize::new(size))
+        .and_then(|(start, size)| MemoryRange::new(start, size))
+        .unwrap()
+}
+
+pub(crate) fn pa_range(start: usize, size: usize) -> MemoryRange<PageAlignedAddress> {
+    PageAlignedAddress::from_usize(start)
+        .zip(NonZeroUsize::new(size))
+        .and_then(|(start, size)| MemoryRange::new(start, size))
+        .unwrap()
 }
 
 pub(crate) fn test_lock() -> MutexGuard<'static, ()> {

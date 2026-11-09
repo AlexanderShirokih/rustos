@@ -395,6 +395,7 @@ dependencies = [
 name = "bootstrap-abi"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "log-abi",
  "syscall",
@@ -905,6 +906,7 @@ name = "device-resolver"
 version = "0.1.0"
 dependencies = [
  "fdt",
+ "io",
  "platform-abi",
  "syscall",
 ]
@@ -2607,6 +2609,7 @@ dependencies = [
 name = "ipc"
 version = "0.1.0"
 dependencies = [
+ "io",
  "syscall",
 ]
 
@@ -3881,6 +3884,7 @@ dependencies = [
  "device-resolver",
  "executor",
  "fdt",
+ "io",
  "ipc",
  "kernel-objects",
  "platform-abi",
@@ -3895,6 +3899,7 @@ name = "platform-abi"
 version = "0.1.0"
 dependencies = [
  "fdt",
+ "io",
  "ipc",
  "kernel-objects",
  "syscall",
@@ -4279,6 +4284,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "io",
  "ipc",
  "log-abi",
  "syscall",
@@ -4906,11 +4912,15 @@ dependencies = [
 [[package]]
 name = "syscall"
 version = "0.1.0"
+dependencies = [
+ "io",
+]
 
 [[package]]
 name = "syscall-user"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "syscall",
 ]
@@ -5334,6 +5344,7 @@ version = "0.1.0"
 dependencies = [
  "component-abi",
  "elf",
+ "io",
  "syscall",
 ]
 

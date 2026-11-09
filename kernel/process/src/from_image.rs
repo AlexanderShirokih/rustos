@@ -1,9 +1,11 @@
 //! Преобразование семантической модели userland в исполняемый образ ядра.
 
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 
+use io::MemoryRange;
 use memory::{
-    MemFlags, PAGE_SIZE,
+    MemFlags,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
 use userland::{
@@ -18,8 +20,8 @@ pub enum UserImageFromModelError {
     /// Семантическая модель не прошла `validate_program`. Причина хранится в связанном
     /// `UserlandValidationError`.
     Semantic(UserlandValidationError),
-    /// Размер сегмента (`mem_size`) не помещается в `usize` либо переполняет `usize`
-    /// при округлении до страницы.
+    /// Размер сегмента (`mem_size`) не помещается в `usize` либо конец сегмента,
+    /// округлённый до страницы, переполняет `usize`.
     SegmentSizeOverflow,
     /// Поле модели (`va_base`, `entry_va` или `stack_size`) не помещается в `usize`.
     FieldOverflow,
@@ -52,25 +54,10 @@ pub fn user_image_parts_from_program<'a, E: ProgramView<'a>>(
 ) -> Result<UserImageParts<'a>, UserImageFromModelError> {
     validate_program(program).map_err(UserImageFromModelError::Semantic)?;
 
-    let mut segments = Vec::new();
-    for segment in program.segments() {
-        let va_base = usize::try_from(segment.va_base())
-            .map_err(|_| UserImageFromModelError::FieldOverflow)?;
-        let va_base = PageAlignedVirtualAddress::from_usize(va_base).ok_or(
-            UserImageFromModelError::Semantic(UserlandValidationError::MisalignedSegment),
-        )?;
-        let mem_size = usize::try_from(segment.mem_size())
-            .map_err(|_| UserImageFromModelError::SegmentSizeOverflow)?;
-        let mapped_size =
-            round_up_to_frame(mem_size).ok_or(UserImageFromModelError::SegmentSizeOverflow)?;
-
-        segments.push(UserSegment {
-            va_base,
-            mapped_size,
-            init_bytes: segment.bytes(),
-            perms: permissions_to_mem_flags(segment.permissions()),
-        });
-    }
+    let segments = program
+        .segments()
+        .map(user_segment)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let entry_va =
         usize::try_from(program.entry_va()).map_err(|_| UserImageFromModelError::FieldOverflow)?;
@@ -85,6 +72,30 @@ pub fn user_image_parts_from_program<'a, E: ProgramView<'a>>(
     })
 }
 
+fn user_segment<'a>(
+    segment: impl SegmentView<'a>,
+) -> Result<UserSegment<'a>, UserImageFromModelError> {
+    let va_base =
+        usize::try_from(segment.va_base()).map_err(|_| UserImageFromModelError::FieldOverflow)?;
+    let va_base = PageAlignedVirtualAddress::from_usize(va_base).ok_or(
+        UserImageFromModelError::Semantic(UserlandValidationError::MisalignedSegment),
+    )?;
+    let mem_size = usize::try_from(segment.mem_size())
+        .map_err(|_| UserImageFromModelError::SegmentSizeOverflow)?;
+    let mem_size = NonZeroUsize::new(mem_size).ok_or(UserImageFromModelError::Semantic(
+        UserlandValidationError::ZeroSegmentMemory,
+    ))?;
+    let range = MemoryRange::new(va_base.as_virtual(), mem_size)
+        .and_then(|bytes| MemoryRange::enclosing(&bytes))
+        .ok_or(UserImageFromModelError::SegmentSizeOverflow)?;
+
+    Ok(UserSegment {
+        range,
+        init_bytes: segment.bytes(),
+        perms: permissions_to_mem_flags(segment.permissions()),
+    })
+}
+
 fn permissions_to_mem_flags(permissions: SegmentPermissions) -> MemFlags {
     match permissions {
         SegmentPermissions::ReadWrite => MemFlags::user_rw(),
@@ -93,17 +104,12 @@ fn permissions_to_mem_flags(permissions: SegmentPermissions) -> MemFlags {
     }
 }
 
-fn round_up_to_frame(value: usize) -> Option<usize> {
-    let rem = value % PAGE_SIZE;
-    if rem == 0 {
-        return Some(value);
-    }
-    value.checked_add(PAGE_SIZE.get() - rem)
-}
-
 #[cfg(test)]
 mod tests {
-    use memory::mem_flags::{AccessMode, Executable};
+    use memory::{
+        PAGE_SIZE,
+        mem_flags::{AccessMode, Executable},
+    };
     use userland::{Program, Segment, SegmentPermissions};
 
     use super::*;
@@ -154,7 +160,7 @@ mod tests {
 
         assert_eq!(image.segments[0].init_bytes, b"CODE");
         assert_eq!(image.segments[1].init_bytes, b"DATA");
-        assert_eq!(image.segments[1].mapped_size, PAGE);
+        assert_eq!(image.segments[1].range.size().get(), PAGE);
         assert_eq!(user_perms(image.segments[0].perms), (true, false, true));
         assert_eq!(user_perms(image.segments[1].perms), (true, true, false));
         assert_eq!(image.user_stack_top, VirtualAddress::new(TEST_USER_VA_END));
@@ -187,8 +193,8 @@ mod tests {
 
     #[test]
     fn reports_segment_size_overflow() {
-        // u64::MAX проходит validate_program (u64-арифметика), но переполняет
-        // usize в round_up_to_frame -> SegmentSizeOverflow без паники.
+        // u64::MAX проходит validate_program (u64-арифметика), но конец сегмента
+        // переполняет usize -> SegmentSizeOverflow без паники.
         let segments = [Segment {
             va_base: 0,
             mem_size: u64::MAX,
@@ -206,14 +212,5 @@ mod tests {
             user_image_parts_from_program(&program, TEST_USER_VA_END).map(|_| ()),
             Err(UserImageFromModelError::SegmentSizeOverflow)
         );
-    }
-
-    #[test]
-    fn round_up_to_frame_detects_overflow() {
-        assert_eq!(round_up_to_frame(usize::MAX), None);
-        assert_eq!(round_up_to_frame(0), Some(0));
-        assert_eq!(round_up_to_frame(1), Some(PAGE));
-        assert_eq!(round_up_to_frame(PAGE), Some(PAGE));
-        assert_eq!(round_up_to_frame(PAGE + 1), Some(2 * PAGE));
     }
 }

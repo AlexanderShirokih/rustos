@@ -4,7 +4,9 @@ use elf::{
     ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, EM_AARCH64, ERROR_TYPE, ET_DYN, ET_EXEC, EV_CURRENT,
     ElfError, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR,
 };
+use io::MemoryRange;
 use linux_elf::{Access, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode};
+use syscall::PageAlignedU64;
 
 const PAGE: u64 = 0x1000;
 const ENTRY: u64 = 0x40_0100;
@@ -19,6 +21,12 @@ struct Header {
     file_size: u64,
     mem_size: u64,
     align: u64,
+}
+
+fn pages(start: u64, end: u64) -> MemoryRange<PageAlignedU64> {
+    let page = |address| PageAlignedU64::new(address).expect("page boundary");
+
+    MemoryRange::from_bounds(page(start), page(end)).expect("pages")
 }
 
 fn load(flags: u32, offset: u64, va: u64, file_size: u64, mem_size: u64) -> Header {
@@ -98,19 +106,19 @@ fn static_program_lies_at_file_addresses() {
     let program = decode(&bytes).expect("decode");
 
     assert_eq!(program.placement(), Placement::Fixed);
-    assert_eq!(program.span(), 0x40_0000..0x40_5000);
+    assert_eq!(program.span(), pages(0x40_0000, 0x40_5000));
     assert_eq!(program.entry(), ENTRY);
     assert_eq!(
         program.segments().collect::<Vec<_>>(),
         [
             LoadSegment {
-                pages: 0x40_0000..0x40_2000,
+                pages: Some(pages(0x40_0000, 0x40_2000)),
                 bytes_va: 0x40_0000,
                 bytes: &bytes[..0x1234],
                 access: Access::ReadExecute,
             },
             LoadSegment {
-                pages: 0x40_2000..0x40_5000,
+                pages: Some(pages(0x40_2000, 0x40_5000)),
                 bytes_va: 0x40_2000,
                 bytes: &bytes[0x2000..0x2080],
                 access: Access::ReadWrite,
@@ -178,7 +186,7 @@ fn data_segment_starts_inside_its_first_page() {
     assert_eq!(
         program.segments().collect::<Vec<_>>(),
         [LoadSegment {
-            pages: 0x1_1000..0x1_4000,
+            pages: Some(pages(0x1_1000, 0x1_4000)),
             bytes_va: 0x1_1f40,
             bytes: &bytes[0x1f40..0x2040],
             access: Access::ReadWrite,
@@ -242,14 +250,14 @@ fn empty_segment_takes_no_pages() {
     let bytes = elf(ET_EXEC, &[text, empty, data], 0x200);
     let program = decode(&bytes).expect("empty segment shares no page");
 
-    assert_eq!(program.span(), 0x40_0000..0x40_2000);
+    assert_eq!(program.span(), pages(0x40_0000, 0x40_2000));
     assert!(
         program
             .segments()
             .nth(1)
             .expect("empty segment")
             .pages
-            .is_empty()
+            .is_none()
     );
 }
 

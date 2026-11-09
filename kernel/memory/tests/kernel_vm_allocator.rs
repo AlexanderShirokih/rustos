@@ -13,11 +13,12 @@
 
 mod common;
 
-use core::{alloc::Layout, cell::Cell, ptr::NonNull};
+use core::{alloc::Layout, cell::Cell, num::NonZeroUsize, ptr::NonNull};
 
+use io::MemoryRange;
 use memory::{
     MemFlags,
-    kernel_vm_allocator::{AllocationError, HeapAllocator, HeapArena},
+    kernel_vm_allocator::{AllocationError, HeapAllocator},
     memory_mapper::{
         AddressSpaceHandle, AddressSpaceTag, MemoryMapper, MemoryMappingError,
         MemoryRemappingError, MemoryUnmappingError, UserCopyError,
@@ -64,13 +65,12 @@ impl MockKernelMapper {
 impl MemoryMapper for MockKernelMapper {
     fn map(
         &self,
-        va: PageAlignedVirtualAddress,
-        page_count: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         init: &[u8],
         _flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
-        let bytes = page_count * PAGE_SIZE;
-        let va_usize = va.as_usize();
+        let bytes = range.size().get();
+        let va_usize = range.start().as_usize();
 
         assert_eq!(
             va_usize,
@@ -100,15 +100,15 @@ impl MemoryMapper for MockKernelMapper {
         }
 
         self.arena_top.set(self.arena_top.get() + bytes);
-        self.pages_mapped.set(self.pages_mapped.get() + page_count);
+        self.pages_mapped
+            .set(self.pages_mapped.get() + range.page_count());
         Ok(())
     }
 
     fn map_exact(
         &self,
-        _source: PageAlignedVirtualAddress,
+        _source: MemoryRange<PageAlignedVirtualAddress>,
         _target: PageAlignedAddress,
-        _size: usize,
         _flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
         unimplemented!("not used by HeapAllocator unit tests")
@@ -116,16 +116,14 @@ impl MemoryMapper for MockKernelMapper {
 
     fn unmap(
         &self,
-        _address: PageAlignedVirtualAddress,
-        _size: usize,
+        _range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), MemoryUnmappingError> {
         unimplemented!("not used by HeapAllocator unit tests")
     }
 
     fn remap(
         &self,
-        _start: PageAlignedVirtualAddress,
-        _size: usize,
+        _range: MemoryRange<PageAlignedVirtualAddress>,
         _new_flags: MemFlags,
     ) -> Result<(), MemoryRemappingError> {
         unimplemented!("not used by HeapAllocator unit tests")
@@ -163,7 +161,10 @@ fn make_heap(arena_size: usize) -> (HeapAllocator, &'static MockKernelMapper) {
 
     let arena_base = PageAlignedVirtualAddress::from_usize(aligned_base)
         .expect("page-aligned arena base from align math");
-    let heap = HeapAllocator::new(mapper_dyn, HeapArena::new(arena_base, arena_size));
+    let arena = NonZeroUsize::new(arena_size)
+        .and_then(|size| MemoryRange::new(arena_base, size))
+        .expect("arena range");
+    let heap = HeapAllocator::new(mapper_dyn, arena);
     (heap, mapper)
 }
 

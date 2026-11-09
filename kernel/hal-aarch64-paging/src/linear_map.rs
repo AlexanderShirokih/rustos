@@ -1,5 +1,6 @@
 //! Неизменяемый снимок линейной карты физической памяти ядра.
 
+use io::MemoryRange;
 use memory::{
     physical_address::PhysicalAddress,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
@@ -17,9 +18,8 @@ use crate::{
 pub const LINEAR_RANGES_MAX: usize = 128;
 
 #[derive(Clone, Copy)]
-struct PhysicalRange {
-    start: usize,
-    end: usize,
+struct LinearRange {
+    range: MemoryRange<PhysicalAddress>,
     writable: bool,
 }
 
@@ -27,46 +27,35 @@ struct PhysicalRange {
 /// ядра. Ядро обращается к физическому адресу `pa` по виртуальному адресу `pa + base`.
 pub struct LinearMap {
     base: PageAlignedVirtualAddress,
-    ranges: [PhysicalRange; LINEAR_RANGES_MAX],
+    ranges: [Option<LinearRange>; LINEAR_RANGES_MAX],
     len: usize,
 }
 
 /// Отказ [`LinearMap::capture`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinearMapError {
-    /// Окно выходит за конец адресного пространства.
-    WindowOverflow,
     /// Снимок требует больше [`LINEAR_RANGES_MAX`] диапазонов после объединения соседних
     /// диапазонов с одинаковыми правами.
     TooManyRanges,
 }
 
 impl LinearMap {
-    /// Создаёт снимок отображений `kernel` в окне `[base, base + size)`.
+    /// Создаёт снимок отображений `kernel` в окне `window`.
     /// Снимок включает кэшируемые leaf-записи, которые доступны только EL1 и отображают
-    /// физический адрес `pa` на виртуальный адрес `pa + base`.
+    /// физический адрес `pa` на виртуальный адрес `pa + window.start`.
     pub fn capture<A: TableAlloc>(
         kernel: &PageMapper<A>,
-        base: PageAlignedVirtualAddress,
-        size: usize,
+        window: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<Self, LinearMapError> {
+        let base = window.start();
         let start = base.as_usize();
-        let end = start
-            .checked_add(size)
-            .ok_or(LinearMapError::WindowOverflow)?;
+        let window_bytes = MemoryRange::from_bounds(start, window.end().as_usize());
         let mut map = Self {
             base,
-            ranges: [PhysicalRange {
-                start: 0,
-                end: 0,
-                writable: false,
-            }; LINEAR_RANGES_MAX],
+            ranges: [None; LINEAR_RANGES_MAX],
             len: 0,
         };
 
-        if size == 0 {
-            return Ok(map);
-        }
         let mut error = None;
         kernel.visit_leaves(base.as_virtual(), &mut |va, shift, raw| {
             if error.is_some() {
@@ -74,22 +63,25 @@ impl LinearMap {
             }
             let va = va.as_usize();
             let span = 1usize << shift;
-            let range_start = va.max(start);
-            let range_end = va.saturating_add(span).min(end);
-            if range_start >= range_end {
+            // Окно ниже конца адресного пространства, поэтому срезанный конец листа на
+            // пересечение не влияет.
+            let Some(part) = MemoryRange::from_bounds(va, va.saturating_add(span))
+                .zip(window_bytes)
+                .and_then(|(leaf, window)| leaf.intersection(&window))
+            else {
                 return;
-            }
+            };
+            let Some(range) = MemoryRange::from_bounds(
+                PhysicalAddress::new(part.start() - start),
+                PhysicalAddress::new(part.end() - start),
+            ) else {
+                return;
+            };
             let pa = extract_table_pa(raw).as_usize() & !(span - 1);
-            if pa + (range_start - va) == range_start - start
+            if pa + (part.start() - va) == part.start() - start
                 && let Some(writable) = kernel_access(Aarch64MemFlags::from_bits(raw))
             {
-                error = map
-                    .push(PhysicalRange {
-                        start: range_start - start,
-                        end: range_end - start,
-                        writable,
-                    })
-                    .err();
+                error = map.push(LinearRange { range, writable }).err();
             }
         });
         error.map_or(Ok(map), Err)
@@ -99,32 +91,32 @@ impl LinearMap {
     /// Если границы окна снимка выровнены по странице, разрешение действует на всю
     /// 4К-страницу, содержащую `pa`.
     pub fn alias(&self, pa: PhysicalAddress, access: UserAccess) -> Option<VirtualAddress> {
-        let pa = pa.as_usize();
         let ranges = self.ranges.get(..self.len)?;
-        let range = ranges.get(ranges.partition_point(|range| range.end <= pa))?;
-        let permitted = range.start <= pa && (range.writable || access == UserAccess::Read);
+        let index = ranges.partition_point(|slot| slot.is_some_and(|it| it.range.end() <= pa));
+        let found = ranges.get(index).copied().flatten()?;
+        let permitted = found.range.contains(pa) && (found.writable || access == UserAccess::Read);
         permitted
-            .then(|| pa.checked_add(self.base.as_usize()))
+            .then(|| pa.as_usize().checked_add(self.base.as_usize()))
             .flatten()
             .map(VirtualAddress::new)
     }
 
-    fn push(&mut self, range: PhysicalRange) -> Result<(), LinearMapError> {
-        if let Some(last) = self
+    fn push(&mut self, next: LinearRange) -> Result<(), LinearMapError> {
+        if let Some(Some(last)) = self
             .len
             .checked_sub(1)
             .and_then(|index| self.ranges.get_mut(index))
-            && last.end == range.start
-            && last.writable == range.writable
+            && last.writable == next.writable
+            && let Some(merged) = last.range.merge(&next.range)
         {
-            last.end = range.end;
+            last.range = merged;
             return Ok(());
         }
         let slot = self
             .ranges
             .get_mut(self.len)
             .ok_or(LinearMapError::TooManyRanges)?;
-        *slot = range;
+        *slot = Some(next);
         self.len += 1;
         Ok(())
     }

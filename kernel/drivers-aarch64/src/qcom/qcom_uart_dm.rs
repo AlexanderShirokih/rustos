@@ -12,10 +12,11 @@ use drivers_common::{
     byte_sink::{ByteSink, Pending},
     crlf::Crlf,
     probe::{ProbeError, ProbeResult},
-    services::mmio::{MmioAddress, MmioBound},
+    services::mmio::MmioBound,
 };
 use drivers_common_aarch64::{FdtProbeContext, ProbeContextExt};
-use io::{mmio::Reg, writer::Writer};
+use io::{MemoryRange, mmio::Reg, writer::Writer};
+use memory::physical_address::PhysicalAddress;
 
 use crate::register_driver;
 
@@ -194,7 +195,7 @@ impl Writer for UartDm {
 unsafe impl Send for UartDm {}
 
 struct UartDmDriver {
-    address: MmioAddress,
+    address: MemoryRange<PhysicalAddress>,
 }
 
 impl Driver for UartDmDriver {
@@ -223,7 +224,7 @@ impl Driver for UartDmDriver {
 }
 
 struct UartDmFactory {
-    address: MmioAddress,
+    address: MemoryRange<PhysicalAddress>,
 }
 
 impl DriverFactory for UartDmFactory {

@@ -1,20 +1,22 @@
 //! Хелперы копирования user -> kernel в syscall-обработчиках:
 //! валидация указателей и отображение [`UserCopyError`] в [`SyscallError`].
 
+use core::num::{NonZeroU64, NonZeroUsize};
+
+use io::MemoryRange;
 use memory::{UserVmContext, memory_mapper::UserCopyError, virtual_address::VirtualAddress};
 use syscall::SyscallError;
 
 pub(super) fn validate_user_ptr(va: u64, len: usize) -> Result<(), SyscallError> {
-    if len == 0 {
+    let Some(len) = NonZeroUsize::new(len) else {
         return Ok(());
-    }
+    };
     if va == 0 {
         return Err(SyscallError::InvalidArgument);
     }
-    // `va + len` не заворачивается за границу адресного пространства.
-    let len_u64 = u64::try_from(len).map_err(|_| SyscallError::InvalidArgument)?;
-    va.checked_add(len_u64)
-        .ok_or(SyscallError::InvalidArgument)?;
+    let len = NonZeroU64::try_from(len).map_err(|_| SyscallError::InvalidArgument)?;
+    MemoryRange::new(va, len).ok_or(SyscallError::InvalidArgument)?;
+
     Ok(())
 }
 
@@ -54,18 +56,18 @@ mod tests {
         init.extend_from_slice(bytes);
 
         let mapper = Arc::new(PageMapper::new());
-        mapper
-            .map(
-                PageAlignedVirtualAddress::from_usize(page).unwrap(),
-                1,
-                &init,
-                MemFlags::user_rw(),
-            )
-            .unwrap();
-        let allocator = Arc::new(MutexCell::new(UserVmAllocator::new(
+        let page = MemoryRange::new(
+            PageAlignedVirtualAddress::from_usize(page).unwrap(),
+            PAGE_SIZE,
+        )
+        .unwrap();
+        mapper.map(page, &init, MemFlags::user_rw()).unwrap();
+        let arena = MemoryRange::from_bounds(
             PageAlignedVirtualAddress::from_usize(0x1000_0000).unwrap(),
-            VirtualAddress::new(0x1100_0000),
-        )));
+            PageAlignedVirtualAddress::from_usize(0x1100_0000).unwrap(),
+        )
+        .unwrap();
+        let allocator = Arc::new(MutexCell::new(UserVmAllocator::new(arena)));
         let va = (PAGE_END - bytes.len()) as u64;
         (UserVmContext::new(mapper, allocator), va)
     }

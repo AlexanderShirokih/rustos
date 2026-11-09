@@ -3,8 +3,17 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use hal_aarch64_paging::preset::KernelData;
+use io::MemoryRange;
+use memory::physical_address::PhysicalAddress;
 
 use crate::memory::layout::{MemoryLayout, MemoryRegion, RegionTag};
+
+fn region(tag: RegionTag, start: usize, end: usize) -> MemoryRegion {
+    let bytes = MemoryRange::from_bounds(PhysicalAddress::new(start), PhysicalAddress::new(end))
+        .expect("non-empty region");
+
+    MemoryRegion::enclosing(tag, &bytes, KernelData::flags()).expect("representable pages")
+}
 
 #[test_harness::test]
 fn free_heap_regions_exclude_unmapped_regions() {
@@ -16,7 +25,7 @@ fn free_heap_regions_exclude_unmapped_regions() {
         (RegionTag::Other, 0x4080_0000, 0x4081_0000),
     ] {
         layout
-            .add(MemoryRegion::new(tag, start, end, KernelData::flags()))
+            .add(region(tag, start, end))
             .expect("layout has room for three regions");
     }
 
@@ -24,7 +33,7 @@ fn free_heap_regions_exclude_unmapped_regions() {
         .free_heap_regions()
         .expect("free heap regions fit the interval set")
         .iter()
-        .map(|interval| (interval.start.as_usize(), interval.end.as_usize()))
+        .map(|range| (range.start().as_usize(), range.end().as_usize()))
         .collect();
 
     test_harness::check_eq!(
@@ -50,7 +59,7 @@ fn mapped_regions_exclude_unmapped_intervals_except_kernel() {
         (RegionTag::Kernel, 0x404a_0000, 0x404b_0000),
     ] {
         layout
-            .add(MemoryRegion::new(tag, start, end, KernelData::flags()))
+            .add(region(tag, start, end))
             .expect("layout has room for six regions");
     }
 
@@ -61,7 +70,13 @@ fn mapped_regions_exclude_unmapped_intervals_except_kernel() {
 
     let mapped: Vec<_> = mapped
         .iter()
-        .map(|region| (region.tag, region.start.as_usize(), region.end.as_usize()))
+        .map(|region| {
+            (
+                region.tag,
+                region.range.start().as_usize(),
+                region.range.end().as_usize(),
+            )
+        })
         .collect();
 
     test_harness::check_eq!(

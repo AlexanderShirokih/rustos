@@ -9,12 +9,17 @@ use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
     mem::MaybeUninit,
+    num::NonZeroUsize,
     ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
-use memory::{bump_allocator::BumpAllocator, kernel_vm_allocator::HeapAllocator};
+use memory::{
+    bump_allocator::BumpAllocator, kernel_vm_allocator::HeapAllocator,
+    physical_address::PhysicalAddress,
+};
 use scheduler::MAX_CPUS;
 
 use crate::memory::regs::{common::EL1, dcache::DataCache};
@@ -96,10 +101,10 @@ impl GlobalKernelAllocator {
 
     pub(crate) fn set_heap(&self, heap_allocator: HeapAllocator) {
         let arena = heap_allocator.arena();
-        let start = arena.base.as_usize();
-        self.arena_start.store(start, Ordering::Relaxed);
+        self.arena_start
+            .store(arena.start().as_usize(), Ordering::Relaxed);
         self.arena_end
-            .store(start.saturating_add(arena.max_size), Ordering::Relaxed);
+            .store(arena.end().as_usize(), Ordering::Relaxed);
         self.heap.with_lock(|slot| {
             slot.write(heap_allocator);
         });
@@ -140,6 +145,26 @@ impl GlobalKernelAllocator {
         let addr = ptr.as_ptr() as usize;
         addr >= self.arena_start.load(Ordering::Relaxed)
             && addr < self.arena_end.load(Ordering::Relaxed)
+    }
+
+    // SAFETY: caller держит фазу PHASE_BUMP.
+    unsafe fn bump_alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: фаза PHASE_BUMP гарантирует, что bump инициализирован, а
+        // до включения MMU доступ к нему однопоточен.
+        let Ok(ptr) = (unsafe { self.with_bump(|bump| bump.allocate(layout)) }) else {
+            return core::ptr::null_mut();
+        };
+
+        let start = PhysicalAddress::new(ptr.as_ptr() as usize);
+        if let Some(bytes) =
+            NonZeroUsize::new(layout.size()).and_then(|size| MemoryRange::new(start, size))
+        {
+            // SAFETY: bump-фаза идёт до включения MMU, и адрес физический. Хвост
+            // прошлого выделения в первой строке сброшен до его первой записи.
+            unsafe { DataCache::<EL1>::invalidate_range_to_coherency(&bytes) };
+        }
+
+        ptr.as_ptr()
     }
 
     // SAFETY: caller держит фазу PHASE_HEAP.
@@ -220,23 +245,8 @@ fn class_capacity(class: usize) -> usize {
 unsafe impl GlobalAlloc for GlobalKernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match self.phase.load(Ordering::Acquire) {
-            // SAFETY: фаза PHASE_BUMP гарантирует, что bump инициализирован, а
-            // до включения MMU доступ к нему однопоточен.
-            PHASE_BUMP => match unsafe { self.with_bump(|bump| bump.allocate(layout)) } {
-                Ok(ptr) => {
-                    let start = ptr.as_ptr() as usize;
-                    // SAFETY: bump-фаза идёт до включения MMU, и адрес физический. Хвост
-                    // прошлого выделения в первой строке сброшен до его первой записи.
-                    unsafe {
-                        DataCache::<EL1>::invalidate_range_to_coherency(
-                            start,
-                            start + layout.size(),
-                        );
-                    }
-                    ptr.as_ptr()
-                }
-                Err(_) => core::ptr::null_mut(),
-            },
+            // SAFETY: фаза PHASE_BUMP.
+            PHASE_BUMP => unsafe { self.bump_alloc(layout) },
             PHASE_FROZEN => {
                 panic!("Allocation attempted while bump allocator is frozen")
             }

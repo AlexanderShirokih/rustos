@@ -14,6 +14,6 @@ mod tree;
 pub use binding::{ControllerBinding, ControllerBindings, InterruptSpecifier, SpecifierDecoder};
 pub use gic::PLATFORM_BINDINGS;
 pub use platform::{
-    ControllerId, DeviceInterrupt, DeviceMmio, InterruptLine, PlatformDescription, ResolveError,
+    ControllerId, DeviceInterrupt, InterruptLine, PlatformDescription, ResolveError,
 };
 pub use tree::DeviceTreePlatform;

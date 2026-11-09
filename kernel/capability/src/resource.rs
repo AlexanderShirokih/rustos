@@ -146,12 +146,12 @@ mod tests {
 
     use super::*;
 
-    fn pa(raw: usize) -> PageAlignedAddress {
-        PageAlignedAddress::from_usize(raw).unwrap()
-    }
-
-    fn nz(raw: usize) -> NonZeroUsize {
-        NonZeroUsize::new(raw).unwrap()
+    fn pa_range(raw: usize, size: usize) -> io::MemoryRange<PageAlignedAddress> {
+        io::MemoryRange::new(
+            PageAlignedAddress::from_usize(raw).unwrap(),
+            NonZeroUsize::new(size).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -221,7 +221,7 @@ mod tests {
         resource.try_consume(4).unwrap();
         let refund = ResourceBudgetRefund::new(&resource, 4);
         let region =
-            MemoryRegion::create_physical_device(pa(0x4000_0000), nz(0x4000), AccessMask::RW)
+            MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW)
                 .with_refund(refund);
         // Пока регион жив - бюджет остаётся списанным.
         assert_eq!(resource.remaining_budget(), 6);
@@ -241,7 +241,7 @@ mod tests {
             resource.try_consume(4).unwrap();
             let refund = ResourceBudgetRefund::new(&resource, 4);
             let region =
-                MemoryRegion::create_physical_device(pa(0x4000_0000), nz(0x4000), AccessMask::RW)
+                MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW)
                     .with_refund(refund);
             drop(region);
         }
@@ -297,7 +297,7 @@ mod tests {
         let child = parent.split(4).expect("budget must suffice");
         child.try_consume(4).unwrap();
         let region =
-            MemoryRegion::create_physical_device(pa(0x4000_0000), nz(0x4000), AccessMask::RW)
+            MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW)
                 .with_refund(ResourceBudgetRefund::new(&child, 4));
 
         drop(child);

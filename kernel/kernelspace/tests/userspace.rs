@@ -5,9 +5,11 @@
 
 mod common;
 
+use core::num::NonZeroUsize;
 use std::boxed::Box;
 
 use capability::{Capability, CapabilityTarget, Port, Rights, Signal};
+use io::MemoryRange;
 use kernelspace::{SchedulerUserProcessLauncher, SpawnUserError, UserProcessLauncher};
 use memory::{
     MemFlags,
@@ -33,8 +35,11 @@ const USER_STACK_SIZE: usize = 4 * PAGE;
 type TestScheduler = Scheduler<MockContext, MockTimerSource, Uninit>;
 type BootstrappedScheduler = Scheduler<MockContext, MockTimerSource, scheduler::Bootstrapped>;
 
-fn aligned(addr: usize) -> PageAlignedVirtualAddress {
-    PageAlignedVirtualAddress::from_usize(addr).expect("aligned addr")
+fn va_range(start: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    PageAlignedVirtualAddress::from_usize(start)
+        .zip(NonZeroUsize::new(size))
+        .and_then(|(start, size)| MemoryRange::new(start, size))
+        .expect("aligned VA range")
 }
 
 fn bootstrap_launch() -> UserProcessLaunch {
@@ -97,8 +102,7 @@ fn spawn_user_process_propagates_address_space_creation_failure() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -131,8 +135,7 @@ fn spawn_user_process_creates_address_space_and_thread() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -165,8 +168,7 @@ fn spawn_user_process_rejects_name_over_capacity() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -204,8 +206,7 @@ fn spawn_user_process_with_launch_installs_initial_handles() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -236,8 +237,7 @@ fn spawn_user_process_with_launch_returns_process_and_thread_objects() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -291,14 +291,12 @@ fn spawn_user_process_loads_segments_and_stack_in_order() {
     let init1 = [0x22u8; 32];
     let segments = [
         UserSegment {
-            va_base: aligned(USER_SEGMENT_VA),
-            mapped_size: PAGE,
+            range: va_range(USER_SEGMENT_VA, PAGE),
             init_bytes: &init0,
             perms: MemFlags::user_rx(),
         },
         UserSegment {
-            va_base: aligned(USER_SEGMENT_VA + PAGE),
-            mapped_size: PAGE,
+            range: va_range(USER_SEGMENT_VA + PAGE, PAGE),
             init_bytes: &init1,
             perms: MemFlags::user_rw(),
         },
@@ -334,14 +332,12 @@ fn spawn_user_process_validation_rejects_overlapping_segments() {
 
     let segments = [
         UserSegment {
-            va_base: aligned(USER_SEGMENT_VA),
-            mapped_size: 2 * PAGE,
+            range: va_range(USER_SEGMENT_VA, 2 * PAGE),
             init_bytes: &[],
             perms: MemFlags::user_rx(),
         },
         UserSegment {
-            va_base: aligned(USER_SEGMENT_VA + PAGE),
-            mapped_size: PAGE,
+            range: va_range(USER_SEGMENT_VA + PAGE, PAGE),
             init_bytes: &[],
             perms: MemFlags::user_rw(),
         },
@@ -366,39 +362,6 @@ fn spawn_user_process_validation_rejects_overlapping_segments() {
 }
 
 #[test]
-fn spawn_user_process_validation_rejects_misaligned() {
-    reset_switches();
-    let factory = fresh_factory();
-    let timer = MockTimer::new();
-    let scheduler = make_scheduler(timer, factory);
-
-    let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE + 1, // не кратно 4К
-        init_bytes: &[],
-        perms: MemFlags::user_rx(),
-    }];
-    let image = UserImage {
-        segments: &segments,
-        entry: VirtualAddress::new(USER_SEGMENT_VA),
-        user_stack_top: VirtualAddress::new(USER_STACK_TOP_VA),
-        user_stack_size: USER_STACK_SIZE,
-    };
-
-    let err = launcher(&scheduler)
-        .spawn_user_process_with_launch("bad", &image, Priority::new(2), 4, bootstrap_launch())
-        .unwrap_err();
-    assert_eq!(
-        err,
-        SpawnUserError::Image(UserImageError::MisalignedSegment)
-    );
-    // Только idle процесс - user не вставился.
-    assert_eq!(scheduler.process_count(), 1);
-    // validate отрабатывает раньше первого `mapper.map()` - лог пуст.
-    assert!(factory.maps().is_empty());
-}
-
-#[test]
 fn context_switch_kernel_to_user_records_user_root() {
     reset_switches();
     let factory = fresh_factory();
@@ -407,8 +370,7 @@ fn context_switch_kernel_to_user_records_user_root() {
 
     let init = [0xAAu8; 4];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -444,8 +406,7 @@ fn context_switch_between_two_user_processes_writes_distinct_roots() {
 
     let init = [0xAAu8; 4];
     let segs_a = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -456,8 +417,7 @@ fn context_switch_between_two_user_processes_writes_distinct_roots() {
         user_stack_size: USER_STACK_SIZE,
     };
     let segs_b = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -500,8 +460,7 @@ fn context_switch_between_threads_of_same_user_process_does_not_change_address_s
 
     let init = [0xAAu8; 4];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -548,8 +507,7 @@ fn last_thread_exit_releases_address_space() {
 
     let init = [0xAAu8; 4];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -583,8 +541,7 @@ fn spawn_user_process_initializes_user_vm_allocator_between_image_and_stack() {
 
     let init = [0xAAu8; 8];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -614,8 +571,7 @@ fn spawning_two_user_processes_creates_two_distinct_address_spaces() {
 
     let init = [0xAAu8; 4];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];
@@ -648,8 +604,7 @@ fn rolled_back_spawn_releases_the_initial_handle() {
 
     let init = [0xAAu8; 4];
     let segments = [UserSegment {
-        va_base: aligned(USER_SEGMENT_VA),
-        mapped_size: PAGE,
+        range: va_range(USER_SEGMENT_VA, PAGE),
         init_bytes: &init,
         perms: MemFlags::user_rx(),
     }];

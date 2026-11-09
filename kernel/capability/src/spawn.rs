@@ -1,8 +1,9 @@
 use alloc::{sync::Arc, vec::Vec};
 
+use io::MemoryRange;
 use kbase::MutexCell;
 use memory::{
-    MemFlags, MemoryRegion, PAGE_SIZE,
+    MemFlags, MemoryRegion,
     memory_mapper::MemoryMappingError,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
@@ -17,10 +18,8 @@ use super::{
 
 /// Сегмент образа, готовый к установке в child AS.
 pub struct UserSegmentInstall {
-    /// Базовый VA сегмента в child AS.
-    pub va_base: PageAlignedVirtualAddress,
-    /// Размер региона в байтах (равен `region.size_bytes()`).
-    pub mapped_size: usize,
+    /// VA-диапазон сегмента в child AS. Его размер равен `region.size_bytes()`.
+    pub range: MemoryRange<PageAlignedVirtualAddress>,
     /// Регион, чьи фреймы будут установлены в child AS.
     pub region: Arc<MemoryRegion>,
     /// Флаги маппинга в child AS.
@@ -33,49 +32,24 @@ pub struct UserImageInstall {
     pub segments: Vec<UserSegmentInstall>,
     /// Адрес первой user-инструкции.
     pub entry: VirtualAddress,
-    /// База диапазона user_vm-аллокатора.
-    pub user_vm_base: PageAlignedVirtualAddress,
-    /// Размер диапазона user_vm-аллокатора в байтах.
-    pub user_vm_size: usize,
+    /// Арена user_vm-аллокатора.
+    pub user_vm: MemoryRange<PageAlignedVirtualAddress>,
 }
 
 impl UserImageInstall {
-    /// Проверяет геометрию образа до установки его в адресное пространство. Размер каждого
-    /// сегмента ненулевой и кратен странице, сегменты не пересекаются между собой и с окном
-    /// `user_vm`, границы диапазонов не переполняют `usize`.
+    /// Проверяет до установки образа в адресное пространство, что его сегменты не
+    /// пересекаются между собой и с окном `user_vm`.
     ///
     /// Содержимое регионов и права маппинга здесь не проверяются.
     pub fn validate_geometry(&self) -> Result<(), LoadImageError> {
-        use LoadImageError::{InvalidGeometry, UserVmRangeOverflow};
-
-        let uvm_start = self.user_vm_base.as_usize();
-        let uvm_end = uvm_start
-            .checked_add(self.user_vm_size)
-            .ok_or(UserVmRangeOverflow)?;
-
         for (i, seg) in self.segments.iter().enumerate() {
-            if seg.mapped_size == 0 || !seg.mapped_size.is_multiple_of(PAGE_SIZE.get()) {
-                return Err(InvalidGeometry);
-            }
-            let seg_start = seg.va_base.as_usize();
-            let seg_end = seg_start
-                .checked_add(seg.mapped_size)
-                .ok_or(InvalidGeometry)?;
-
-            // Перекрытие с окном user_vm.
-            if seg_end > uvm_start && uvm_end > seg_start {
-                return Err(InvalidGeometry);
-            }
-
-            // Попарное перекрытие сегментов.
-            for other in self.segments.iter().take(i) {
-                let other_start = other.va_base.as_usize();
-                let other_end = other_start
-                    .checked_add(other.mapped_size)
-                    .ok_or(InvalidGeometry)?;
-                if seg_end > other_start && other_end > seg_start {
-                    return Err(InvalidGeometry);
-                }
+            let overlaps_earlier = self
+                .segments
+                .iter()
+                .take(i)
+                .any(|other| other.range.overlaps(&seg.range));
+            if seg.range.overlaps(&self.user_vm) || overlaps_earlier {
+                return Err(LoadImageError::InvalidGeometry);
             }
         }
 
@@ -105,10 +79,7 @@ pub enum LoadImageError {
     WrongState,
     /// Процесс создан в kernel-AS (без mapper-а user-страниц).
     NoUserAddressSpace,
-    /// `user_vm_base + user_vm_size` переполняет `usize`.
-    UserVmRangeOverflow,
-    /// Геометрия образа нарушает инвариант: невыровненный или нулевой размер
-    /// сегмента, пересечение сегментов между собой или с окном user_vm.
+    /// Сегменты образа пересекаются между собой или с окном user_vm.
     InvalidGeometry,
     /// Ошибка установки PTE для сегмента.
     MappingFailed(MemoryMappingError),
@@ -116,29 +87,40 @@ pub enum LoadImageError {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
+    use memory::{PAGE_SIZE, physical_address::PageAlignedAddress};
+
     use super::*;
 
     const SEG_VA: usize = 0x4000_0000;
     const UVM_VA: usize = 0x1000_0000;
 
+    fn span(va: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+        PageAlignedVirtualAddress::from_usize(va)
+            .zip(NonZeroUsize::new(size))
+            .and_then(|(start, size)| MemoryRange::new(start, size))
+            .expect("range")
+    }
+
     fn segmentless() -> UserImageInstall {
         UserImageInstall {
             segments: Vec::new(),
             entry: VirtualAddress::new(0x4000_0000),
-            user_vm_base: PageAlignedVirtualAddress::from_usize(UVM_VA).expect("aligned"),
-            user_vm_size: 0x100_0000,
+            user_vm: span(UVM_VA, 0x100_0000),
         }
     }
 
     fn segment(va_base: usize, mapped_size: usize) -> UserSegmentInstall {
+        let pa = PageAlignedAddress::from_usize(0x8000_0000)
+            .and_then(|start| MemoryRange::new(start, PAGE_SIZE))
+            .expect("region range");
+
         UserSegmentInstall {
-            va_base: PageAlignedVirtualAddress::from_usize(va_base).expect("aligned"),
-            mapped_size,
+            range: span(va_base, mapped_size),
             // Геометрию считают поля выше. Сам регион в ней не участвует.
             region: Arc::new(MemoryRegion::create_physical_normal(
-                memory::physical_address::PageAlignedAddress::from_usize(0x8000_0000)
-                    .expect("aligned"),
-                core::num::NonZeroUsize::new(PAGE_SIZE.get()).expect("non-zero"),
+                pa,
                 memory::AccessMask::RW,
             )),
             flags: MemFlags::user_rw(),
@@ -167,22 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_segment_size() {
-        assert!(matches!(
-            with_segments(vec![segment(SEG_VA, 0)]).validate_geometry(),
-            Err(LoadImageError::InvalidGeometry)
-        ));
-    }
-
-    #[test]
-    fn rejects_unaligned_segment_size() {
-        assert!(matches!(
-            with_segments(vec![segment(SEG_VA, PAGE_SIZE.get() + 1)]).validate_geometry(),
-            Err(LoadImageError::InvalidGeometry)
-        ));
-    }
-
-    #[test]
     fn rejects_overlapping_segments() {
         let image = with_segments(vec![
             segment(SEG_VA, 2 * PAGE_SIZE.get()),
@@ -199,17 +165,6 @@ mod tests {
         assert!(matches!(
             with_segments(vec![segment(UVM_VA, PAGE_SIZE.get())]).validate_geometry(),
             Err(LoadImageError::InvalidGeometry)
-        ));
-    }
-
-    #[test]
-    fn rejects_user_vm_range_overflow() {
-        let mut image = segmentless();
-        image.user_vm_base = PageAlignedVirtualAddress::from_usize(0x1000).expect("aligned");
-        image.user_vm_size = usize::MAX;
-        assert!(matches!(
-            image.validate_geometry(),
-            Err(LoadImageError::UserVmRangeOverflow)
         ));
     }
 }

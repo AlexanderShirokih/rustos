@@ -1,7 +1,6 @@
 use fdt::devicetree::{DeviceTree, Node};
+use io::MemoryRange;
 use memory::physical_address::PhysicalAddress;
-
-use crate::boot::BootPayloadRange;
 
 /// Возвращает узел, назначенный загрузчиком консолью в `/chosen/stdout-path`.
 /// `None` - назначения нет либо путь не разрешается в узел.
@@ -15,13 +14,12 @@ pub fn designated_console<'dt>(device_tree: &'dt DeviceTree<'dt>) -> Option<Node
 }
 
 /// Извлекает initial ramdisk из `/chosen` (linux-compatible протокол).
-pub fn find_initrd_payload(device_tree: &DeviceTree<'_>) -> Option<BootPayloadRange> {
+pub fn find_initrd_payload(device_tree: &DeviceTree<'_>) -> Option<MemoryRange<PhysicalAddress>> {
     let chosen = device_tree.find("/chosen")?;
     let start = chosen.prop("linux,initrd-start")?.as_usize();
     let end = chosen.prop("linux,initrd-end")?.as_usize();
-    let size_bytes = end.checked_sub(start)?;
 
-    BootPayloadRange::new(PhysicalAddress::new(start), size_bytes)
+    MemoryRange::from_bounds(PhysicalAddress::new(start), PhysicalAddress::new(end))
 }
 
 #[cfg(test)]
@@ -57,8 +55,8 @@ mod tests {
         let payload = find_initrd_payload(&tree).unwrap();
 
         assert_eq!(payload.start().as_usize(), 0xc800_0000);
-        assert_eq!(payload.size_bytes(), 0x20_0000);
-        assert_eq!(payload.end_exclusive().as_usize(), 0xc820_0000);
+        assert_eq!(payload.size().get(), 0x20_0000);
+        assert_eq!(payload.end().as_usize(), 0xc820_0000);
     }
 
     #[test]
@@ -71,8 +69,8 @@ mod tests {
         let payload = find_initrd_payload(&tree).unwrap();
 
         assert_eq!(payload.start().as_usize(), 0xc800_0000);
-        assert_eq!(payload.size_bytes(), 0x20_0000);
-        assert_eq!(payload.end_exclusive().as_usize(), 0xc820_0000);
+        assert_eq!(payload.size().get(), 0x20_0000);
+        assert_eq!(payload.end().as_usize(), 0xc820_0000);
     }
 
     #[test]

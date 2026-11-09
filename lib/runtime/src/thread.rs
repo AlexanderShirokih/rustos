@@ -11,11 +11,12 @@
 //! снимают с вызывающего передачу состояния через сырой указатель.
 
 use alloc::{boxed::Box, vec};
-use core::{fmt::Display, ptr::NonNull, slice, time::Duration};
+use core::{fmt::Display, num::NonZeroU64, ptr::NonNull, slice, time::Duration};
 
+use io::MemoryRange;
 use syscall::{
-    Handle, MEMORY_ALLOCATE_GUARD_PAGE, PAGE_SIZE, Priority, SIGNALED, SyscallError, Timeout,
-    UserMemFlags, kind,
+    Handle, MEMORY_ALLOCATE_GUARD_PAGE, PAGE_SIZE, PageAlignedU64, Priority, SIGNALED,
+    SyscallError, Timeout, UserMemFlags, kind,
 };
 
 use crate::{
@@ -238,7 +239,11 @@ pub fn create(
 /// Поток терминирован, его стек больше никем не адресуется, а `stack` и `stack_bytes` взяты
 /// у одного [`Spawned`].
 pub unsafe fn release_stack(stack: NonNull<u8>, stack_bytes: usize) {
-    let _ = memory_free(stack.addr().get() as u64, stack_bytes as u64);
+    let pages = PageAlignedU64::new(stack.addr().get() as u64)
+        .zip(NonZeroU64::new(stack_bytes as u64))
+        .and_then(|(start, size)| MemoryRange::new(start, size));
+
+    let _ = pages.map(memory_free);
 }
 
 fn allocate_stack(bytes: usize) -> Result<NonNull<u8>, SyscallError> {

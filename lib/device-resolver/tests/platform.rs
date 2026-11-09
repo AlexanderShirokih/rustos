@@ -1,11 +1,14 @@
 #![allow(clippy::expect_used)]
 
+use core::num::NonZeroU64;
+
 use device_resolver::{
-    ControllerBinding, ControllerBindings, ControllerId, DeviceInterrupt, DeviceMmio,
-    DeviceTreePlatform, InterruptLine, InterruptSpecifier, PlatformDescription, ResolveError,
+    ControllerBinding, ControllerBindings, ControllerId, DeviceInterrupt, DeviceTreePlatform,
+    InterruptLine, InterruptSpecifier, PlatformDescription, ResolveError,
 };
 use fdt::devicetree::DeviceTree;
 use fdt_test::Token::{Cells, End, Node, Strings};
+use io::MemoryRange;
 use platform_abi::DeviceId;
 use syscall::IrqTrigger;
 
@@ -26,6 +29,10 @@ const NESTED_CLOCK: &str = "test,soc-clock";
 const BRIDGED_CLOCK: &str = "test,bridged-clock";
 const UNMAPPED_CLOCK: &str = "test,unmapped-clock";
 const ARBITER: &str = "test,arbiter";
+
+fn window(start: u64, size: u64) -> MemoryRange<u64> {
+    MemoryRange::new(start, NonZeroU64::new(size).expect("size")).expect("window")
+}
 
 fn decode_test_specifier(specifier: InterruptSpecifier<'_>) -> Option<DeviceInterrupt> {
     if specifier.cell_count() != TEST_SPECIFIER_CELLS {
@@ -164,13 +171,7 @@ fn a_described_device_yields_its_line_and_window() {
             trigger: IrqTrigger::Level,
         })
     );
-    assert_eq!(
-        mmio,
-        Ok(DeviceMmio {
-            base: 0x0901_0000,
-            size: 0x1000,
-        })
-    );
+    assert_eq!(mmio, Ok(window(0x0901_0000, 0x1000)));
 }
 
 #[test]
@@ -188,7 +189,7 @@ fn devices_of_one_compatible_are_addressed_by_their_paths() {
             trigger: IrqTrigger::Edge,
         })
     );
-    assert_eq!(mmio.map(|window| window.base), Ok(0x0902_0000));
+    assert_eq!(mmio.map(|window| window.start()), Ok(0x0902_0000));
 }
 
 #[test]
@@ -240,13 +241,7 @@ fn every_window_of_a_device_is_described() {
         (platform.mmio(&arbiter, 4), platform.mmio(&arbiter, 5))
     });
 
-    assert_eq!(
-        last,
-        Ok(DeviceMmio {
-            base: 0x0a40_0000,
-            size: 0x3000,
-        })
-    );
+    assert_eq!(last, Ok(window(0x0a40_0000, 0x3000)));
     assert_eq!(past, Err(ResolveError::ResourceOutOfRange));
 }
 
@@ -277,13 +272,7 @@ fn a_device_behind_an_identity_bus_is_found_with_its_inherited_controller() {
             trigger: IrqTrigger::Level,
         })
     );
-    assert_eq!(
-        mmio,
-        Ok(DeviceMmio {
-            base: 0x0903_0000,
-            size: 0x1000,
-        })
-    );
+    assert_eq!(mmio, Ok(window(0x0903_0000, 0x1000)));
 }
 
 #[test]
@@ -295,13 +284,7 @@ fn a_window_behind_a_translating_bus_gets_its_translated_base() {
     });
 
     assert_eq!(interrupt.map(|interrupt| interrupt.line.number()), Ok(37));
-    assert_eq!(
-        mmio,
-        Ok(DeviceMmio {
-            base: 0x1004_0000,
-            size: 0x1000,
-        })
-    );
+    assert_eq!(mmio, Ok(window(0x1004_0000, 0x1000)));
 }
 
 #[test]

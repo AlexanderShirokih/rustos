@@ -211,22 +211,17 @@ fn reserve_spanning_region_boundary_fails() {
     let allocator = multi_region_allocator(&[(0, 32), (100, 32)]);
 
     // Пытаемся зарезервировать диапазон, пересекающий границу регионов
-    let from = Frame::new(20);
-    let to = Frame::new(110);
+    let range = make_range(20, 90);
 
-    let result = allocator.reserve_frames_exact(from, to);
+    let result = allocator.reserve_frames_exact(range);
 
     assert!(
         result.is_err(),
         "reservation spanning region boundary should fail"
     );
     match result.unwrap_err() {
-        ReserveFrameError::OutOfTargetBoundary {
-            from_inclusive,
-            to_exclusive,
-        } => {
-            assert_eq!(from_inclusive, from);
-            assert_eq!(to_exclusive, to);
+        ReserveFrameError::OutOfTargetBoundary { range: rejected } => {
+            assert_eq!(rejected, range);
         }
     }
 }
@@ -236,10 +231,7 @@ fn reserve_in_gap_between_regions_fails() {
     // Регионы: 0-31 и 100-131, промежуток 32-99 не управляется
     let allocator = multi_region_allocator(&[(0, 32), (100, 32)]);
 
-    let from = Frame::new(50);
-    let to = Frame::new(60);
-
-    let result = allocator.reserve_frames_exact(from, to);
+    let result = allocator.reserve_frames_exact(make_range(50, 10));
     assert!(result.is_err(), "reservation in gap should fail");
 }
 
@@ -311,11 +303,7 @@ fn reserve_in_second_region_works() {
     let allocator = multi_region_allocator(&[(0, 16), (100, 16)]);
 
     // Резервируем во втором регионе
-    let reserve_start = Frame::new(104);
-    let reserve_end = Frame::new(108);
-    allocator
-        .reserve_frames_exact(reserve_start, reserve_end)
-        .unwrap();
+    allocator.reserve_frames_exact(make_range(104, 4)).unwrap();
 
     // Выделяем все фреймы
     let mut allocated = HashSet::new();
@@ -350,7 +338,7 @@ fn allocate_frames_skips_a_region_without_a_long_enough_run() {
     // В первом регионе свободен только фрейм 3, второй вмещает весь участок.
     let allocator = multi_region_allocator(&[(0, 4), (100, 32)]);
     allocator
-        .reserve_frames_exact(Frame::new(1), Frame::new(3))
+        .reserve_frames_exact(make_range(1, 2))
         .expect("reserve [1,3)");
 
     let first_frame = allocator

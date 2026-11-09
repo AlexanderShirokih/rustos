@@ -12,6 +12,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 
 use hal_aarch64_asid::{unpack_asid, unpack_generation};
+use io::MemoryRange;
 use kbase::{CriticalSection as _, DaifCriticalSection};
 use kernelspace::syscall_bridge;
 use memory::{
@@ -32,7 +33,9 @@ use crate::{
     sched::Aarch64Context,
 };
 
-const PROBE_VA: usize = probe_va::ASID.base();
+fn probe_address() -> usize {
+    probe_va::asid().start().as_usize()
+}
 const PREVIOUS_OWNER_VALUE: u64 = 0xA5A5;
 const NEW_OWNER_VALUE: u64 = 0x5A5A;
 
@@ -102,7 +105,11 @@ fn make_user_as_with_probe_page(va: usize, sentinel: u64) -> (Arc<AddressSpace>,
     let (kheap, pa) = allocate_probe_page();
     let aligned_va = PageAlignedVirtualAddress::from_usize(va).expect("4K-aligned VA");
     mapper
-        .map_exact(aligned_va, pa, PAGE_SIZE, user_rw_flags())
+        .map_exact(
+            MemoryRange::new(aligned_va, memory::PAGE_SIZE).expect("probe page range"),
+            pa,
+            user_rw_flags(),
+        )
         .expect("map_exact probe page");
 
     // SAFETY: kheap - свежевыделенная страница, эксклюзивно владеемая нами.
@@ -117,8 +124,8 @@ fn make_user_as_with_probe_page(va: usize, sentinel: u64) -> (Arc<AddressSpace>,
 /// тот же AS сохраняет свой между переключениями.
 #[test_harness::test]
 fn ttbr0_carries_stable_distinct_asids() {
-    let (as_a, _) = make_user_as_with_probe_page(PROBE_VA, 0x1);
-    let (as_b, _) = make_user_as_with_probe_page(PROBE_VA, 0x2);
+    let (as_a, _) = make_user_as_with_probe_page(probe_address(), 0x1);
+    let (as_b, _) = make_user_as_with_probe_page(probe_address(), 0x2);
 
     Aarch64Context::switch_address_space(as_a.handle());
     let ttbr_a = read_ttbr0();
@@ -157,7 +164,7 @@ fn tcr_as_matches_runtime_asid_width() {
 fn reissued_asid_does_not_translate_through_the_previous_owner() {
     let factory =
         syscall_bridge::address_space_factory().expect("address space factory must be installed");
-    let (previous_owner, _) = make_user_as_with_probe_page(PROBE_VA, PREVIOUS_OWNER_VALUE);
+    let (previous_owner, _) = make_user_as_with_probe_page(probe_address(), PREVIOUS_OWNER_VALUE);
     let (new_owner_page, new_owner_pa) = allocate_probe_page();
     // SAFETY: страница только что выделена и эксклюзивно принадлежит тесту.
     unsafe {
@@ -178,8 +185,8 @@ fn reissued_asid_does_not_translate_through_the_previous_owner() {
         let irq_mask = DaifCriticalSection::enter();
         let owner_handle = previous_owner.handle().expect("user variant has handle");
         Aarch64Context::switch_address_space(Some(owner_handle));
-        // SAFETY: PROBE_VA прежнего владельца отображён с UserRW.
-        let owner_value = unsafe { (PROBE_VA as *const u64).read_volatile() };
+        // SAFETY: страница `probe_address()` прежнего владельца отображена с UserRW.
+        let owner_value = unsafe { (probe_address() as *const u64).read_volatile() };
         Aarch64Context::switch_address_space(None);
         // Rollover резервирует ASID последнего `acquire` этого CPU, а не прежнего владельца.
         let _ = spacer.handle();
@@ -223,15 +230,16 @@ fn read_probe_under_reissued_asid(
         space = AddressSpace::new_user(factory).expect("create AS");
         handle = space.handle().expect("user variant has handle");
     }
-    let va = PageAlignedVirtualAddress::from_usize(PROBE_VA).expect("4K-aligned VA");
+    let va = PageAlignedVirtualAddress::from_usize(probe_address()).expect("4K-aligned VA");
+    let probe = MemoryRange::new(va, memory::PAGE_SIZE)?;
     space
         .mapper()
         .expect("user variant has mapper")
-        .map_exact(va, page, PAGE_SIZE, user_rw_flags())
+        .map_exact(probe, page, user_rw_flags())
         .expect("map_exact probe page");
     Aarch64Context::switch_address_space(Some(handle));
-    // SAFETY: PROBE_VA этого адресного пространства отображён с UserRW.
-    let value = unsafe { (PROBE_VA as *const u64).read_volatile() };
+    // SAFETY: страница `probe_address()` этого адресного пространства отображена с UserRW.
+    let value = unsafe { (probe_address() as *const u64).read_volatile() };
     Aarch64Context::switch_address_space(None);
     Some(value)
 }

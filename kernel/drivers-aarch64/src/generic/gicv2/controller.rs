@@ -60,8 +60,8 @@ impl Gicv2Controller {
         Self::set_irq_mask();
 
         debug!("Enabling GICv2");
-        debug!("  GICD @ {}", self.distributor.base());
-        debug!("  GICC @ {}", self.cpu_interface.base());
+        debug!("  GICD @ {:?}", self.distributor.base());
+        debug!("  GICC @ {:?}", self.cpu_interface.base());
 
         self.init_distributor();
         self.init_this_cpu()

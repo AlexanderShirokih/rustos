@@ -20,7 +20,7 @@ mod program_encode;
 
 pub use model::{
     Program, ProgramView, Segment, SegmentPermissions, SegmentView, USERLAND_PAGE_SIZE,
-    UserVmWindow, UserlandValidationError, user_vm_window, validate_program,
+    UserlandValidationError, user_vm_window, validate_program,
 };
 pub use program::{DecodedProgram, ProgramDecodeError, decode_program};
 #[cfg(any(test, feature = "alloc"))]

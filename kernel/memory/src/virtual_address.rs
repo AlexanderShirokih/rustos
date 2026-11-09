@@ -1,12 +1,10 @@
 use core::{
     fmt::{Formatter, LowerHex},
+    num::NonZeroUsize,
     ptr::NonNull,
 };
 
-use crate::{
-    aligned::{Address, Aligned},
-    physical_address::AlignedPhysicalAddress,
-};
+use crate::{aligned::Aligned, physical_address::AlignedPhysicalAddress};
 
 /// Адрес виртуальной памяти без гарантии выравнивания.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,9 +35,15 @@ impl From<NonNull<u8>> for VirtualAddress {
     }
 }
 
-impl Address for VirtualAddress {
-    fn as_usize(self) -> usize {
-        self.0
+impl io::Address for VirtualAddress {
+    type Size = NonZeroUsize;
+
+    fn checked_add(self, size: NonZeroUsize) -> Option<Self> {
+        self.0.checked_add(size.get()).map(Self)
+    }
+
+    fn size_to(self, end: Self) -> Option<NonZeroUsize> {
+        io::Address::size_to(self.0, end.0)
     }
 }
 
@@ -129,6 +133,42 @@ impl<const SHIFT: u8> AlignedVirtualAddress<SHIFT> {
 
 impl<const SHIFT: u8> Aligned for AlignedVirtualAddress<SHIFT> {
     const ALIGNMENT: usize = 1usize << SHIFT;
+}
+
+impl<const SHIFT: u8> io::Address for AlignedVirtualAddress<SHIFT> {
+    type Size = NonZeroUsize;
+
+    fn checked_add(self, size: NonZeroUsize) -> Option<Self> {
+        if !size.get().is_multiple_of(Self::ALIGNMENT) {
+            return None;
+        }
+
+        io::Address::checked_add(self.0, size).map(Self)
+    }
+
+    fn size_to(self, end: Self) -> Option<NonZeroUsize> {
+        io::Address::size_to(self.0, end.0)
+    }
+}
+
+impl io::PageAddress for PageAlignedVirtualAddress {
+    type Unaligned = VirtualAddress;
+
+    const PAGE: NonZeroUsize = crate::PAGE_SIZE;
+
+    fn page_down(address: VirtualAddress) -> Self {
+        Self::aligned_down(address)
+    }
+
+    fn page_up(address: VirtualAddress) -> Option<Self> {
+        let up = address.0.checked_next_multiple_of(Self::ALIGNMENT)?;
+
+        Some(Self(VirtualAddress(up)))
+    }
+
+    fn page_count(size: NonZeroUsize) -> usize {
+        size.get() / Self::ALIGNMENT
+    }
 }
 
 impl<const SHIFT: u8> From<AlignedVirtualAddress<SHIFT>> for VirtualAddress {

@@ -140,7 +140,7 @@ impl Attacher {
             })?;
 
         framebuffer
-            .fits(window.size)
+            .fits(window.bytes.size().get())
             .map_err(OpenRefusal::Framebuffer)?;
 
         let pixels = WriteCombiningMapping::new(window.into()).map_err(|_| OpenRefusal::Map)?;

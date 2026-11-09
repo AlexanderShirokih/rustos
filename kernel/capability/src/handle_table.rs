@@ -674,7 +674,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use kbase::{LockCell, MutexCell};
-    use memory::MemoryRegion;
+    use memory::{MemoryRegion, physical_address::PageAlignedAddress};
 
     use super::{
         super::{
@@ -961,8 +961,11 @@ mod tests {
         use memory::AccessMask;
 
         let region = Arc::new(MemoryRegion::create_physical_device(
-            memory::physical_address::PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
-            NonZeroUsize::new(4096).unwrap(),
+            io::MemoryRange::new(
+                PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
+                NonZeroUsize::new(4096).unwrap(),
+            )
+            .unwrap(),
             AccessMask::R,
         ));
         let mut table = HandleTable::new();
@@ -1040,8 +1043,11 @@ mod tests {
 
         // Окно взято вне источника. Происхождение от объекта записи не подтверждено.
         let foreign = Arc::new(MemoryRegion::create_physical_device(
-            memory::physical_address::PageAlignedAddress::from_usize(0x8000_0000).unwrap(),
-            NonZeroUsize::new(4096).unwrap(),
+            io::MemoryRange::new(
+                PageAlignedAddress::from_usize(0x8000_0000).unwrap(),
+                NonZeroUsize::new(4096).unwrap(),
+            )
+            .unwrap(),
             AccessMask::R,
         ));
         assert_eq!(
@@ -1051,8 +1057,11 @@ mod tests {
 
         // Доступ шире источника не проходит и при вложенном окне.
         let escalated = Arc::new(MemoryRegion::create_physical_device(
-            memory::physical_address::PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
-            NonZeroUsize::new(4096).unwrap(),
+            io::MemoryRange::new(
+                PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
+                NonZeroUsize::new(4096).unwrap(),
+            )
+            .unwrap(),
             AccessMask::RW,
         ));
         assert_eq!(
@@ -1083,8 +1092,11 @@ mod tests {
         use memory::AccessMask;
 
         Arc::new(MemoryRegion::create_physical_device(
-            memory::physical_address::PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
-            NonZeroUsize::new(4096).unwrap(),
+            io::MemoryRange::new(
+                PageAlignedAddress::from_usize(0x4000_0000).unwrap(),
+                NonZeroUsize::new(4096).unwrap(),
+            )
+            .unwrap(),
             AccessMask::R,
         ))
     }

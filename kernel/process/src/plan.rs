@@ -1,9 +1,7 @@
 //! Подготовка per-process [`UserVmAllocator`] для свежесозданного user-процесса.
 
-use memory::{
-    UserVmAllocator,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
-};
+use io::MemoryRange;
+use memory::{UserVmAllocator, virtual_address::PageAlignedVirtualAddress};
 
 use crate::image::UserImage;
 
@@ -13,24 +11,30 @@ use crate::image::UserImage;
 /// вызова всегда вернут `OutOfMemory`.
 pub fn build_user_vm_allocator(image: &UserImage<'_>) -> Option<UserVmAllocator> {
     let window = userland::user_vm_window(
-        image
-            .segments
-            .iter()
-            .map(|seg| (seg.va_base.as_usize() as u64, seg.mapped_size as u64)),
+        image.segments.iter().map(|seg| {
+            (
+                seg.range.start().as_usize() as u64,
+                seg.range.size().get() as u64,
+            )
+        }),
         image.user_stack_top.as_usize() as u64,
         image.user_stack_size as u64,
     )?;
-    let start = PageAlignedVirtualAddress::from_usize(usize::try_from(window.start).ok()?)?;
-    let end = VirtualAddress::new(usize::try_from(window.end).ok()?);
-    Some(UserVmAllocator::new(start, end))
+    let arena =
+        MemoryRange::from_bounds(page_va(window.start().get())?, page_va(window.end().get())?)?;
+
+    Some(UserVmAllocator::new(arena))
+}
+
+fn page_va(raw: u64) -> Option<PageAlignedVirtualAddress> {
+    PageAlignedVirtualAddress::from_usize(usize::try_from(raw).ok()?)
 }
 
 #[cfg(test)]
 mod tests {
-    use memory::{
-        MemFlags,
-        virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
-    };
+    use core::num::NonZeroUsize;
+
+    use memory::{MemFlags, virtual_address::VirtualAddress};
 
     use super::*;
     use crate::image::{UserImage, UserSegment};
@@ -40,14 +44,14 @@ mod tests {
     const STACK_SIZE: usize = 4 * PAGE;
     const STACK_BASE: usize = STACK_TOP - STACK_SIZE;
 
-    fn aligned(addr: usize) -> PageAlignedVirtualAddress {
-        PageAlignedVirtualAddress::from_usize(addr).expect("aligned addr")
-    }
-
     fn rx_segment<'a>(va: usize, size: usize) -> UserSegment<'a> {
+        let range = PageAlignedVirtualAddress::from_usize(va)
+            .zip(NonZeroUsize::new(size))
+            .and_then(|(start, size)| MemoryRange::new(start, size))
+            .expect("segment range");
+
         UserSegment {
-            va_base: aligned(va),
-            mapped_size: size,
+            range,
             init_bytes: &[],
             perms: MemFlags::user_rx(),
         }
@@ -86,8 +90,8 @@ mod tests {
 
         let alloc = build_user_vm_allocator(&image).expect("non-empty gap must produce allocator");
         assert_eq!(alloc.live_count(), 0);
-        assert_eq!(alloc.arena_start().as_usize(), seg_va + PAGE);
-        assert_eq!(alloc.arena_end().as_usize(), STACK_BASE - PAGE);
+        assert_eq!(alloc.arena().start().as_usize(), seg_va + PAGE);
+        assert_eq!(alloc.arena().end().as_usize(), STACK_BASE - PAGE);
     }
 
     #[test]

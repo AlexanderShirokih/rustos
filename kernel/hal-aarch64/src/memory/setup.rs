@@ -4,12 +4,14 @@ use fdt::{
     devicetree::DeviceTree,
     devicetreeext::{find_ram_regions, reserved_memory_ranges},
 };
-use hal_aarch64_paging::preset::{KernelData, KernelRoData, KernelText};
-use hal_common::boot::BootPayloadRange;
-
-use crate::memory::layout::{
-    LinkTimeRange, MemoryLayout, MemoryRegion, RegionTag, TooManyMemoryRegions,
+use hal_aarch64_paging::{
+    mem_flags::Aarch64MemFlags,
+    preset::{KernelData, KernelRoData, KernelText},
 };
+use io::MemoryRange;
+use memory::physical_address::PhysicalAddress;
+
+use crate::memory::layout::{MemoryLayout, MemoryRegion, RegionTag, TooManyMemoryRegions};
 
 unsafe extern "C" {
     static _text_start: u8;
@@ -32,71 +34,50 @@ impl From<TooManyMemoryRegions> for MemoryLayoutBuildError {
 
 pub(crate) fn build_memory_layout(
     dt: &DeviceTree,
-    userland_blob: Option<BootPayloadRange>,
+    userland_blob: Option<MemoryRange<PhysicalAddress>>,
 ) -> Result<MemoryLayout, MemoryLayoutBuildError> {
     let mut layout = MemoryLayout::new();
 
     let ram_regions = find_ram_regions(dt).ok_or(MemoryLayoutBuildError)?;
 
-    for ram_region in ram_regions {
-        layout.add(MemoryRegion::new(
-            RegionTag::Heap,
-            ram_region.start(),
-            ram_region.end(),
-            KernelData::flags(),
-        ))?;
+    for ram in ram_regions.map(MemoryRange::cast) {
+        add(&mut layout, RegionTag::Heap, &ram, KernelData::flags())?;
     }
 
-    // Device tree
-    layout.add(MemoryRegion::new(
-        RegionTag::Other,
-        dt.base_address(),
-        dt.base_address() + dt.size(),
-        KernelRoData::flags(),
-    ))?;
-
-    // Userland blob (initrd)
-    if let Some(range) = userland_blob {
-        layout.add(MemoryRegion::new(
+    // Device tree, userland blob (initrd) и блок резервирования памяти из FDT.
+    let read_only = dt
+        .memory_range()
+        .map(MemoryRange::cast)
+        .into_iter()
+        .chain(userland_blob)
+        .chain(
+            dt.memory_reservations()
+                .map(|reservation| reservation.range.cast()),
+        );
+    for reserved in read_only {
+        add(
+            &mut layout,
             RegionTag::Other,
-            range.start().as_usize(),
-            range.end_exclusive().as_usize(),
+            &reserved,
             KernelRoData::flags(),
-        ))?;
-    }
-
-    // Блок резервирования памяти из FDT.
-    for reservation in dt.memory_reservations() {
-        let Some(end) = reservation.address.checked_add(reservation.size) else {
-            continue;
-        };
-        if reservation.size == 0 {
-            continue;
-        }
-        layout.add(MemoryRegion::new(
-            RegionTag::Other,
-            reservation.address,
-            end,
-            KernelRoData::flags(),
-        ))?;
+        )?;
     }
 
     // Статические reg-диапазоны под /reserved-memory.
-    if let Some(reserved_regions) = reserved_memory_ranges(dt) {
-        for reserved in reserved_regions {
+    let reserved_memory = reserved_memory_ranges(dt)
+        .into_iter()
+        .flatten()
+        .map(|reserved| {
             let tag = if reserved.no_map {
                 RegionTag::Unmapped
             } else {
                 RegionTag::Other
             };
 
-            layout.add(MemoryRegion::new(
-                tag,
-                reserved.range.start(),
-                reserved.range.end(),
-                KernelRoData::flags(),
-            ))?;
-        }
+            (tag, reserved.range.cast())
+        });
+    for (tag, reserved) in reserved_memory {
+        add(&mut layout, tag, &reserved, KernelRoData::flags())?;
     }
 
     // SAFETY: `build_memory_layout` вызывается только из pre-MMU фазы, где
@@ -104,23 +85,44 @@ pub(crate) fn build_memory_layout(
     let sections = unsafe {
         [
             (
-                LinkTimeRange::physical(&_text_start, &_text_end),
+                link_time_bytes(&_text_start, &_text_end),
                 KernelText::flags(),
             ),
+            (link_time_bytes(&_rw_start, &_rw_end), KernelData::flags()),
             (
-                LinkTimeRange::physical(&_rw_start, &_rw_end),
-                KernelData::flags(),
-            ),
-            (
-                LinkTimeRange::physical(&_rodata_start, &_rodata_end),
+                link_time_bytes(&_rodata_start, &_rodata_end),
                 KernelRoData::flags(),
             ),
         ]
     };
 
-    for (range, flags) in sections {
-        layout.add(range.into_region(RegionTag::Kernel, flags))?;
+    for (range, flags) in sections
+        .into_iter()
+        .filter_map(|(range, flags)| Some((range?, flags)))
+    {
+        add(&mut layout, RegionTag::Kernel, &range, flags)?;
     }
 
     Ok(layout)
+}
+
+fn add(
+    layout: &mut MemoryLayout,
+    tag: RegionTag,
+    bytes: &MemoryRange<PhysicalAddress>,
+    flags: Aarch64MemFlags,
+) -> Result<(), TooManyMemoryRegions> {
+    match MemoryRegion::enclosing(tag, bytes, flags) {
+        Some(region) => layout.add(region),
+        None => Ok(()),
+    }
+}
+
+// SAFETY: вызывающий обязан находиться в pre-MMU фазе. Только там PC, а с ним и значение
+// символа, совпадает с физическим адресом секции.
+unsafe fn link_time_bytes(start: &u8, end: &u8) -> Option<MemoryRange<PhysicalAddress>> {
+    MemoryRange::from_bounds(
+        PhysicalAddress::new(core::ptr::from_ref::<u8>(start) as usize),
+        PhysicalAddress::new(core::ptr::from_ref::<u8>(end) as usize),
+    )
 }

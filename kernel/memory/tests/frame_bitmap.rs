@@ -210,9 +210,7 @@ fn set_range_marks_frames_as_allocated() {
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
 
-    let from = Frame::new(8);
-    let to = Frame::new(16);
-    bitmap.set_range_unchecked(from, to);
+    bitmap.set_range_unchecked(&make_range(8, 8));
 
     for i in 8..16 {
         assert!(
@@ -231,7 +229,7 @@ fn set_range_updates_remaining_correctly() {
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
 
-    bitmap.set_range_unchecked(Frame::new(10), Frame::new(20));
+    bitmap.set_range_unchecked(&make_range(10, 10));
 
     assert_eq!(bitmap.remaining(), 64 - 10);
 }
@@ -242,7 +240,7 @@ fn set_range_spanning_multiple_words() {
     let mut bitmap = FrameBitmap::new(region);
 
     // Диапазон пересекает несколько u64 слов (64 бита каждое)
-    bitmap.set_range_unchecked(Frame::new(60), Frame::new(130));
+    bitmap.set_range_unchecked(&make_range(60, 70));
 
     for i in 60..130 {
         assert!(
@@ -260,11 +258,11 @@ fn set_range_is_idempotent() {
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
 
-    bitmap.set_range_unchecked(Frame::new(5), Frame::new(15));
+    bitmap.set_range_unchecked(&make_range(5, 10));
     let remaining_after_first = bitmap.remaining();
 
     // Повторная установка того же диапазона
-    bitmap.set_range_unchecked(Frame::new(5), Frame::new(15));
+    bitmap.set_range_unchecked(&make_range(5, 10));
 
     assert_eq!(
         bitmap.remaining(),
@@ -292,11 +290,11 @@ fn set_range_with_partial_overlap() {
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
 
-    bitmap.set_range_unchecked(Frame::new(10), Frame::new(20));
+    bitmap.set_range_unchecked(&make_range(10, 10));
     assert_eq!(bitmap.remaining(), 54);
 
     // Частично перекрывающийся диапазон
-    bitmap.set_range_unchecked(Frame::new(15), Frame::new(25));
+    bitmap.set_range_unchecked(&make_range(15, 10));
     // Новых фреймов: 20..25 = 5 штук
     assert_eq!(bitmap.remaining(), 49);
 }
@@ -306,7 +304,7 @@ fn alloc_skips_reserved_range() {
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
 
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(10));
+    bitmap.set_range_unchecked(&make_range(0, 10));
 
     let frame = bitmap.alloc_from(Frame::new(0)).unwrap();
     assert!(
@@ -321,7 +319,7 @@ fn alloc_from_finds_first_free_after_offset() {
     let mut bitmap = FrameBitmap::new(region);
 
     // Занимаем первые 10 фреймов
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(10));
+    bitmap.set_range_unchecked(&make_range(0, 10));
 
     let frame = bitmap.alloc_from(Frame::new(5)).unwrap();
     assert!(
@@ -336,7 +334,7 @@ fn alloc_from_wraps_to_beginning() {
     let mut bitmap = FrameBitmap::new(region);
 
     // Занимаем фреймы 16..32
-    bitmap.set_range_unchecked(Frame::new(16), Frame::new(32));
+    bitmap.set_range_unchecked(&make_range(16, 16));
 
     // Ищем с позиции 20 - должен найти в начале
     let frame = bitmap.alloc_from(Frame::new(20)).unwrap();
@@ -352,8 +350,8 @@ fn alloc_from_with_single_free_frame() {
     let mut bitmap = FrameBitmap::new(region);
 
     // Занимаем все кроме одного
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(15));
-    bitmap.set_range_unchecked(Frame::new(16), Frame::new(32));
+    bitmap.set_range_unchecked(&make_range(0, 15));
+    bitmap.set_range_unchecked(&make_range(16, 16));
 
     // Освобождаем фрейм 15
     // Не был занят, так как set_range exclusive
@@ -366,7 +364,7 @@ fn alloc_from_exhausted_region_returns_none() {
     let region = make_range(0, 16);
     let mut bitmap = FrameBitmap::new(region);
 
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(16));
+    bitmap.set_range_unchecked(&make_range(0, 16));
 
     assert!(bitmap.alloc_from(Frame::new(0)).is_none());
     assert!(bitmap.alloc_from(Frame::new(8)).is_none());
@@ -379,7 +377,7 @@ fn alloc_from_offset_past_region_end_returns_none_when_exhausted() {
 
     // Некратный ширине слова регион оставляет хвостовые биты вне диапазона.
     let mut bitmap = FrameBitmap::new(make_range(BASE, COUNT));
-    bitmap.set_range_unchecked(Frame::new(BASE), Frame::new(BASE + COUNT));
+    bitmap.set_range_unchecked(&make_range(BASE, COUNT));
 
     assert_eq!(bitmap.alloc_from(Frame::new(BASE + COUNT + 4096)), None);
 }
@@ -436,9 +434,9 @@ fn alloc_contiguous_skips_a_short_free_run() {
     // Свободно: только фрейм 5 и хвост [10..20).
     let region = make_range(0, 64);
     let mut bitmap = FrameBitmap::new(region);
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(5));
-    bitmap.set_range_unchecked(Frame::new(6), Frame::new(10));
-    bitmap.set_range_unchecked(Frame::new(20), Frame::new(64));
+    bitmap.set_range_unchecked(&make_range(0, 5));
+    bitmap.set_range_unchecked(&make_range(6, 4));
+    bitmap.set_range_unchecked(&make_range(20, 44));
 
     let first = bitmap.alloc_contiguous(nz(5));
 
@@ -453,7 +451,7 @@ fn alloc_contiguous_does_not_run_past_region_end() {
     // существуют, но лежат за границей региона и не должны выделяться.
     let region = make_range(0, 100);
     let mut bitmap = FrameBitmap::new(region);
-    bitmap.set_range_unchecked(Frame::new(0), Frame::new(90));
+    bitmap.set_range_unchecked(&make_range(0, 90));
 
     let beyond_end = bitmap.alloc_contiguous(nz(11));
     let tail = bitmap.alloc_contiguous(nz(10));

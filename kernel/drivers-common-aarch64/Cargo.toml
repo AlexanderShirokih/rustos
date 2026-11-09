@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 drivers-common = { workspace = true }
 fdt = { workspace = true }
+io = { workspace = true }
 kernelspace = { workspace = true }
+memory = { workspace = true }
 
 [dev-dependencies]
 fdt-test = { workspace = true }

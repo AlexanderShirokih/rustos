@@ -1,3 +1,4 @@
+use io::MemoryRange;
 use platform_abi::DeviceId;
 use syscall::IrqTrigger;
 
@@ -20,15 +21,6 @@ pub struct DeviceInterrupt {
     pub line: InterruptLine,
     /// Триггер, которым контроллер настраивает линию.
     pub trigger: IrqTrigger,
-}
-
-/// MMIO-окно устройства в физическом адресном пространстве.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceMmio {
-    /// Базовый физический адрес окна.
-    pub base: u64,
-    /// Размер окна в байтах.
-    pub size: u64,
 }
 
 /// Отказ разбора описания платформы.
@@ -59,8 +51,8 @@ pub trait PlatformDescription {
     /// Линия прерывания `resource` устройства `device` вместе с её триггером.
     fn interrupt(&self, device: &DeviceId, resource: u16) -> Result<DeviceInterrupt, ResolveError>;
 
-    /// MMIO-окно `resource` устройства `device`.
-    fn mmio(&self, device: &DeviceId, resource: u16) -> Result<DeviceMmio, ResolveError>;
+    /// MMIO-окно `resource` устройства `device` в физическом адресном пространстве.
+    fn mmio(&self, device: &DeviceId, resource: u16) -> Result<MemoryRange<u64>, ResolveError>;
 }
 
 impl ControllerId {

@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use hal_aarch64_paging::memory_attribute::MemoryAttribute;
+use io::MemoryRange;
 use kernelspace::syscall_bridge;
 use memory::{
     MemFlags,
@@ -22,9 +23,9 @@ use scheduler::AddressSpace;
 use super::probe_va;
 use crate::memory::address_space_factory::UserAarch64MemoryMapper;
 
-const PAGE_SIZE: usize = memory::PAGE_SIZE.get();
-
-const PROBE_VA: usize = probe_va::PAGE_FLAGS.base();
+fn probe_address() -> usize {
+    probe_va::page_flags().start().as_usize()
+}
 
 struct Leaf {
     raw: u64,
@@ -78,10 +79,11 @@ fn user_page_flags_map_and_remap() {
     let user_as = AddressSpace::new_user(factory).expect("create user AS");
     let mapper = user_as.mapper().expect("user variant has mapper");
     let frame = fa.allocate_frame().expect("RAM frame available");
-    let va = PageAlignedVirtualAddress::from_usize(PROBE_VA).expect("PROBE_VA aligned");
+    let va = PageAlignedVirtualAddress::from_usize(probe_address()).expect("probe VA aligned");
+    let page = MemoryRange::new(va, memory::PAGE_SIZE).expect("probe page range");
 
     mapper
-        .map_exact(va, frame.page_address(), PAGE_SIZE, MemFlags::user_rw())
+        .map_exact(page, frame.page_address(), MemFlags::user_rw())
         .expect("map_exact probe page as UserRW");
 
     let rw = leaf(mapper, va);
@@ -94,7 +96,7 @@ fn user_page_flags_map_and_remap() {
     test_harness::check_eq!(rw.attr_index(), MemoryAttribute::Cached.index());
 
     mapper
-        .remap(va, PAGE_SIZE, MemFlags::user_rx())
+        .remap(page, MemFlags::user_rx())
         .expect("remap probe page to UserRX");
 
     let rx = leaf(mapper, va);
@@ -124,7 +126,8 @@ fn user_page_profiles_select_their_mair_slots() {
     let user_as = AddressSpace::new_user(factory).expect("create user AS");
     let mapper = user_as.mapper().expect("user variant has mapper");
     let frame = fa.allocate_frame().expect("RAM frame available");
-    let va = PageAlignedVirtualAddress::from_usize(PROBE_VA).expect("PROBE_VA aligned");
+    let va = PageAlignedVirtualAddress::from_usize(probe_address()).expect("probe VA aligned");
+    let page = MemoryRange::new(va, memory::PAGE_SIZE).expect("probe page range");
 
     let owners = Owners::kernel(UncachedPermission::writable());
     let cases = [
@@ -137,12 +140,12 @@ fn user_page_profiles_select_their_mair_slots() {
     ];
 
     mapper
-        .map_exact(va, frame.page_address(), PAGE_SIZE, cases[0].0)
+        .map_exact(page, frame.page_address(), cases[0].0)
         .expect("map_exact probe page");
 
     for (flags, attribute) in cases {
         mapper
-            .remap(va, PAGE_SIZE, flags)
+            .remap(page, flags)
             .expect("remap probe page to the next profile");
         let observed = leaf(mapper, va);
         test_harness::check!(observed.is_page());

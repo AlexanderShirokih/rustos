@@ -1,7 +1,7 @@
 //! Загрузка [`UserImage`] в адресное пространство user-AS через
 //! [`MemoryMapper`].
 
-use memory::{MemFlags, PAGE_SIZE, memory_mapper::MemoryMapper};
+use memory::{MemFlags, memory_mapper::MemoryMapper};
 
 use crate::image::{UserImage, UserImageError};
 
@@ -15,30 +15,22 @@ pub fn load_user_image(
     image.validate()?;
 
     for seg in image.segments {
-        mapper.map(
-            seg.va_base,
-            seg.mapped_size / PAGE_SIZE,
-            seg.init_bytes,
-            seg.perms,
-        )?;
+        mapper.map(seg.range, seg.init_bytes, seg.perms)?;
     }
 
-    let stack_base = image.user_stack_base()?;
-    mapper.map(
-        stack_base,
-        image.user_stack_size / PAGE_SIZE,
-        &[],
-        MemFlags::user_rw(),
-    )?;
+    mapper.map(image.user_stack()?, &[], MemFlags::user_rw())?;
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
     use std::vec;
 
+    use io::MemoryRange;
     use memory::{
+        PAGE_SIZE,
         memory_mapper::MemoryMappingError,
         testing::PageMapper,
         virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
@@ -49,14 +41,16 @@ mod tests {
 
     const PAGE: usize = PAGE_SIZE.get();
 
-    fn aligned(addr: usize) -> PageAlignedVirtualAddress {
-        PageAlignedVirtualAddress::from_usize(addr).expect("aligned addr in test")
+    fn span(va: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+        PageAlignedVirtualAddress::from_usize(va)
+            .zip(NonZeroUsize::new(size))
+            .and_then(|(start, size)| MemoryRange::new(start, size))
+            .expect("segment range in test")
     }
 
     fn rx_segment(va: usize, size: usize, init: &[u8]) -> UserSegment<'_> {
         UserSegment {
-            va_base: aligned(va),
-            mapped_size: size,
+            range: span(va, size),
             init_bytes: init,
             perms: MemFlags::user_rx(),
         }
@@ -64,8 +58,7 @@ mod tests {
 
     fn rw_segment(va: usize, size: usize, init: &[u8]) -> UserSegment<'_> {
         UserSegment {
-            va_base: aligned(va),
-            mapped_size: size,
+            range: span(va, size),
             init_bytes: init,
             perms: MemFlags::user_rw(),
         }

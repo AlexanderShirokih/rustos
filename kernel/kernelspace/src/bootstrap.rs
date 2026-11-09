@@ -15,6 +15,7 @@ use capability::{
     default_rights_for, interrupts_control, port_recv, port_send, release_delivered, runtime,
 };
 use drivers_common::services::interrupts::IrqLineSpan;
+use io::MemoryRange;
 use ipc::{
     FrameBytes, Incoming, IntoWireValue, Listener, Outgoing, ReceivedResources, RecvError,
     ReplyChannel, Unsent,
@@ -24,8 +25,9 @@ use kbase::{LockCell, MutexCell};
 use klog::warn;
 use log_abi::LogRing;
 use memory::{
-    AccessMask, MemoryRegion, PAGE_SIZE, frame_allocator::FrameCount, page_round_up,
-    physical_address::PageAlignedAddress,
+    AccessMask, MemoryRegion, PAGE_SIZE,
+    frame_allocator::FrameCount,
+    physical_address::{PageAlignedAddress, PhysicalAddress},
 };
 use process::{UserImageFromModelError, user_image_parts_from_program};
 use scheduler::{Priority, SchedulerService, UserProcessLaunch, UserProcessLaunchInfo};
@@ -120,7 +122,7 @@ pub fn spawn_process(
 ) -> Result<BootstrapLaunch, BootstrapSpawnError> {
     let UserlandImage {
         bytes: blob,
-        phys_base: image_phys,
+        phys: image_phys,
     } = image;
     let image = decode(blob).map_err(BootstrapSpawnError::Image)?;
     let boot_entry = image.boot_entry();
@@ -147,32 +149,8 @@ pub fn spawn_process(
         .clone();
     let irq_control = IrqControl::new(interrupts, irq_lines.first.raw(), irq_lines.last.raw());
 
-    // Normal-регион поверх байт образа; размер округлён до страницы
-    // для маппинга. blob непуст (decode прошёл), поэтому размер ненулевой.
-    // Потребитель читает регион с нулевого смещения, поэтому база обязана
-    // совпадать с началом страницы. Маска R|X не допускает запись и позволяет
-    // загрузочной программе ставить потомкам код программ образа исполняемыми
-    // срезами этого региона.
-    let image_base =
-        PageAlignedAddress::new(image_phys).ok_or(BootstrapSpawnError::ImageGeometry)?;
-    let image_size = NonZeroUsize::new(blob.len())
-        .and_then(page_round_up)
-        .ok_or(BootstrapSpawnError::ImageGeometry)?;
-    let image_region = Arc::new(MemoryRegion::create_physical_normal(
-        image_base,
-        image_size,
-        AccessMask::RX,
-    ));
-
-    // Read-only Normal-регион поверх страниц с байтами DTB. Память DTB зарезервирована раскладкой
-    // на весь срок ядра.
-    let fdt = dtb.blob_region().ok_or(BootstrapSpawnError::FdtGeometry)?;
-    let fdt_offset = u32::try_from(fdt.offset).map_err(|_| BootstrapSpawnError::FdtGeometry)?;
-    let fdt_region = Arc::new(MemoryRegion::create_physical_normal(
-        fdt.base,
-        fdt.size,
-        AccessMask::R,
-    ));
+    let image_region = image_region(&image_phys)?;
+    let (fdt_region, fdt_offset) = fdt_region(&dtb)?;
 
     let launch = UserProcessLaunch::new(peer_handle);
 
@@ -204,6 +182,36 @@ pub fn spawn_process(
             system,
         },
     })
+}
+
+fn image_region(
+    image_phys: &MemoryRange<PhysicalAddress>,
+) -> Result<Arc<MemoryRegion>, BootstrapSpawnError> {
+    // Normal-регион поверх страниц с байтами образа. Потребитель читает регион с нулевого
+    // смещения, поэтому база обязана совпадать с началом страницы. Маска R|X не допускает
+    // запись и позволяет загрузочной программе ставить потомкам код программ образа
+    // исполняемыми срезами этого региона.
+    PageAlignedAddress::new(image_phys.start()).ok_or(BootstrapSpawnError::ImageGeometry)?;
+    let image_range =
+        MemoryRange::enclosing(image_phys).ok_or(BootstrapSpawnError::ImageGeometry)?;
+
+    Ok(Arc::new(MemoryRegion::create_physical_normal(
+        image_range,
+        AccessMask::RX,
+    )))
+}
+
+fn fdt_region(dtb: &BootDtb) -> Result<(Arc<MemoryRegion>, u32), BootstrapSpawnError> {
+    // Read-only Normal-регион поверх страниц с байтами DTB. Память DTB зарезервирована раскладкой
+    // на весь срок ядра.
+    let fdt_range = dtb.pages().ok_or(BootstrapSpawnError::FdtGeometry)?;
+    let fdt_offset = u32::try_from(dtb.offset()).map_err(|_| BootstrapSpawnError::FdtGeometry)?;
+    let fdt_region = Arc::new(MemoryRegion::create_physical_normal(
+        fdt_range,
+        AccessMask::R,
+    ));
+
+    Ok((fdt_region, fdt_offset))
 }
 
 /// Цикл сервера bootstrap-port: kernel-поток аллоцирует kernel-резидентный
@@ -296,32 +304,26 @@ impl BootstrapServer {
         self.vend(Capability::new_with_default_rights(target))
     }
 
-    fn device_region(&self, base: u64, size: u64) -> Result<Arc<MemoryRegion>, u32> {
-        let base = usize::try_from(base)
+    fn device_region(&self, window: &MemoryRange<u64>) -> Result<Arc<MemoryRegion>, u32> {
+        let base = usize::try_from(window.start())
             .ok()
             .and_then(PageAlignedAddress::from_usize)
             .ok_or(DEVICE_RANGE_INVALID)?;
-        let size = usize::try_from(size)
+        let range = NonZeroUsize::try_from(window.size())
             .ok()
-            .and_then(NonZeroUsize::new)
-            .filter(|size| size.get().is_multiple_of(PAGE_SIZE.get()))
-            .ok_or(DEVICE_RANGE_INVALID)?;
-        let end = base
-            .as_usize()
-            .checked_add(size.get())
+            .and_then(|size| MemoryRange::new(base, size))
             .ok_or(DEVICE_RANGE_INVALID)?;
 
         self.resources
             .device_memory
-            .admit(base.as_usize()..end)
+            .admit(&range)
             .map_err(|refusal| match refusal {
                 RangeRefusal::Invalid => DEVICE_RANGE_INVALID,
                 RangeRefusal::Closed => DEVICE_RANGE_CLOSED,
             })?;
 
         Ok(Arc::new(MemoryRegion::create_physical_device(
-            base,
-            size,
+            range,
             AccessMask::RW,
         )))
     }
@@ -445,10 +447,9 @@ impl hardware::Service<BootstrapFrame> for BootstrapServer {
     fn acquire_device_memory(
         &self,
         _frame: &BootstrapFrame,
-        base: u64,
-        size: u64,
+        window: MemoryRange<u64>,
     ) -> impl IntoWireValue<BootstrapFrame, Read = Result<Cap<kind::MemoryRegion>, u32>> {
-        self.device_region(base, size).and_then(|region| {
+        self.device_region(&window).and_then(|region| {
             self.vend_root::<kind::MemoryRegion>(CapabilityTarget::Memory(region))
         })
     }

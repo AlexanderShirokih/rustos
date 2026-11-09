@@ -16,6 +16,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use io::MemoryRange;
 use spin::Mutex;
 
 use crate::{
@@ -109,10 +110,14 @@ impl PageMapper {
         init: &[u8],
         flags: MemFlags,
     ) -> Result<Arc<Self>, MemoryMappingError> {
-        let va = PageAlignedVirtualAddress::from_usize(va)
+        let range = PageAlignedVirtualAddress::from_usize(va)
+            .zip(core::num::NonZeroUsize::new(
+                page_count.saturating_mul(PAGE_SIZE),
+            ))
+            .and_then(|(va, size)| MemoryRange::new(va, size))
             .ok_or(MemoryMappingError::VirtualMappingError)?;
         let mapper = Self::new();
-        mapper.map(va, page_count, init, flags)?;
+        mapper.map(range, init, flags)?;
         Ok(Arc::new(mapper))
     }
 
@@ -182,24 +187,22 @@ impl PageMapper {
 
     fn insert(
         &self,
-        base: usize,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         init: &[u8],
         flags: MemFlags,
         budget: &AtomicUsize,
     ) -> Result<(), MemoryMappingError> {
-        base.checked_add(size)
-            .ok_or(MemoryMappingError::VirtualMappingError)?;
+        let base = range.start().as_usize();
 
         let mut pages = self.pages.lock();
-        if pages.range(base..base + size).next().is_some() {
+        if pages.range(base..range.end().as_usize()).next().is_some() {
             return Err(MemoryMappingError::AlreadyMapped);
         }
         if !spend(budget) {
             return Err(MemoryMappingError::OutOfMemory);
         }
 
-        for page_base in (base..base + size).step_by(PAGE_SIZE) {
+        for page_base in range.pages().map(|page| page.as_usize()) {
             let mut bytes = vec![0u8; PAGE_SIZE].into_boxed_slice();
             let source = init.get(page_base - base..).unwrap_or_default();
             for (target, byte) in bytes.iter_mut().zip(source) {
@@ -248,22 +251,18 @@ impl Default for PageMapper {
 impl MemoryMapper for PageMapper {
     fn map(
         &self,
-        va: PageAlignedVirtualAddress,
-        page_count: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         init: &[u8],
         flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
-        let size = page_count
-            .checked_mul(PAGE_SIZE)
-            .ok_or(MemoryMappingError::VirtualMappingError)?;
-        if init.len() > size {
+        if init.len() > range.size().get() {
             return Err(MemoryMappingError::InitExceedsMapping);
         }
 
-        self.insert(va.as_usize(), size, init, flags, &self.map_budget)?;
+        self.insert(range, init, flags, &self.map_budget)?;
         self.record(Call::Map(MapCall {
-            va: va.as_usize(),
-            page_count,
+            va: range.start().as_usize(),
+            page_count: range.page_count(),
             init: init.to_vec(),
             flags,
         }));
@@ -272,27 +271,15 @@ impl MemoryMapper for PageMapper {
 
     fn map_exact(
         &self,
-        source_address: PageAlignedVirtualAddress,
+        source: MemoryRange<PageAlignedVirtualAddress>,
         target_address: PageAlignedAddress,
-        size: usize,
         mem_flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
-        let mapped_size = size
-            .div_ceil(PAGE_SIZE)
-            .checked_mul(PAGE_SIZE)
-            .ok_or(MemoryMappingError::VirtualMappingError)?;
-
-        self.insert(
-            source_address.as_usize(),
-            mapped_size,
-            &[],
-            mem_flags,
-            &self.map_exact_budget,
-        )?;
+        self.insert(source, &[], mem_flags, &self.map_exact_budget)?;
         self.record(Call::MapExact(MapExactCall {
-            va: source_address.as_usize(),
+            va: source.start().as_usize(),
             pa: target_address.as_usize(),
-            size,
+            size: source.size().get(),
             flags: mem_flags,
         }));
         Ok(())
@@ -300,55 +287,40 @@ impl MemoryMapper for PageMapper {
 
     fn unmap(
         &self,
-        address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), MemoryUnmappingError> {
-        if !size.is_multiple_of(PAGE_SIZE) {
-            return Err(MemoryUnmappingError::MisalignedRange);
-        }
-        let base = address.as_usize();
-        let end = base
-            .checked_add(size)
-            .ok_or(MemoryUnmappingError::NotMapped)?;
-
         let mut pages = self.pages.lock();
-        for page_base in (base..end).step_by(PAGE_SIZE) {
+        for page in range.pages() {
             pages
-                .remove(&page_base)
+                .remove(&page.as_usize())
                 .ok_or(MemoryUnmappingError::NotMapped)?;
         }
         drop(pages);
 
-        self.record(Call::Unmap(UnmapCall { va: base, size }));
+        self.record(Call::Unmap(UnmapCall {
+            va: range.start().as_usize(),
+            size: range.size().get(),
+        }));
         Ok(())
     }
 
     fn remap(
         &self,
-        start_address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         new_flags: MemFlags,
     ) -> Result<(), MemoryRemappingError> {
-        if !size.is_multiple_of(PAGE_SIZE) {
-            return Err(MemoryRemappingError::MisalignedRange);
-        }
-        let base = start_address.as_usize();
-        let end = base
-            .checked_add(size)
-            .ok_or(MemoryRemappingError::NotMapped)?;
-
         let mut pages = self.pages.lock();
-        for page_base in (base..end).step_by(PAGE_SIZE) {
+        for page in range.pages() {
             pages
-                .get_mut(&page_base)
+                .get_mut(&page.as_usize())
                 .ok_or(MemoryRemappingError::NotMapped)?
                 .flags = new_flags;
         }
         drop(pages);
 
         self.record(Call::Remap {
-            va: base,
-            size,
+            va: range.start().as_usize(),
+            size: range.size().get(),
             flags: new_flags,
         });
         Ok(())

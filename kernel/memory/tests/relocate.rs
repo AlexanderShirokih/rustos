@@ -25,7 +25,7 @@ fn bitmap_relocate_round_trip_preserves_length_and_access() {
     let mut bitmap = FrameBitmap::new(region);
 
     // Помечаем известный диапазон, чтобы после round-trip проверить содержимое.
-    bitmap.set_range_unchecked(Frame::new(10), Frame::new(20));
+    bitmap.set_range_unchecked(&make_range(10, 10));
     let remaining_before = bitmap.remaining();
 
     // SAFETY: вызываем существующее unsafe-API; буфер остаётся по валидному

@@ -22,18 +22,18 @@
 //! чужое адресное пространство меняет во время такой копии, приходят в произвольной смеси
 //! старых и новых значений.
 
-use core::{borrow::Borrow, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
+use core::{borrow::Borrow, fmt, mem, num::NonZeroU64, ops::Deref, sync::atomic::AtomicU64};
 
 const _: () = assert!(
     usize::BITS >= u64::BITS,
     "userland runtime targets 64-bit only"
 );
 
-use io::mmio::Mmio;
+use io::{MemoryRange, mmio::Mmio};
 use log_abi::WordLoad;
 use syscall::{
     MEMORY_REGION_CONTIGUOUS, MEMORY_REGION_WRITE_COMBINING, MemoryAccess, MemoryProfile,
-    RemapFlags, SyscallError, UserMemFlags, kind,
+    PageAlignedU64, RemapFlags, SyscallError, UserMemFlags, kind,
 };
 
 use crate::{
@@ -47,6 +47,13 @@ const fn budget_pages(budget_bytes: u64) -> u64 {
 }
 
 const WORD: usize = mem::size_of::<u64>();
+
+fn page_range(start: u64, size_bytes: u64) -> Result<MemoryRange<PageAlignedU64>> {
+    PageAlignedU64::new(start)
+        .zip(NonZeroU64::new(size_bytes))
+        .and_then(|(start, size)| MemoryRange::new(start, size))
+        .ok_or(Error::Syscall(SyscallError::InvalidArgument))
+}
 
 fn head_len(base: *const u8, len: usize) -> usize {
     let offset = base.align_offset(WORD);
@@ -204,11 +211,10 @@ impl RegionKind {
 /// Типизированный результат `MemoryRegion::inspect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionInfo {
-    /// Размер региона в байтах.
-    pub size_bytes: u64,
-    /// Базовый PA `Physical`-региона (для корреляции с FDT-узлом) либо адрес первой страницы
-    /// непрерывного `Virtual`-региона. У прочих `Virtual`-регионов поле равно `0`.
-    pub base: u64,
+    /// Байты региона. Начало - базовый PA `Physical`-региона (для корреляции с FDT-узлом)
+    /// либо адрес первой страницы непрерывного `Virtual`-региона. У прочих `Virtual`-регионов
+    /// начало равно `0`.
+    pub range: MemoryRange<u64>,
     /// Backing региона.
     pub kind: RegionKind,
     /// Профиль работы с памятью региона.
@@ -223,12 +229,10 @@ pub type Resource = OwnedHandle<kind::Resource>;
 /// Владеет хэндлом региона памяти и закрывает его на drop.
 pub type MemoryRegion = OwnedHandle<kind::MemoryRegion>;
 
-/// Страницы, отображённые в текущее AS: базовый VA и размер. Даёт операции чтения и записи
-/// байтов отображения.
+/// Страницы, отображённые в текущее AS. Даёт операции чтения и записи байтов отображения.
 #[derive(Debug)]
 pub struct MappedPages {
-    va: u64,
-    size_bytes: u64,
+    pages: MemoryRange<PageAlignedU64>,
 }
 
 #[derive(Debug)]
@@ -256,13 +260,11 @@ pub struct MapError<R> {
     pub region: R,
 }
 
-/// Окно устройства: регион, смещение начала устройства от начала региона и размер устройства в
-/// байтах.
+/// Окно устройства из региона и байтов устройства в нём. Байты отсчитываются от начала региона.
 #[derive(Debug)]
 pub struct MmioWindow {
     pub region: MemoryRegion,
-    pub offset: u64,
-    pub size: u64,
+    pub bytes: MemoryRange<u64>,
 }
 
 /// Отображение страниц устройства. Отображение держит окно всё время своего существования.
@@ -302,8 +304,7 @@ pub struct LoadWords<'a>(&'a [AtomicU64]);
 /// `memory_free`.
 #[derive(Debug)]
 pub struct AnonymousMapping {
-    va: u64,
-    size_bytes: u64,
+    pages: MemoryRange<PageAlignedU64>,
 }
 
 impl OwnedHandle<kind::Resource> {
@@ -330,9 +331,9 @@ impl OwnedHandle<kind::Resource> {
             .map_err(Error::Syscall)
     }
 
-    /// Создаёт регион с Virtual backing из физически смежных страниц. [`RegionInfo::base`]
-    /// региона содержит адрес первой страницы. Без свободного смежного участка нужной длины
-    /// возвращает `OutOfMemory`.
+    /// Создаёт регион с Virtual backing из физически смежных страниц. Начало
+    /// [`RegionInfo::range`] региона - адрес первой страницы. Без свободного смежного участка
+    /// нужной длины возвращает `OutOfMemory`.
     pub fn create_contiguous(&self, size_bytes: u64, access: MemoryAccess) -> Result<MemoryRegion> {
         svc::memory_create_virtual(
             self.as_raw(),
@@ -347,8 +348,9 @@ impl OwnedHandle<kind::Resource> {
     /// Выделяет анонимный регион размера `size_bytes` и сразу маппит его на
     /// свободный VA с флагами `flags`.
     pub fn allocate(&self, size_bytes: u64, flags: UserMemFlags) -> Result<AnonymousMapping> {
-        let va = value(svc::memory_allocate(self.as_raw(), size_bytes, flags.raw()))?;
-        Ok(AnonymousMapping { va, size_bytes })
+        value(svc::memory_allocate(self.as_raw(), size_bytes, flags.raw()))
+            .and_then(|va| page_range(va, size_bytes))
+            .map(|pages| AnonymousMapping { pages })
     }
 }
 
@@ -385,15 +387,17 @@ impl OwnedHandle<kind::MemoryRegion> {
     /// Декодирует сырой возврат `memory_region_inspect` в [`RegionInfo`].
     pub fn inspect(&self) -> Result<RegionInfo> {
         let (size, secondary) = svc::memory_region_inspect(self.as_raw());
-        let size_bytes = value(size)?;
-        let base = secondary & !0xFFF;
+        let range = value(size).and_then(|size| {
+            NonZeroU64::new(size)
+                .and_then(|size| MemoryRange::new(secondary & !0xFFF, size))
+                .ok_or(Error::Syscall(SyscallError::InvalidArgument))
+        })?;
         let kind = RegionKind::from_tag((secondary >> 3) & 0x3);
         let profile = MemoryProfile::from_raw((secondary >> 5) & 0x3)
             .map_err(|_| Error::Syscall(SyscallError::InvalidArgument))?;
         let access = MemoryAccess::from_bits_truncate(secondary);
         Ok(RegionInfo {
-            size_bytes,
-            base,
+            range,
             kind,
             profile,
             access,
@@ -404,12 +408,12 @@ impl OwnedHandle<kind::MemoryRegion> {
 impl MappedPages {
     /// Базовый VA маппинга.
     pub fn va(&self) -> u64 {
-        self.va
+        self.pages.start().get()
     }
 
     /// Размер маппинга в байтах.
     pub fn size_bytes(&self) -> u64 {
-        self.size_bytes
+        self.pages.size().get()
     }
 
     /// Содержимое маппинга как байтовый срез, заимствованный на время маппинга.
@@ -419,10 +423,10 @@ impl MappedPages {
     /// Страницы маппинга остаются неизменными на всё время жизни среза. У
     /// региона нет отображений на запись ни в одном адресном пространстве.
     pub unsafe fn as_bytes(&self) -> &[u8] {
-        let base = self.va as *const u8;
+        let base = self.va() as *const u8;
         // Проверка в голове модуля исключает 32-битный таргет, и приведение не усекает значение.
         #[allow(clippy::cast_possible_truncation)]
-        let len = self.size_bytes as usize;
+        let len = self.size_bytes() as usize;
         // SAFETY: ядро установило маппинг на [va, va+size_bytes) и
         // инициализировало эту память. Срез заимствует диапазон на время `&self`
         // и теряет валидность при unmap/Drop, а неизменность страниц на это время
@@ -617,12 +621,12 @@ impl MappedPages {
     }
 
     fn range_ptr(&self, offset: usize, len: usize) -> Result<*mut u8> {
-        let size = usize::try_from(self.size_bytes).map_err(|_| Error::OutOfBounds)?;
+        let size = usize::try_from(self.size_bytes()).map_err(|_| Error::OutOfBounds)?;
         let end = offset.checked_add(len).ok_or(Error::OutOfBounds)?;
         if end > size {
             return Err(Error::OutOfBounds);
         }
-        let base = usize::try_from(self.va).map_err(|_| Error::OutOfBounds)?;
+        let base = usize::try_from(self.va()).map_err(|_| Error::OutOfBounds)?;
         Ok((base + offset) as *mut u8)
     }
 }
@@ -637,7 +641,7 @@ impl Deref for MappedRange {
 
 impl Drop for MappedRange {
     fn drop(&mut self) {
-        let _ = svc::memory_free(self.0.va, self.0.size_bytes);
+        let _ = svc::memory_free(self.0.pages);
     }
 }
 
@@ -655,9 +659,9 @@ impl<R: Borrow<MemoryRegion>> Mapping<R> {
             size_bytes,
             flags.raw(),
         ));
-        match mapped {
-            Ok(va) => Ok(Self {
-                pages: MappedRange(MappedPages { va, size_bytes }),
+        match mapped.and_then(|va| page_range(va, size_bytes)) {
+            Ok(pages) => Ok(Self {
+                pages: MappedRange(MappedPages { pages }),
                 region,
             }),
             Err(error) => Err(MapError { error, region }),
@@ -668,7 +672,7 @@ impl<R: Borrow<MemoryRegion>> Mapping<R> {
     /// [`Mapping::new`]. Отказ `inspect` или `memory_map` возвращает регион в [`MapError`].
     pub fn full(region: R, flags: UserMemFlags) -> core::result::Result<Self, MapError<R>> {
         match region.borrow().inspect() {
-            Ok(info) => Self::new(region, info.size_bytes, flags),
+            Ok(info) => Self::new(region, info.range.size().get(), flags),
             Err(error) => Err(MapError { error, region }),
         }
     }
@@ -689,22 +693,24 @@ impl<R: Borrow<MemoryRegion>> Mapping<R> {
     /// кратны странице, длина ненулевая, иначе вызов отказывает `InvalidArgument`. Диапазон
     /// за концом отображения даёт `NotFound`.
     pub fn remap(&self, offset: u64, len: u64, flags: impl Into<RemapFlags>) -> Result<()> {
-        let va = self
-            .va
+        let flags = flags.into().raw();
+
+        self.va()
             .checked_add(offset)
-            .ok_or(Error::Syscall(SyscallError::NotFound))?;
-        unit(svc::memory_remap(va, len, flags.into().raw()))
+            .ok_or(Error::Syscall(SyscallError::NotFound))
+            .and_then(|va| page_range(va, len))
+            .and_then(|pages| unit(svc::memory_remap(pages, flags)))
     }
 
     /// Целые слова отображения для атомарных загрузок. Вид заимствует отображение.
     pub fn load_words(&self) -> LoadWords<'_> {
         // Проверка в голове модуля исключает 32-битный таргет, и приведение не усекает значение.
         #[allow(clippy::cast_possible_truncation)]
-        let len = self.size_bytes as usize / WORD;
+        let len = self.size_bytes() as usize / WORD;
         // SAFETY: срез заимствует `Mapping`, поэтому отображение `[va, va + size_bytes)` не
         // снимается раньше среза. Вид даёт только загрузки `Relaxed`, допустимые из памяти только
         // для чтения.
-        LoadWords(unsafe { core::slice::from_raw_parts(self.va as *const AtomicU64, len) })
+        LoadWords(unsafe { core::slice::from_raw_parts(self.va() as *const AtomicU64, len) })
     }
 }
 
@@ -761,16 +767,10 @@ impl MmioMapping {
 
     fn map_pages(window: &MmioWindow, region_flags: u64) -> Result<(Mapping, usize, usize, usize)> {
         let invalid = || Error::Syscall(SyscallError::InvalidArgument);
-        let page = syscall::PAGE_SIZE as u64;
-        let first = window.offset - window.offset % page;
-        let size_bytes = window
-            .offset
-            .checked_add(window.size)
-            .and_then(|end| end.checked_next_multiple_of(page))
-            .map(|end| end - first)
-            .ok_or_else(invalid)?;
-        let head = usize::try_from(window.offset - first).map_err(|_| invalid())?;
-        let size = usize::try_from(window.size).map_err(|_| invalid())?;
+        let pages = MemoryRange::<PageAlignedU64>::enclosing(&window.bytes).ok_or_else(invalid)?;
+        let (first, size_bytes) = (pages.start().get(), pages.size().get());
+        let head = usize::try_from(window.bytes.start() - first).map_err(|_| invalid())?;
+        let size = usize::try_from(window.bytes.size().get()).map_err(|_| invalid())?;
 
         let pages =
             window
@@ -890,7 +890,7 @@ impl<R: Borrow<MemoryRegion>> ReadOnlyMapping<R> {
             });
         }
 
-        Mapping::new(region, info.size_bytes, UserMemFlags::ReadOnly)
+        Mapping::new(region, info.range.size().get(), UserMemFlags::ReadOnly)
             .map(|mapping| Self { mapping })
     }
 
@@ -930,30 +930,30 @@ impl WordLoad for LoadWords<'_> {
 impl AnonymousMapping {
     /// Базовый VA маппинга.
     pub fn va(&self) -> u64 {
-        self.va
+        self.pages.start().get()
     }
 
     /// Размер маппинга в байтах.
     pub fn size_bytes(&self) -> u64 {
-        self.size_bytes
+        self.pages.size().get()
     }
 
     /// Меняет флаги маппинга на `flags`.
     pub fn remap(&self, flags: UserMemFlags) -> Result<()> {
-        unit(svc::memory_remap(self.va, self.size_bytes, flags.raw()))
+        unit(svc::memory_remap(self.pages, flags.raw()))
     }
 
     /// Освобождает регион, подавляя освобождение в `Drop` (без двойного `memory_free`).
     pub fn free(self) -> Result<()> {
-        let (va, size_bytes) = (self.va, self.size_bytes);
+        let pages = self.pages;
         mem::forget(self);
-        unit(svc::memory_free(va, size_bytes))
+        unit(svc::memory_free(pages))
     }
 }
 
 impl Drop for AnonymousMapping {
     fn drop(&mut self) {
-        let _ = svc::memory_free(self.va, self.size_bytes);
+        let _ = svc::memory_free(self.pages);
     }
 }
 
@@ -961,15 +961,15 @@ impl Drop for AnonymousMapping {
 mod tests {
     use super::*;
 
-    const BUFFER_BYTES: usize = 64;
+    const BUFFER_BYTES: usize = syscall::PAGE_SIZE;
     const UNTOUCHED: u8 = 0xAA;
     const SHIFTS: core::ops::Range<usize> = 0..WORD;
     const LEN_MAX: usize = 40;
 
-    #[repr(align(8))]
-    struct WordAlignedBuffer([u8; BUFFER_BYTES]);
+    #[repr(align(4096))]
+    struct PageBuffer([u8; BUFFER_BYTES]);
 
-    impl WordAlignedBuffer {
+    impl PageBuffer {
         fn untouched() -> Self {
             Self([UNTOUCHED; BUFFER_BYTES])
         }
@@ -981,7 +981,9 @@ mod tests {
         fn mapping(&mut self) -> MappedPages {
             let va = u64::try_from(self.base().expose_provenance()).unwrap();
             let size_bytes = u64::try_from(BUFFER_BYTES).unwrap();
-            MappedPages { va, size_bytes }
+            MappedPages {
+                pages: page_range(va, size_bytes).unwrap(),
+            }
         }
     }
 
@@ -1007,7 +1009,7 @@ mod tests {
 
     #[test]
     fn head_len_reaches_word_boundary_within_len() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let aligned = buffer.base();
 
         for shift in SHIFTS {
@@ -1032,7 +1034,7 @@ mod tests {
 
     #[test]
     fn head_len_is_len_when_range_ends_before_word_boundary() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let base = buffer.base().wrapping_add(3);
 
         let heads = [2, 5, 6].map(|len| head_len(base, len));
@@ -1046,7 +1048,7 @@ mod tests {
 
         for shift in SHIFTS {
             for len in lens() {
-                let mut buffer = WordAlignedBuffer::untouched();
+                let mut buffer = PageBuffer::untouched();
                 let mapping = buffer.mapping();
                 let source = &pattern[1..=len];
 
@@ -1067,7 +1069,7 @@ mod tests {
 
         for shift in SHIFTS {
             for len in lens() {
-                let mut buffer = WordAlignedBuffer::untouched();
+                let mut buffer = PageBuffer::untouched();
                 let mapping = buffer.mapping();
                 let source = &pattern[1..=len];
                 mapping.copy_in_at(shift, source).unwrap();
@@ -1091,8 +1093,8 @@ mod tests {
         for source_shift in SHIFTS {
             for target_shift in SHIFTS {
                 for len in lens() {
-                    let mut source = WordAlignedBuffer::untouched();
-                    let mut target = WordAlignedBuffer::untouched();
+                    let mut source = PageBuffer::untouched();
+                    let mut target = PageBuffer::untouched();
                     let source_mapping = source.mapping();
                     let target_mapping = target.mapping();
                     let bytes = &pattern[1..=len];
@@ -1115,8 +1117,8 @@ mod tests {
     #[test]
     fn copy_plain_to_moves_exactly_the_range_between_mappings() {
         let pattern = source_bytes();
-        let mut source = WordAlignedBuffer::untouched();
-        let mut target = WordAlignedBuffer::untouched();
+        let mut source = PageBuffer::untouched();
+        let mut target = PageBuffer::untouched();
         let source_mapping = source.mapping();
         let target_mapping = target.mapping();
         let bytes = &pattern[1..=LEN_MAX];
@@ -1131,7 +1133,7 @@ mod tests {
 
     #[test]
     fn copy_plain_to_within_one_mapping_refuses_overlapping_ranges() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let mapping = buffer.mapping();
 
         let overlapping = mapping.copy_plain_to(0, &mapping, 1, 8);
@@ -1145,8 +1147,8 @@ mod tests {
 
     #[test]
     fn copy_plain_to_past_either_end_is_out_of_bounds_without_copy() {
-        let mut source = WordAlignedBuffer::untouched();
-        let mut target = WordAlignedBuffer::untouched();
+        let mut source = PageBuffer::untouched();
+        let mut target = PageBuffer::untouched();
         let source_mapping = source.mapping();
         let target_mapping = target.mapping();
         source_mapping.copy_in_at(0, &[1; BUFFER_BYTES]).unwrap();
@@ -1165,7 +1167,7 @@ mod tests {
 
         for shift in SHIFTS {
             for len in lens() {
-                let mut buffer = WordAlignedBuffer::untouched();
+                let mut buffer = PageBuffer::untouched();
                 let mapping = buffer.mapping();
 
                 mapping.zero_at(shift, len).unwrap();
@@ -1181,7 +1183,7 @@ mod tests {
 
     #[test]
     fn half_word_round_trips_at_an_even_offset_and_odd_one_is_refused() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let mapping = buffer.mapping();
 
         mapping.write_u16_at(2, 0x1234).unwrap();
@@ -1197,7 +1199,7 @@ mod tests {
 
     #[test]
     fn range_beyond_mapping_is_out_of_bounds() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let mapping = buffer.mapping();
         let mut target = [UNTOUCHED; 8];
 
@@ -1219,7 +1221,7 @@ mod tests {
 
     #[test]
     fn range_ending_at_mapping_size_is_accepted() {
-        let mut buffer = WordAlignedBuffer::untouched();
+        let mut buffer = PageBuffer::untouched();
         let mapping = buffer.mapping();
 
         let copied = mapping.copy_in_at(BUFFER_BYTES, &[]);

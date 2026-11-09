@@ -9,14 +9,13 @@ use std::collections::BTreeSet;
 
 use drivers_common::{DeviceNode, probe::ProbeContext};
 use drivers_common_aarch64::{
-    ProbeContextExt, adapt_to_fdt_tree,
-    device_memory::DescribedDeviceMemory,
-    fdt_adapter::FdtNode,
+    ProbeContextExt, adapt_to_fdt_tree, device_memory::DescribedDeviceMemory, fdt_adapter::FdtNode,
     is_compatible, require_compatible,
-    tree_ext::{AddressSpace, CellsSize, NodeAddressExt},
 };
 use fdt::devicetree::DeviceTree;
+use io::MemoryRange;
 use kernelspace::device_memory::{DeviceMemoryRule, RangeRefusal};
+use memory::physical_address::PageAlignedAddress;
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(0x1000).unwrap();
 
@@ -57,31 +56,6 @@ fn find_child<'a>(node: &FdtNode<'a>, name: &str) -> FdtNode<'a> {
 // Тесты через реальный адаптер
 
 #[test]
-fn real_fdt_reg_iter_reads_reg_property() {
-    let dtb = fdt_test::build(SOC_TREE);
-    let dt = DeviceTree::from_bytes(&dtb).unwrap();
-    let tree = adapt_to_fdt_tree(&dt);
-    let root = tree.root().unwrap();
-    let soc = find_child(&root, "soc");
-    let serial = find_child(&soc, "serial@2000");
-
-    // soc имеет #address-cells=1, #size-cells=1.
-    let cells = soc.cells_size().unwrap();
-    assert_eq!(
-        cells,
-        CellsSize {
-            address_cells: 1,
-            size_cells: 1
-        }
-    );
-
-    let regs: Vec<_> = serial.reg_iter(cells).collect();
-    assert_eq!(regs.len(), 1);
-    assert_eq!(regs[0].offset, 0x2000);
-    assert_eq!(regs[0].size, 0x1000);
-}
-
-#[test]
 fn real_fdt_is_compatible_matches_string_list() {
     let dtb = fdt_test::build(SOC_TREE);
     let dt = DeviceTree::from_bytes(&dtb).unwrap();
@@ -114,12 +88,12 @@ fn real_fdt_get_address_translates_through_bus() {
 
     assert_eq!(
         ctx.get_address(0),
-        Some(AddressSpace {
-            offset: 0x1000_2000,
-            size: 0x1000,
-        })
+        MemoryRange::new(0x1000_2000, NonZeroUsize::new(0x1000).unwrap())
     );
-    assert_eq!(ctx.get_mmio_address(0).unwrap().base(), 0x1000_2000);
+    assert_eq!(
+        ctx.get_mmio_address(0).unwrap().start().as_usize(),
+        0x1000_2000
+    );
 }
 
 #[test]
@@ -161,10 +135,7 @@ fn real_fdt_get_address_reads_each_reg_entry() {
 
     assert_eq!(
         ctx.get_address(1),
-        Some(AddressSpace {
-            offset: 0x1000_4000,
-            size: 0x1000,
-        })
+        MemoryRange::new(0x1000_4000, NonZeroUsize::new(0x1000).unwrap())
     );
 }
 
@@ -189,10 +160,13 @@ fn a_claimed_node_closes_the_pages_of_its_windows() {
     let root = adapt_to_fdt_tree(&dt).root().unwrap();
     let intc = find_child(&find_child(&root, "soc"), "intc@3000");
     let admitted = |claimed: &BTreeSet<usize>| -> Vec<Result<(), RangeRefusal>> {
-        let rule = DescribedDeviceMemory::new(&dt, &root, claimed, PAGE_SIZE, ADDRESS_BITS);
+        let rule = DescribedDeviceMemory::new(&dt, &root, claimed, ADDRESS_BITS);
         [0x1000_2000, 0x1000_3000, 0x1000_4000]
             .into_iter()
-            .map(|page| rule.admit(page..page + PAGE_SIZE.get()))
+            .map(|page| {
+                let page = PageAlignedAddress::from_usize(page).unwrap();
+                rule.admit(&MemoryRange::new(page, PAGE_SIZE).unwrap())
+            })
             .collect()
     };
 

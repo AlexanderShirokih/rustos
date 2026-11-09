@@ -3,6 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::num::NonZeroUsize;
 
+use io::MemoryRange;
 use spin::Mutex;
 use syscall::MemoryProfile;
 
@@ -12,9 +13,8 @@ use crate::{
     frame::Frame,
     frame_allocator::FrameAllocator,
     memory_mapper::{MemoryMapper, MemoryMappingError, MemoryUnmappingError},
-    page_round_up,
     physical_address::PageAlignedAddress,
-    virtual_address::PageAlignedVirtualAddress,
+    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
 
 const PAGE_SIZE: usize = PageAlignedVirtualAddress::ALIGNMENT;
@@ -65,7 +65,7 @@ pub enum MemoryBacking {
     /// Фиксированный PA-диапазон: PA не принадлежит региону. `profile`
     /// различает регистры устройства, некэшируемое окно и cacheable RAM.
     Physical {
-        pa_base: PageAlignedAddress,
+        range: MemoryRange<PageAlignedAddress>,
         profile: MemoryProfile,
     },
 }
@@ -89,7 +89,8 @@ pub enum RegionCreateError {
 /// Отказ нарезки под-региона ([`MemoryRegion::slice`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegionSliceError {
-    /// Окно `[offset, offset + size)` выходит за пределы исходного региона.
+    /// Окно `[offset, offset + size)` выходит за пределы исходного региона либо, у
+    /// `Physical`-региона, не состоит из целых страниц.
     OutOfBounds,
     /// Смещение нарезки не выровнено на страницу.
     MisalignedOffset,
@@ -204,35 +205,32 @@ impl MemoryRegion {
     /// Регион поверх фиксированного PA-диапазона Device-MMIO. `access` не должен
     /// разрешать `X` - `debug_assert` проверяет это только в debug-сборке.
     pub fn create_physical_device(
-        pa_base: PageAlignedAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedAddress>,
         access: AccessMask,
     ) -> Self {
         debug_assert!(
             !access.allows(AccessMask::X),
             "device memory cannot be executable"
         );
-        Self::create_physical(pa_base, size, access, MemoryProfile::Device)
+        Self::create_physical(range, access, MemoryProfile::Device)
     }
 
     /// Регион поверх фиксированного PA-диапазона обычной cacheable RAM.
     pub fn create_physical_normal(
-        pa_base: PageAlignedAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedAddress>,
         access: AccessMask,
     ) -> Self {
-        Self::create_physical(pa_base, size, access, MemoryProfile::Cached)
+        Self::create_physical(range, access, MemoryProfile::Cached)
     }
 
     fn create_physical(
-        pa_base: PageAlignedAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedAddress>,
         access: AccessMask,
         profile: MemoryProfile,
     ) -> Self {
         Self {
-            backing: MemoryBacking::Physical { pa_base, profile },
-            size_bytes: size,
+            backing: MemoryBacking::Physical { range, profile },
+            size_bytes: range.size(),
             access_mask: access,
             refund: None,
         }
@@ -270,13 +268,15 @@ impl MemoryRegion {
         };
 
         match &self.backing {
-            MemoryBacking::Physical { pa_base, .. } => {
-                let sub_pa = pa_base
+            MemoryBacking::Physical { range, .. } => {
+                let sub = range
+                    .start()
                     .as_usize()
                     .checked_add(offset_bytes)
                     .and_then(PageAlignedAddress::from_usize)
+                    .and_then(|start| MemoryRange::new(start, size))
                     .ok_or(RegionSliceError::OutOfBounds)?;
-                Ok(Self::create_physical(sub_pa, size, access, profile))
+                Ok(Self::create_physical(sub, access, profile))
             }
             MemoryBacking::Virtual { owner, first } => Ok(Self {
                 backing: MemoryBacking::Virtual {
@@ -316,18 +316,9 @@ impl MemoryRegion {
         }
         match (&self.backing, &sub.backing) {
             (
-                MemoryBacking::Physical {
-                    pa_base: origin, ..
-                },
-                MemoryBacking::Physical {
-                    pa_base: nested, ..
-                },
-            ) => contains_range(
-                origin.as_usize(),
-                self.size_bytes.get(),
-                nested.as_usize(),
-                sub.size_bytes.get(),
-            ),
+                MemoryBacking::Physical { range: origin, .. },
+                MemoryBacking::Physical { range: nested, .. },
+            ) => origin.contains_range(nested),
             (
                 MemoryBacking::Virtual {
                     owner: origin,
@@ -339,12 +330,9 @@ impl MemoryRegion {
                 },
             ) => {
                 Arc::ptr_eq(origin, nested)
-                    && contains_range(
-                        origin_first * PAGE_SIZE,
-                        self.size_bytes.get(),
-                        nested_first * PAGE_SIZE,
-                        sub.size_bytes.get(),
-                    )
+                    && frame_window(*origin_first, self.size_bytes)
+                        .zip(frame_window(*nested_first, sub.size_bytes))
+                        .is_some_and(|(origin, nested)| origin.contains_range(&nested))
             }
             _ => false,
         }
@@ -364,7 +352,7 @@ impl MemoryRegion {
     /// device-регион с FDT-узлом по этому PA.
     pub fn physical_base(&self) -> Option<PageAlignedAddress> {
         match &self.backing {
-            MemoryBacking::Physical { pa_base, .. } => Some(*pa_base),
+            MemoryBacking::Physical { range, .. } => Some(range.start()),
             MemoryBacking::Virtual { owner, first } if owner.contiguous => {
                 owner.frames.get(*first).map(Frame::page_address)
             }
@@ -403,24 +391,21 @@ impl MemoryRegion {
                     .get(*first..*first + pages)
                     .ok_or(MemoryMappingError::VirtualMappingError)?;
                 for (i, frame) in frames.iter().enumerate() {
-                    let target_va = va
-                        .offset(i * PAGE_SIZE)
-                        .ok_or(MemoryMappingError::VirtualMappingError)?;
-                    if let Err(e) =
-                        mapper.map_exact(target_va, frame.page_address(), PAGE_SIZE, flags)
-                    {
-                        for j in 0..i {
-                            if let Some(prev_va) = va.offset(j * PAGE_SIZE) {
-                                let _ = mapper.unmap(prev_va, PAGE_SIZE);
-                            }
+                    let target = page_at(va, i).ok_or(MemoryMappingError::VirtualMappingError)?;
+                    if let Err(e) = mapper.map_exact(target, frame.page_address(), flags) {
+                        for prev in (0..i).filter_map(|j| page_at(va, j)) {
+                            let _ = mapper.unmap(prev);
                         }
                         return Err(e);
                     }
                 }
                 Ok(())
             }
-            MemoryBacking::Physical { pa_base, .. } => {
-                mapper.map_exact(va, *pa_base, self.size_bytes.get(), flags)
+            MemoryBacking::Physical { range, .. } => {
+                let target = MemoryRange::new(va, range.size())
+                    .ok_or(MemoryMappingError::VirtualMappingError)?;
+
+                mapper.map_exact(target, range.start(), flags)
             }
         }
     }
@@ -431,19 +416,23 @@ impl MemoryRegion {
         mapper: &dyn MemoryMapper,
         va: PageAlignedVirtualAddress,
     ) -> Result<(), MemoryUnmappingError> {
-        let size = page_round_up(self.size_bytes).ok_or(MemoryUnmappingError::MisalignedRange)?;
-        mapper.unmap(va, size.get())
+        let pages = MemoryRange::new(VirtualAddress::from(va), self.size_bytes)
+            .and_then(|bytes| MemoryRange::enclosing(&bytes))
+            .ok_or(MemoryUnmappingError::NotMapped)?;
+
+        mapper.unmap(pages)
     }
 }
 
-fn contains_range(origin: usize, origin_size: usize, nested: usize, nested_size: usize) -> bool {
-    let (Some(origin_end), Some(nested_end)) = (
-        origin.checked_add(origin_size),
-        nested.checked_add(nested_size),
-    ) else {
-        return false;
-    };
-    origin <= nested && nested_end <= origin_end
+fn frame_window(first: usize, size: NonZeroUsize) -> Option<MemoryRange<usize>> {
+    MemoryRange::new(first.checked_mul(PAGE_SIZE)?, size)
+}
+
+fn page_at(
+    va: PageAlignedVirtualAddress,
+    index: usize,
+) -> Option<MemoryRange<PageAlignedVirtualAddress>> {
+    MemoryRange::new(va.offset(index.checked_mul(PAGE_SIZE)?)?, crate::PAGE_SIZE)
 }
 
 fn reserve_frame_list(pages: NonZeroUsize) -> Result<Vec<Frame>, RegionCreateError> {

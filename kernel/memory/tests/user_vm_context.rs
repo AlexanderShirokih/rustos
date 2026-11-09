@@ -5,6 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{make_range, nz};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
 use memory::{
     AccessMask, FrameBitmap, MemFlags, MemoryRegion, UnmapRangeError,
@@ -15,7 +16,7 @@ use memory::{
     testing::{PageMapper, UnmapCall},
     user_vm_allocator::{MappingBacking, MappingTag, UserVmAllocator, UserVmEntry},
     user_vm_context::UserVmContext,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    virtual_address::PageAlignedVirtualAddress,
 };
 
 const PAGE: usize = memory::PAGE_SIZE.get();
@@ -24,8 +25,7 @@ const REGION_PA: usize = 0x8000_0000;
 
 fn region() -> Arc<MemoryRegion> {
     Arc::new(MemoryRegion::create_physical_device(
-        PageAlignedAddress::from_usize(REGION_PA).unwrap(),
-        nz(PAGE),
+        MemoryRange::new(PageAlignedAddress::from_usize(REGION_PA).unwrap(), nz(PAGE)).unwrap(),
         AccessMask::RW,
     ))
 }
@@ -48,12 +48,19 @@ fn page_va(page: usize) -> PageAlignedVirtualAddress {
     PageAlignedVirtualAddress::from_usize(ARENA + page * PAGE).unwrap()
 }
 
+fn pages(first: usize, count: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    MemoryRange::new(page_va(first), nz(count * PAGE)).unwrap()
+}
+
+fn one_page(base: PageAlignedVirtualAddress) -> MemoryRange<PageAlignedVirtualAddress> {
+    MemoryRange::new(base, nz(PAGE)).unwrap()
+}
+
 fn map_page(mapper: &PageMapper, base: PageAlignedVirtualAddress) {
     mapper
         .map_exact(
-            base,
+            one_page(base),
             PageAlignedAddress::from_usize(REGION_PA).unwrap(),
-            PAGE,
             MemFlags::user_rw(),
         )
         .unwrap();
@@ -61,11 +68,12 @@ fn map_page(mapper: &PageMapper, base: PageAlignedVirtualAddress) {
 
 fn setup() -> (UserVmContext, Arc<PageMapper>, PageAlignedVirtualAddress) {
     let mapper = Arc::new(PageMapper::new());
-    let mut alloc = UserVmAllocator::new(page_va(0), VirtualAddress::new(ARENA + 16 * PAGE));
+    let mut alloc = UserVmAllocator::new(pages(0, 16));
     let base = alloc
         .allocate(nz(PAGE), UserVmEntry::mapping(mapping_tag()))
         .unwrap()
-        .base();
+        .range()
+        .start();
     map_page(&mapper, base);
     let ctx = UserVmContext::new(mapper.clone(), Arc::new(MutexCell::new(alloc)));
     (ctx, mapper, base)
@@ -77,12 +85,11 @@ fn setup_reserve_4_to_8_with_mapping_at_5()
     let base = page_va(5);
     ctx.allocator().with_lock(|allocator| {
         allocator
-            .allocate_at(page_va(4), nz(4 * PAGE), UserVmEntry::Reserve)
+            .allocate_at(pages(4, 4), UserVmEntry::Reserve)
             .unwrap();
         allocator
             .split(
-                base,
-                nz(PAGE),
+                one_page(base),
                 UserVmEntry::Mapping {
                     tag: mapping_tag(),
                     in_reserve: true,
@@ -102,8 +109,8 @@ fn reserves_as_page_pages(ctx: &UserVmContext) -> Vec<(usize, usize)> {
             .filter(|range| range.tag().is_reserve())
             .map(|range| {
                 (
-                    (range.base().as_usize() - ARENA) / PAGE,
-                    range.pages().get(),
+                    (range.range().start().as_usize() - ARENA) / PAGE,
+                    range.range().page_count(),
                 )
             })
             .collect()
@@ -113,7 +120,7 @@ fn reserves_as_page_pages(ctx: &UserVmContext) -> Vec<(usize, usize)> {
 #[test]
 fn unmap_range_unmaps_and_frees() {
     let (ctx, mapper, base) = setup();
-    ctx.unmap_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
 
     assert_eq!(
         mapper.unmaps(),
@@ -123,14 +130,14 @@ fn unmap_range_unmaps_and_frees() {
         }]
     );
     ctx.allocator()
-        .with_lock(|a| assert!(a.lookup(base, nz(PAGE)).is_err()));
+        .with_lock(|a| assert!(a.lookup(one_page(base)).is_err()));
 }
 
 #[test]
 fn unmap_range_is_idempotent() {
     let (ctx, mapper, base) = setup();
-    ctx.unmap_range(base, nz(PAGE), |_| true);
-    ctx.unmap_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
 
     assert_eq!(mapper.unmaps().len(), 1);
 }
@@ -159,7 +166,7 @@ fn revocation_reserves_va_without_retaining_the_region() {
     let held_region = ctx.allocator().with_lock(|allocator| {
         Arc::downgrade(
             allocator
-                .lookup(base, nz(PAGE))
+                .lookup(one_page(base))
                 .unwrap()
                 .tag()
                 .as_mapping()
@@ -170,19 +177,19 @@ fn revocation_reserves_va_without_retaining_the_region() {
                 .unwrap(),
         )
     });
-    ctx.revoke_range(base, nz(PAGE), |_| true);
+    ctx.revoke_range(one_page(base), |_| true);
     assert!(held_region.upgrade().is_none());
     ctx.allocator().with_lock(|allocator| {
-        let revoked = allocator.lookup(base, nz(PAGE)).unwrap();
+        let revoked = allocator.lookup(one_page(base)).unwrap();
         assert!(revoked.tag().as_mapping().unwrap().backing.is_none());
         let next = allocator
             .allocate(nz(PAGE), UserVmEntry::mapping(mapping_tag()))
             .unwrap();
-        assert_ne!(next.base(), base);
+        assert_ne!(next.range().start(), base);
     });
-    ctx.unmap_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
     ctx.allocator()
-        .with_lock(|allocator| assert!(allocator.lookup(base, nz(PAGE)).is_err()));
+        .with_lock(|allocator| assert!(allocator.lookup(one_page(base)).is_err()));
     assert_eq!(mapper.unmaps().len(), 1);
 }
 
@@ -191,7 +198,7 @@ fn unmap_range_returns_reserve_mapping_to_reserve() {
     let (ctx, mapper, base) = setup_reserve_4_to_8_with_mapping_at_5();
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 1), (6, 2)]);
 
-    ctx.unmap_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
 
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 4)]);
     assert!(
@@ -205,9 +212,9 @@ fn unmap_range_returns_reserve_mapping_to_reserve() {
 #[test]
 fn unmap_range_returns_revoked_reserve_mapping_to_reserve() {
     let (ctx, _mapper, base) = setup_reserve_4_to_8_with_mapping_at_5();
-    ctx.revoke_range(base, nz(PAGE), |_| true);
+    ctx.revoke_range(one_page(base), |_| true);
     ctx.allocator().with_lock(|allocator| {
-        let revoked = allocator.lookup(base, nz(PAGE)).unwrap().tag();
+        let revoked = allocator.lookup(one_page(base)).unwrap().tag();
         assert!(matches!(
             revoked,
             UserVmEntry::Mapping {
@@ -217,7 +224,7 @@ fn unmap_range_returns_revoked_reserve_mapping_to_reserve() {
         ));
     });
 
-    ctx.unmap_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
 
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 4)]);
 }
@@ -225,20 +232,17 @@ fn unmap_range_returns_revoked_reserve_mapping_to_reserve() {
 #[test]
 fn free_range_releases_reserve_subrange_to_arena() {
     let (ctx, _mapper, base) = setup_reserve_4_to_8_with_mapping_at_5();
-    assert_eq!(
-        ctx.free_range(page_va(5), nz(2 * PAGE)),
-        Err(RangeError::NotFound)
-    );
+    assert_eq!(ctx.free_range(pages(5, 2)), Err(RangeError::NotFound));
 
-    ctx.free_range(page_va(7), nz(PAGE)).unwrap();
-    ctx.free_range(base, nz(PAGE)).unwrap();
+    ctx.free_range(pages(7, 1)).unwrap();
+    ctx.free_range(one_page(base)).unwrap();
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 3)]);
-    ctx.free_range(page_va(4), nz(3 * PAGE)).unwrap();
+    ctx.free_range(pages(4, 3)).unwrap();
 
     assert!(reserves_as_page_pages(&ctx).is_empty());
     ctx.allocator().with_lock(|allocator| {
         allocator
-            .allocate_at(page_va(4), nz(4 * PAGE), UserVmEntry::Reserve)
+            .allocate_at(pages(4, 4), UserVmEntry::Reserve)
             .unwrap();
     });
 }
@@ -263,12 +267,12 @@ fn drain_releases_reserve_with_mapping_inside() {
 fn unmap_range_skips_reserve_and_foreign_mapping() {
     let (ctx, _mapper, base) = setup_reserve_4_to_8_with_mapping_at_5();
 
-    ctx.unmap_range(base, nz(PAGE), |_| false);
-    ctx.unmap_range(page_va(4), nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| false);
+    ctx.unmap_range(pages(4, 1), |_| true);
 
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 1), (6, 2)]);
     ctx.allocator()
-        .with_lock(|allocator| assert!(allocator.lookup(base, nz(PAGE)).is_ok()));
+        .with_lock(|allocator| assert!(allocator.lookup(one_page(base)).is_ok()));
 }
 
 #[test]
@@ -281,16 +285,16 @@ fn install_range_returns_reserve_range_on_install_failure() {
         };
 
         allocator
-            .split(page_va(6), nz(PAGE), entry)
-            .map(|range| range.base())
+            .split(pages(6, 1), entry)
+            .map(|range| range.range())
     };
 
-    let failed = ctx.install_range(nz(PAGE), place, |_, _| Err(RangeError::NotFound));
+    let failed = ctx.install_range(place, |_, _| Err(RangeError::NotFound));
     assert_eq!(failed, Err(RangeError::NotFound));
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 1), (6, 2)]);
 
-    let installed = ctx.install_range(nz(PAGE), place, |_, _| Ok(()));
-    assert_eq!(installed, Ok(page_va(6)));
+    let installed = ctx.install_range(place, |_, _| Ok(()));
+    assert_eq!(installed, Ok(pages(6, 1)));
     assert_eq!(reserves_as_page_pages(&ctx), [(4, 1), (7, 1)]);
 }
 
@@ -318,19 +322,16 @@ fn setup_split_virtual_mapping() -> (UserVmContext, Arc<PageMapper>, Arc<MemoryR
     let region = virtual_region(4);
     let base = ctx.allocator().with_lock(|allocator| {
         allocator
-            .allocate_at(
-                page_va(1),
-                nz(4 * PAGE),
-                UserVmEntry::mapping(tag_of(&region)),
-            )
+            .allocate_at(pages(1, 4), UserVmEntry::mapping(tag_of(&region)))
             .unwrap()
-            .base()
+            .range()
+            .start()
     });
     region
         .install(mapper.as_ref(), base, MemFlags::user_rw())
         .unwrap();
 
-    ctx.unmap_to_reserve(page_va(2), nz(2 * PAGE)).unwrap();
+    ctx.unmap_to_reserve(pages(2, 2)).unwrap();
 
     (ctx, mapper, region)
 }
@@ -348,8 +349,8 @@ fn layout(ctx: &UserVmContext) -> Vec<(usize, usize, &'static str)> {
                     UserVmEntry::IpcBuffer(_) => "ipc buffer",
                 };
                 (
-                    (range.base().as_usize() - ARENA) / PAGE,
-                    range.pages().get(),
+                    (range.range().start().as_usize() - ARENA) / PAGE,
+                    range.range().page_count(),
                     kind,
                 )
             })
@@ -379,7 +380,7 @@ fn unmap_to_reserve_leaves_two_parts_sharing_the_region() {
     );
     ctx.allocator().with_lock(|allocator| {
         for page in [1, 4] {
-            let part = allocator.lookup(page_va(page), nz(PAGE)).unwrap();
+            let part = allocator.lookup(pages(page, 1)).unwrap();
             assert!(backed_by(&region)(part.tag().as_mapping().unwrap()));
         }
     });
@@ -395,12 +396,12 @@ fn revocation_after_split_unmaps_every_part_and_spares_the_hole() {
             tag: tag_of(&hole),
             in_reserve: true,
         };
-        allocator.split(page_va(2), nz(PAGE), entry).unwrap();
+        allocator.split(pages(2, 1), entry).unwrap();
     });
     hole.install(mapper.as_ref(), page_va(2), MemFlags::user_rw())
         .unwrap();
 
-    ctx.revoke_range(page_va(1), nz(4 * PAGE), backed_by(&region));
+    ctx.revoke_range(pages(1, 4), backed_by(&region));
 
     assert_eq!(
         layout(&ctx),
@@ -419,7 +420,7 @@ fn revocation_after_split_unmaps_every_part_and_spares_the_hole() {
 fn unmap_range_after_split_releases_every_part() {
     let (ctx, _mapper, region) = setup_split_virtual_mapping();
 
-    ctx.unmap_range(page_va(1), nz(4 * PAGE), backed_by(&region));
+    ctx.unmap_range(pages(1, 4), backed_by(&region));
 
     assert_eq!(layout(&ctx), [(0, 1, "mapping"), (2, 2, "reserve")]);
     assert_eq!(Arc::strong_count(&region), 1);
@@ -430,41 +431,40 @@ fn unmap_to_reserve_refuses_to_split_live_physical_mapping() {
     let (ctx, mapper, base) = setup();
     ctx.allocator().with_lock(|allocator| {
         allocator
-            .allocate_at(page_va(1), nz(PAGE), UserVmEntry::Reserve)
+            .allocate_at(pages(1, 1), UserVmEntry::Reserve)
             .unwrap();
     });
 
     assert_eq!(
-        ctx.unmap_to_reserve(page_va(1), nz(2 * PAGE)),
+        ctx.unmap_to_reserve(pages(1, 2)),
         Err(UnmapRangeError::Range(RangeError::NotFound))
     );
     assert_eq!(
-        ctx.unmap_to_reserve(page_va(0), nz(3 * PAGE)),
+        ctx.unmap_to_reserve(pages(0, 3)),
         Err(UnmapRangeError::Range(RangeError::NotFound))
     );
     let physical = Arc::new(MemoryRegion::create_physical_device(
-        PageAlignedAddress::from_usize(REGION_PA).unwrap(),
-        nz(2 * PAGE),
+        MemoryRange::new(
+            PageAlignedAddress::from_usize(REGION_PA).unwrap(),
+            nz(2 * PAGE),
+        )
+        .unwrap(),
         AccessMask::RW,
     ));
     ctx.allocator().with_lock(|allocator| {
         allocator
-            .allocate_at(
-                page_va(2),
-                nz(2 * PAGE),
-                UserVmEntry::mapping(tag_of(&physical)),
-            )
+            .allocate_at(pages(2, 2), UserVmEntry::mapping(tag_of(&physical)))
             .unwrap();
     });
     assert_eq!(
-        ctx.unmap_to_reserve(page_va(1), nz(2 * PAGE)),
+        ctx.unmap_to_reserve(pages(1, 2)),
         Err(UnmapRangeError::SplitsBlockMapping)
     );
     assert!(mapper.unmaps().is_empty());
 
-    ctx.revoke_range(page_va(2), nz(2 * PAGE), |_| true);
-    ctx.unmap_to_reserve(page_va(1), nz(2 * PAGE)).unwrap();
-    ctx.unmap_to_reserve(base, nz(PAGE)).unwrap();
+    ctx.revoke_range(pages(2, 2), |_| true);
+    ctx.unmap_to_reserve(pages(1, 2)).unwrap();
+    ctx.unmap_to_reserve(one_page(base)).unwrap();
     assert_eq!(layout(&ctx), [(0, 3, "reserve"), (3, 1, "revoked")]);
 }
 
@@ -477,25 +477,26 @@ fn ipc_buffer_survives_process_calls_until_unmap_ipc_buffer() {
         allocator
             .allocate(nz(PAGE), UserVmEntry::IpcBuffer(buffer))
             .unwrap()
-            .base()
+            .range()
+            .start()
     });
     map_page(&mapper, base);
     assert_eq!(base, page_va(1));
 
     let refused = Err(UnmapRangeError::Range(RangeError::NotFound));
-    assert_eq!(ctx.free_range(base, nz(PAGE)), Err(RangeError::NotFound));
-    assert_eq!(ctx.unmap_to_reserve(page_va(0), nz(2 * PAGE)), refused);
+    assert_eq!(ctx.free_range(one_page(base)), Err(RangeError::NotFound));
+    assert_eq!(ctx.unmap_to_reserve(pages(0, 2)), refused);
     assert_eq!(
         ctx.allocator()
-            .with_lock(|allocator| UserVmContext::check_replace(allocator, base, nz(PAGE))),
+            .with_lock(|allocator| UserVmContext::check_replace(allocator, one_page(base))),
         refused
     );
-    ctx.unmap_range(base, nz(PAGE), |_| true);
-    ctx.revoke_range(base, nz(PAGE), |_| true);
+    ctx.unmap_range(one_page(base), |_| true);
+    ctx.revoke_range(one_page(base), |_| true);
     assert!(mapper.unmaps().is_empty());
     assert!(held.upgrade().is_some());
 
-    ctx.unmap_ipc_buffer(base, nz(PAGE));
+    ctx.unmap_ipc_buffer(one_page(base));
     assert!(held.upgrade().is_none());
     assert_eq!(
         mapper.unmaps(),
@@ -505,16 +506,16 @@ fn ipc_buffer_survives_process_calls_until_unmap_ipc_buffer() {
         }]
     );
     ctx.allocator()
-        .with_lock(|allocator| assert!(allocator.lookup(base, nz(PAGE)).is_err()));
+        .with_lock(|allocator| assert!(allocator.lookup(one_page(base)).is_err()));
 }
 
 #[test]
 fn unmap_ipc_buffer_skips_mapping_at_the_same_base() {
     let (ctx, mapper, base) = setup();
 
-    ctx.unmap_ipc_buffer(base, nz(PAGE));
+    ctx.unmap_ipc_buffer(one_page(base));
 
     assert!(mapper.unmaps().is_empty());
     ctx.allocator()
-        .with_lock(|allocator| assert!(allocator.lookup(base, nz(PAGE)).is_ok()));
+        .with_lock(|allocator| assert!(allocator.lookup(one_page(base)).is_ok()));
 }

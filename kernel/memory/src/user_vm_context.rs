@@ -2,8 +2,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::num::NonZeroUsize;
 
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
 
 use crate::{
@@ -61,17 +61,16 @@ impl UserVmContext {
         &self.allocator
     }
 
-    /// Снимает страницы каждого отображения внутри `[base, base + size)`, для которого
-    /// `belongs` истинен, и освобождает его VA. Отображение из резерва возвращает диапазон
-    /// резерву, прочее - арене. Прочие записи остаются.
+    /// Снимает страницы каждого отображения внутри `range`, для которого `belongs` истинен,
+    /// и освобождает его VA. Отображение из резерва возвращает диапазон резерву, прочее -
+    /// арене. Прочие записи остаются.
     pub fn unmap_range(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         belongs: impl Fn(&MappingTag) -> bool,
     ) {
-        self.for_owned_parts(base, size, belongs, |allocator, part, part_size| {
-            let _ = self.release(allocator, part, part_size);
+        self.for_owned_parts(range, belongs, |allocator, part| {
+            let _ = self.release(allocator, part);
         });
     }
 
@@ -80,14 +79,12 @@ impl UserVmContext {
     /// тем же тегом. Отказ записи не меняет.
     pub fn unmap_to_reserve(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), UnmapRangeError> {
         self.allocator.with_lock(|allocator| {
             self.clear(
                 allocator,
-                base,
-                size,
+                range,
                 UserVmEntry::Reserve,
                 UserVmEntry::is_reserve,
             )
@@ -101,50 +98,46 @@ impl UserVmContext {
     pub fn replace_locked(
         &self,
         allocator: &mut UserVmAllocator,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         entry: UserVmEntry,
     ) -> Result<AllocatedRange<UserVmEntry>, UnmapRangeError> {
-        self.clear(allocator, base, size, entry, |_| false)
+        self.clear(allocator, range, entry, |_| false)
     }
 
     /// Отказывает так же, как [`replace_locked`](Self::replace_locked) того же диапазона, не
     /// меняя записей.
     pub fn check_replace(
         allocator: &UserVmAllocator,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), UnmapRangeError> {
-        allocator.ensure_replace_room(base, size, |_| false)?;
+        allocator.ensure_replace_room(range, |_| false)?;
 
-        let end = base.as_usize().saturating_add(size.get());
-
-        check_covering(allocator.covering(base, size)?, base, end)
+        check_covering(allocator.covering(range)?, range)
     }
 
     fn clear(
         &self,
         allocator: &mut UserVmAllocator,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         entry: UserVmEntry,
         mergeable: impl Fn(&UserVmEntry) -> bool,
     ) -> Result<AllocatedRange<UserVmEntry>, UnmapRangeError> {
-        let end = base.as_usize().saturating_add(size.get());
-
-        allocator.replace(base, size, entry, mergeable, |covering| {
-            check_covering(covering, base, end)?;
+        allocator.replace(range, entry, mergeable, |covering| {
+            check_covering(covering, range)?;
 
             // Замена отпускает регионы снятых отображений, поэтому их листья снимаются раньше.
-            for range in covering {
-                if range.tag().as_mapping().is_none() {
+            for allocated in covering {
+                if allocated.tag().as_mapping().is_none() {
                     continue;
                 }
 
-                let from = range.base().max(base);
-                let to = range.end_va().as_usize().min(end);
-                if let Some(part_size) = NonZeroUsize::new(to.saturating_sub(from.as_usize())) {
-                    self.unmap_pages(from, part_size);
+                let part = allocated.range();
+                let common = MemoryRange::from_bounds(
+                    part.start().max(range.start()),
+                    part.end().min(range.end()),
+                );
+                if let Some(common) = common {
+                    self.unmap_pages(common);
                 }
             }
 
@@ -157,60 +150,58 @@ impl UserVmContext {
     /// [`unmap_range`](Self::unmap_range).
     pub fn install_range<E>(
         &self,
-        size: NonZeroUsize,
-        place: impl FnOnce(&mut UserVmAllocator) -> Result<PageAlignedVirtualAddress, E>,
-        install: impl FnOnce(&dyn MemoryMapper, PageAlignedVirtualAddress) -> Result<(), E>,
-    ) -> Result<PageAlignedVirtualAddress, E> {
+        place: impl FnOnce(&mut UserVmAllocator) -> Result<MemoryRange<PageAlignedVirtualAddress>, E>,
+        install: impl FnOnce(&dyn MemoryMapper, MemoryRange<PageAlignedVirtualAddress>) -> Result<(), E>,
+    ) -> Result<MemoryRange<PageAlignedVirtualAddress>, E> {
         self.allocator.with_lock(|allocator| {
-            let base = place(allocator)?;
-            if let Err(error) = install(&*self.mapper, base) {
-                let _ = self.release(allocator, base, size);
+            let range = place(allocator)?;
+            if let Err(error) = install(&*self.mapper, range) {
+                let _ = self.release(allocator, range);
                 return Err(error);
             }
 
-            Ok(base)
+            Ok(range)
         })
     }
 
-    /// Освобождает запись с той же базой и размером по правилу
+    /// Освобождает запись, равную `range`, по правилу
     /// [`unmap_range`](Self::unmap_range) либо поддиапазон одной записи резерва в арену.
     /// IPC-буфер и иной диапазон дают [`RangeError::NotFound`], нехватка места под остатки
     /// резерва - [`RangeError::OutOfSlots`].
     pub fn free_range(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), RangeError> {
         self.allocator.with_lock(|allocator| {
             if allocator
-                .lookup(base, size)
-                .is_ok_and(|range| range.tag().is_ipc_buffer())
+                .lookup(range)
+                .is_ok_and(|allocated| allocated.tag().is_ipc_buffer())
             {
                 return Err(RangeError::NotFound);
             }
 
-            match self.release(allocator, base, size) {
+            match self.release(allocator, range) {
                 Err(RangeError::NotFound) => {
-                    if !allocator.lookup_containing(base, size)?.tag().is_reserve() {
+                    if !allocator.lookup_containing(range)?.tag().is_reserve() {
                         return Err(RangeError::NotFound);
                     }
 
-                    allocator.free_subrange(base, size)
+                    allocator.free_subrange(range)
                 }
                 result => result,
             }
         })
     }
 
-    /// Снимает страницы IPC-буфера с той же базой и размером и освобождает его VA в арену.
-    /// Иная запись либо её отсутствие проходит без последствий.
-    pub fn unmap_ipc_buffer(&self, base: PageAlignedVirtualAddress, size: NonZeroUsize) {
+    /// Снимает страницы IPC-буфера, равного `range`, и освобождает его VA в арену. Иная
+    /// запись либо её отсутствие проходит без последствий.
+    pub fn unmap_ipc_buffer(&self, range: MemoryRange<PageAlignedVirtualAddress>) {
         self.allocator.with_lock(|allocator| {
             if allocator
-                .lookup(base, size)
-                .is_ok_and(|range| range.tag().is_ipc_buffer())
+                .lookup(range)
+                .is_ok_and(|allocated| allocated.tag().is_ipc_buffer())
             {
-                let _ = self.release(allocator, base, size);
+                let _ = self.release(allocator, range);
             }
         });
     }
@@ -218,45 +209,43 @@ impl UserVmContext {
     fn release(
         &self,
         allocator: &mut UserVmAllocator,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), RangeError> {
-        let to_reserve = match allocator.lookup(base, size)?.tag() {
+        let to_reserve = match allocator.lookup(range)?.tag() {
             UserVmEntry::Reserve => false,
             UserVmEntry::IpcBuffer(_) => {
-                self.unmap_pages(base, size);
+                self.unmap_pages(range);
                 false
             }
             UserVmEntry::Mapping { in_reserve, .. } => {
-                self.unmap_pages(base, size);
+                self.unmap_pages(range);
                 *in_reserve
             }
         };
         if !to_reserve {
-            allocator.free(base, size)?;
+            allocator.free(range)?;
             return Ok(());
         }
 
-        *allocator.tag_mut(base, size)? = UserVmEntry::Reserve;
-        allocator.merge_neighbors(base, size, UserVmEntry::is_reserve)?;
+        *allocator.tag_mut(range)? = UserVmEntry::Reserve;
+        allocator.merge_neighbors(range, UserVmEntry::is_reserve)?;
 
         Ok(())
     }
 
-    /// Отзывает доступ к страницам каждого отображения внутри `[base, base + size)`, для
-    /// которого `belongs` истинен, сохраняя VA до явного освобождения. Проверка владельца и
-    /// снятие страниц атомарны относительно освобождения и повторного выделения того же VA
-    /// другим потоком процесса.
+    /// Отзывает доступ к страницам каждого отображения внутри `range`, для которого
+    /// `belongs` истинен, сохраняя VA до явного освобождения. Проверка владельца и снятие
+    /// страниц атомарны относительно освобождения и повторного выделения того же VA другим
+    /// потоком процесса.
     pub fn revoke_range(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         belongs: impl Fn(&MappingTag) -> bool,
     ) {
-        self.for_owned_parts(base, size, belongs, |allocator, part, part_size| {
-            self.unmap_pages(part, part_size);
+        self.for_owned_parts(range, belongs, |allocator, part| {
+            self.unmap_pages(part);
 
-            let tag = allocator.tag_mut(part, part_size).ok();
+            let tag = allocator.tag_mut(part).ok();
             if let Some(tag) = tag.and_then(UserVmEntry::as_mapping_mut) {
                 tag.backing = None;
             }
@@ -265,27 +254,26 @@ impl UserVmContext {
 
     fn for_owned_parts(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         belongs: impl Fn(&MappingTag) -> bool,
-        mut action: impl FnMut(&mut UserVmAllocator, PageAlignedVirtualAddress, NonZeroUsize),
+        mut action: impl FnMut(&mut UserVmAllocator, MemoryRange<PageAlignedVirtualAddress>),
     ) {
         self.allocator.with_lock(|allocator| {
             let parts: Vec<_> = allocator
-                .within(base, size)
+                .within(range)
                 .iter()
-                .filter(|range| range.tag().as_mapping().is_some_and(&belongs))
-                .filter_map(|range| Some((range.base(), NonZeroUsize::new(range.size_bytes())?)))
+                .filter(|allocated| allocated.tag().as_mapping().is_some_and(&belongs))
+                .map(AllocatedRange::range)
                 .collect();
 
-            for (part, part_size) in parts {
-                action(allocator, part, part_size);
+            for part in parts {
+                action(allocator, part);
             }
         });
     }
 
-    fn unmap_pages(&self, base: PageAlignedVirtualAddress, size: NonZeroUsize) {
-        match self.mapper.unmap(base, size.get()) {
+    fn unmap_pages(&self, range: MemoryRange<PageAlignedVirtualAddress>) {
+        match self.mapper.unmap(range) {
             Ok(()) | Err(MemoryUnmappingError::NotMapped) => {}
             Err(error) => {
                 debug_assert!(false, "unexpected unmap error: {error:?}");
@@ -299,15 +287,14 @@ impl UserVmContext {
             allocator
                 .allocated()
                 .iter()
-                .map(|range| (range.base(), range.pages()))
+                .map(AllocatedRange::range)
                 .collect()
         });
-        for (base, pages) in ranges {
-            let size = pages.saturating_mul(crate::PAGE_SIZE);
+        for range in ranges {
             self.allocator.with_lock(|allocator| {
-                if allocator.lookup(base, size).is_ok() {
-                    self.unmap_pages(base, size);
-                    let _ = allocator.free(base, size);
+                if allocator.lookup(range).is_ok() {
+                    self.unmap_pages(range);
+                    let _ = allocator.free(range);
                 }
             });
         }
@@ -326,8 +313,7 @@ impl UserVmContext {
 
 fn check_covering(
     covering: &[AllocatedRange<UserVmEntry>],
-    base: PageAlignedVirtualAddress,
-    end: usize,
+    range: MemoryRange<PageAlignedVirtualAddress>,
 ) -> Result<(), UnmapRangeError> {
     if covering.iter().any(|range| range.tag().is_ipc_buffer()) {
         return Err(RangeError::NotFound.into());
@@ -341,12 +327,12 @@ fn check_covering(
             .is_some_and(|backing| !backing.region.page_granular())
     };
 
-    let first_cut = covering
-        .first()
-        .is_some_and(|range| range.base() < base && splits_blocks(range));
+    let first_cut = covering.first().is_some_and(|allocated| {
+        allocated.range().start() < range.start() && splits_blocks(allocated)
+    });
     let last_cut = covering
         .last()
-        .is_some_and(|range| range.end_va().as_usize() > end && splits_blocks(range));
+        .is_some_and(|allocated| allocated.range().end() > range.end() && splits_blocks(allocated));
 
     if first_cut || last_cut {
         return Err(UnmapRangeError::SplitsBlockMapping);

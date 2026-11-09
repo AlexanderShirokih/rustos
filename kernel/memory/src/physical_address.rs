@@ -1,13 +1,9 @@
-use core::fmt::{Debug, Display, Formatter, LowerHex};
+use core::{
+    fmt::{Debug, Display, Formatter, LowerHex},
+    num::NonZeroUsize,
+};
 
-use crate::aligned::{Address, Aligned};
-
-impl Address for PhysicalAddress {
-    #[inline]
-    fn as_usize(self) -> usize {
-        self.0
-    }
-}
+use crate::aligned::Aligned;
 
 /// Адрес физической памяти без гарантии выравнивания.
 #[repr(transparent)]
@@ -61,6 +57,18 @@ impl PhysicalAddress {
     }
 }
 
+impl io::Address for PhysicalAddress {
+    type Size = NonZeroUsize;
+
+    fn checked_add(self, size: NonZeroUsize) -> Option<Self> {
+        self.0.checked_add(size.get()).map(Self)
+    }
+
+    fn size_to(self, end: Self) -> Option<NonZeroUsize> {
+        io::Address::size_to(self.0, end.0)
+    }
+}
+
 impl Display for PhysicalAddress {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.write_fmt(format_args!("0x{:x}", self.0))
@@ -69,6 +77,12 @@ impl Display for PhysicalAddress {
 impl Debug for PhysicalAddress {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         write!(f, "PhysicalAddress({self})")
+    }
+}
+
+impl From<PhysicalAddress> for usize {
+    fn from(address: PhysicalAddress) -> Self {
+        address.0
     }
 }
 
@@ -157,10 +171,40 @@ impl<const SHIFT: u8> Debug for AlignedPhysicalAddress<SHIFT> {
     }
 }
 
-impl<const SHIFT: u8> Address for AlignedPhysicalAddress<SHIFT> {
-    #[inline]
-    fn as_usize(self) -> usize {
-        self.0
+impl<const SHIFT: u8> io::Address for AlignedPhysicalAddress<SHIFT> {
+    type Size = NonZeroUsize;
+
+    fn checked_add(self, size: NonZeroUsize) -> Option<Self> {
+        if !size.get().is_multiple_of(Self::ALIGNMENT) {
+            return None;
+        }
+
+        self.0.checked_add(size.get()).map(Self)
+    }
+
+    fn size_to(self, end: Self) -> Option<NonZeroUsize> {
+        io::Address::size_to(self.0, end.0)
+    }
+}
+
+impl io::PageAddress for PageAlignedAddress {
+    type Unaligned = PhysicalAddress;
+
+    const PAGE: NonZeroUsize = crate::PAGE_SIZE;
+
+    fn page_down(address: PhysicalAddress) -> Self {
+        Self::aligned_down(address)
+    }
+
+    fn page_up(address: PhysicalAddress) -> Option<Self> {
+        address
+            .0
+            .checked_next_multiple_of(Self::ALIGNMENT)
+            .map(Self)
+    }
+
+    fn page_count(size: NonZeroUsize) -> usize {
+        size.get() / Self::ALIGNMENT
     }
 }
 
@@ -185,6 +229,11 @@ pub type PageAlignedAddress = AlignedPhysicalAddress<12>; // 4KB страниц�
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+    use std::vec::Vec;
+
+    use io::MemoryRange;
+
     use super::*;
 
     #[test]
@@ -257,6 +306,28 @@ mod tests {
             addr.next_aligned().as_usize() % PageAlignedAddress::ALIGNMENT,
             0
         );
+    }
+
+    #[test]
+    fn two_pages_end_and_enumerate() {
+        let start = PageAlignedAddress::from_usize(0x1000).unwrap();
+        let range = MemoryRange::new(start, NonZeroUsize::new(0x2000).unwrap()).unwrap();
+
+        assert_eq!(range.end().as_usize(), 0x3000);
+        assert_eq!(
+            range
+                .pages()
+                .map(PageAlignedAddress::as_usize)
+                .collect::<Vec<_>>(),
+            [0x1000, 0x2000]
+        );
+    }
+
+    #[test]
+    fn page_range_rejects_partial_page_size() {
+        let start = PageAlignedAddress::from_usize(0x1000).unwrap();
+
+        assert!(MemoryRange::new(start, NonZeroUsize::new(0x800).unwrap()).is_none());
     }
 
     #[test]

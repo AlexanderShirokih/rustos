@@ -4,11 +4,12 @@ use fdt::{
     devicetree::DeviceTree,
     devicetreeext::{NodeExt, NodePath, PropExt, available_path, gives_windows, translate_window},
 };
+use io::MemoryRange;
 use platform_abi::DeviceId;
 
 use crate::{
     binding::{ControllerBinding, ControllerBindings, InterruptSpecifier},
-    platform::{DeviceInterrupt, DeviceMmio, PlatformDescription, ResolveError},
+    platform::{DeviceInterrupt, PlatformDescription, ResolveError},
 };
 
 const CELL_SIZE: usize = size_of::<u32>();
@@ -79,7 +80,7 @@ impl PlatformDescription for DeviceTreePlatform<'_> {
             .ok_or(ResolveError::Malformed)
     }
 
-    fn mmio(&self, device: &DeviceId, resource: u16) -> Result<DeviceMmio, ResolveError> {
+    fn mmio(&self, device: &DeviceId, resource: u16) -> Result<MemoryRange<u64>, ResolveError> {
         let path = self.device(device)?;
         let buses = path.ancestors();
         if !gives_windows(buses, &path.node()) {
@@ -99,11 +100,8 @@ impl PlatformDescription for DeviceTreePlatform<'_> {
         let window = reg
             .try_as_reg(cells, usize::from(resource))
             .ok_or(ResolveError::ResourceOutOfRange)?;
-        let window = translate_window(buses, window).ok_or(ResolveError::Untranslatable)?;
-
-        Ok(DeviceMmio {
-            base: window.offset as u64,
-            size: window.size as u64,
-        })
+        translate_window(buses, window)
+            .map(MemoryRange::<u64>::from)
+            .ok_or(ResolveError::Untranslatable)
     }
 }

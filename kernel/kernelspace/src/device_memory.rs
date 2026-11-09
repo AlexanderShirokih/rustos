@@ -1,7 +1,8 @@
 //! Правило допуска физического диапазона под регион устройства, который ядро выдаёт держателю
 //! `Hardware`.
 
-use core::ops::Range;
+use io::MemoryRange;
+use memory::physical_address::PageAlignedAddress;
 
 /// Причина, по которой правило не допускает диапазон.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +15,6 @@ pub enum RangeRefusal {
 
 /// Правило допуска, которое платформа создаёт при загрузке.
 pub trait DeviceMemoryRule: Send + Sync {
-    /// Решает, выдаётся ли регион над физическими страницами `pages`. Границы `pages`
-    /// выровнены на страницу, диапазон непуст.
-    fn admit(&self, pages: Range<usize>) -> Result<(), RangeRefusal>;
+    /// Решает, выдаётся ли регион над физическими страницами `pages`.
+    fn admit(&self, pages: &MemoryRange<PageAlignedAddress>) -> Result<(), RangeRefusal>;
 }

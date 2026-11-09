@@ -20,6 +20,7 @@ kbase = { workspace = true }
 drivers-common = { workspace = true }
 drivers-common-aarch64 = { workspace = true }
 klog = { workspace = true }
+memory = { workspace = true }
 spin = { workspace = true }
 
 [lints]

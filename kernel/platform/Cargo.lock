@@ -6,6 +6,7 @@ version = 4
 name = "bootstrap-abi"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "log-abi",
  "syscall",
@@ -15,6 +16,7 @@ dependencies = [
 name = "capability"
 version = "0.1.0"
 dependencies = [
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -38,6 +40,7 @@ dependencies = [
  "io",
  "kbase",
  "klog",
+ "memory",
  "spin",
 ]
 
@@ -57,7 +60,9 @@ version = "0.1.0"
 dependencies = [
  "drivers-common",
  "fdt",
+ "io",
  "kernelspace",
+ "memory",
 ]
 
 [[package]]
@@ -115,6 +120,7 @@ dependencies = [
 name = "hal-aarch64-paging"
 version = "0.1.0"
 dependencies = [
+ "io",
  "memory",
 ]
 
@@ -151,6 +157,7 @@ version = "0.1.0"
 name = "ipc"
 version = "0.1.0"
 dependencies = [
+ "io",
  "syscall",
 ]
 
@@ -241,6 +248,7 @@ dependencies = [
 name = "process"
 version = "0.1.0"
 dependencies = [
+ "io",
  "memory",
  "userland",
 ]
@@ -265,6 +273,7 @@ name = "scheduler"
 version = "0.1.0"
 dependencies = [
  "capability",
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -354,12 +363,16 @@ dependencies = [
 [[package]]
 name = "syscall"
 version = "0.1.0"
+dependencies = [
+ "io",
+]
 
 [[package]]
 name = "syscall-kernel"
 version = "0.1.0"
 dependencies = [
  "capability",
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -403,6 +416,7 @@ version = "0.1.0"
 dependencies = [
  "component-abi",
  "elf",
+ "io",
  "syscall",
 ]
 

@@ -12,9 +12,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io"
+version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "ipc"
 version = "0.1.0"
 dependencies = [
+ "io",
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
  "syscall",
@@ -34,6 +42,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "io",
  "ipc",
  "log-abi",
  "rustc-std-workspace-alloc",
@@ -58,6 +67,7 @@ checksum = "aa9c45b374136f52f2d6311062c7146bff20fec063c3f5d46a410bd937746955"
 name = "syscall"
 version = "0.1.0"
 dependencies = [
+ "io",
  "rustc-std-workspace-core",
 ]
 
@@ -65,6 +75,7 @@ dependencies = [
 name = "syscall-user"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "rustc-std-workspace-core",
  "syscall",

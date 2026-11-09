@@ -20,9 +20,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let _ = tree.size();
+    let _ = tree.memory_range();
     for reservation in tree.memory_reservations().take(NODE_LIMIT) {
-        let _ = (reservation.address, reservation.size);
+        let _ = reservation.range;
     }
 
     let Some(root) = tree.root() else {

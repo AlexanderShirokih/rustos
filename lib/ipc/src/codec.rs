@@ -1,8 +1,9 @@
 //! Кодек записи поля: чтение [`WireValue`], запись [`IntoWireValue`] и дескриптор схемы
 //! [`WireTyped`].
 
-use core::num::{NonZeroU16, NonZeroU32};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
+use io::MemoryRange;
 use syscall::ObjectKind;
 
 use crate::{
@@ -114,6 +115,42 @@ macro_rules! nonzero_wire_value {
 
 nonzero_wire_value!(NonZeroU16, u16);
 nonzero_wire_value!(NonZeroU32, u32);
+nonzero_wire_value!(NonZeroU64, u64);
+
+crate::wire_value! {
+    struct RangeRecord {
+        start: u64,
+        size: NonZeroU64,
+    }
+}
+
+/// Нулевой размер и непредставимый конец диапазона - `InvalidValue`.
+impl<'a, R: ReceivedResources> WireValue<'a, R> for MemoryRange<u64> {
+    type Owned = Self;
+
+    fn from_field(data: &'a [u8], frame: &mut R) -> Result<Self, IpcError> {
+        let record = RangeRecord::from_field(data, frame)?;
+
+        MemoryRange::new(record.start, record.size).ok_or(IpcError::InvalidValue)
+    }
+}
+
+impl<R: ReceivedResources> IntoWireValue<R> for MemoryRange<u64> {
+    type Read = Self;
+
+    fn write_into(self, frame: &mut MessageBuf<R>, field_id: u8) -> Result<(), IpcError> {
+        let record = RangeRecord {
+            start: self.start(),
+            size: self.size(),
+        };
+
+        record.write_into(frame, field_id)
+    }
+}
+
+impl WireTyped for MemoryRange<u64> {
+    const WIRE_TYPE: WireType = RangeRecord::WIRE_TYPE;
+}
 
 impl<'a, R: ReceivedResources> WireValue<'a, R> for &'a str {
     type Owned = Self;
@@ -294,6 +331,7 @@ pub(crate) fn outcome_field(data: &[u8]) -> Result<Field<'_>, IpcError> {
 mod tests {
     use std::vec::Vec;
 
+    use io::MemoryRange;
     use syscall::kind;
 
     use super::{IntoWireValue, WireValue};
@@ -374,6 +412,34 @@ mod tests {
             ),
             Err(IpcError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn a_memory_range_travels_as_start_and_size() {
+        let range = MemoryRange::from_bounds(0xa00_0000_u64, 0xa00_1000).expect("range");
+        let (bytes, mut frame) = encode(range);
+        let data = only_field(&bytes);
+
+        let read = <MemoryRange<u64> as WireValue<TestFrame>>::from_field(data, &mut frame);
+        assert_eq!(
+            read.map(|r| (r.start(), r.end())),
+            Ok((0xa00_0000, 0xa00_1000))
+        );
+    }
+
+    #[test]
+    fn an_empty_or_overflowing_memory_range_is_refused() {
+        for (start, size) in [(0x1000_u64, 0_u64), (u64::MAX - 0xfff, 0x1000)] {
+            let mut record: MessageBuf = MessageBuf::new();
+            record.write_field(1, &start.to_le_bytes()).expect("start");
+            record.write_field(2, &size.to_le_bytes()).expect("size");
+            record.finish().expect("finish ok");
+
+            assert_eq!(
+                <MemoryRange<u64> as WireValue<()>>::from_field(record.as_bytes(), &mut ()),
+                Err(IpcError::InvalidValue)
+            );
+        }
     }
 
     crate::wire_value! {

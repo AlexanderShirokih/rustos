@@ -2,30 +2,28 @@
 //! `Resource`/`MemoryRegion`/`Mapping` из EL0 и выдачи региона устройства по диапазону
 //! сессией `Hardware`.
 
-use core::num::NonZeroUsize;
+use core::num::NonZeroU64;
 
 use bootstrap_abi::{DEVICE_RANGE_CLOSED, DEVICE_RANGE_INVALID};
 use fdt::{
     devicetree::DeviceTree,
-    devicetreeext::{
-        AddressSpace, NodeExt, PropExt, find_ram_regions, page_span, translate_window,
-    },
+    devicetreeext::{NodeExt, PropExt, find_ram_regions, translate_window},
 };
+use io::MemoryRange;
 use kernel_objects::{
     Error, Mapping, MemoryRegion, MmioWindow, ReadOnlyMapping, RegionInfo, RegionKind, Resource,
     WriteCombiningMapping,
 };
 use runtime::{MemoryAccess, MemoryProfile, UserMemFlags, process_create};
-use syscall::SyscallError;
+use syscall::{PageAlignedU64, SyscallError};
 
 use crate::{boot_fdt::BootFdt, filesystem::LEAK_ROUNDS};
 
 const PAGE_SIZE: u64 = syscall::PAGE_SIZE as u64;
-const PAGE_BYTES: NonZeroUsize = NonZeroUsize::new(syscall::PAGE_SIZE).unwrap();
 const PATTERN: u64 = 0xDEAD_BEEF_CAFE_BABE;
 const VIRTIO_MMIO: &str = "virtio,mmio";
 
-fn virtio_pages() -> Option<AddressSpace> {
+fn virtio_pages() -> Option<MemoryRange<PageAlignedU64>> {
     let fdt = BootFdt::map();
     let tree = fdt.tree();
     let root = tree.root()?;
@@ -38,10 +36,10 @@ fn virtio_pages() -> Option<AddressSpace> {
                 .is_some_and(|mut compatible| compatible.any(|entry| entry == VIRTIO_MMIO))
         })
         .find_map(|node| node.prop("reg")?.try_as_reg(cells, 0))
-        .and_then(|window| page_span(window, PAGE_BYTES))
+        .and_then(|window| MemoryRange::enclosing(&window.into()))
 }
 
-fn interrupt_controller_pages(tree: &DeviceTree<'_>) -> AddressSpace {
+fn interrupt_controller_pages(tree: &DeviceTree<'_>) -> MemoryRange<PageAlignedU64> {
     let controller = tree
         .root()
         .and_then(|root| root.references("interrupt-parent"))
@@ -59,22 +57,30 @@ fn interrupt_controller_pages(tree: &DeviceTree<'_>) -> AddressSpace {
         .and_then(|window| translate_window(controller.ancestors(), window))
         .expect("interrupt controller has a window");
 
-    page_span(window, PAGE_BYTES).expect("controller window fits the address space")
+    MemoryRange::enclosing(&window.into()).expect("controller window fits the address space")
 }
 
-fn acquire(base: usize, size: usize) -> Option<MemoryRegion> {
+fn bytes(start: u64, size: u64) -> MemoryRange<u64> {
+    MemoryRange::new(start, NonZeroU64::new(size).expect("nonzero size")).expect("range fits u64")
+}
+
+fn first_page(pages: MemoryRange<PageAlignedU64>) -> MemoryRange<u64> {
+    bytes(pages.start().get(), PAGE_SIZE)
+}
+
+fn acquire(window: MemoryRange<u64>) -> Option<MemoryRegion> {
     crate::hardware_session()
         .client()
-        .acquire_device_memory(base as u64, size as u64)
+        .acquire_device_memory(window)
         .wait()
         .ok()
         .map(MemoryRegion::from)
 }
 
-fn refusal(base: usize, size: usize) -> Option<u32> {
+fn refusal(window: MemoryRange<u64>) -> Option<u32> {
     match crate::hardware_session()
         .client()
-        .acquire_device_memory(base as u64, size as u64)
+        .acquire_device_memory(window)
         .wait()
     {
         Err(ipc::CallError::Remote(code)) => Some(code),
@@ -103,8 +109,7 @@ fn memory_capability_target_map_and_inspect() {
     test_harness::check_eq!(
         info,
         RegionInfo {
-            size_bytes: PAGE_SIZE,
-            base: 0,
+            range: bytes(0, PAGE_SIZE),
             kind: RegionKind::Virtual,
             profile: MemoryProfile::Cached,
             access: MemoryAccess::RW,
@@ -121,7 +126,7 @@ fn contiguous_region_reports_its_physical_base() {
 
     let info = region.inspect().expect("inspect region");
 
-    test_harness::check!(info.base != 0);
+    test_harness::check!(info.range.start() != 0);
 }
 
 #[test_harness::test]
@@ -133,8 +138,7 @@ fn a_write_combining_mapping_refuses_a_cached_region_and_returns_the_window() {
             region: resource
                 .create_virtual(PAGE_SIZE, MemoryAccess::RW)
                 .expect("region"),
-            offset: 0,
-            size: PAGE_SIZE,
+            bytes: bytes(0, PAGE_SIZE),
         };
 
         let refused = WriteCombiningMapping::new(window).expect_err("cached window refused");
@@ -151,7 +155,7 @@ fn a_syscall_buffer_in_a_device_mapping_is_an_invalid_argument() {
     let Some(pages) = virtio_pages() else {
         test_harness::skip!("boot fdt describes no virtio,mmio device");
     };
-    let window = acquire(pages.offset, pages.size).expect("device page granted");
+    let window = acquire(pages.cast()).expect("device page granted");
     let page = window
         .slice(0, PAGE_SIZE, MemoryAccess::READ)
         .expect("first page of the window");
@@ -174,13 +178,12 @@ fn a_device_page_is_granted_as_a_region_of_that_range() {
         test_harness::skip!("boot fdt describes no virtio,mmio device");
     };
 
-    let info = acquire(pages.offset, pages.size)
+    let info = acquire(pages.cast())
         .expect("device page granted")
         .inspect()
         .expect("inspect device region");
 
-    test_harness::check_eq!(info.base, pages.offset as u64);
-    test_harness::check_eq!(info.size_bytes, pages.size as u64);
+    test_harness::check_eq!(info.range, pages.cast());
 }
 
 #[test_harness::test]
@@ -190,7 +193,7 @@ fn an_unaligned_range_is_invalid() {
     };
 
     test_harness::check_eq!(
-        refusal(pages.offset + 0x200, 0x200),
+        refusal(bytes(pages.start().get() + 0x200, 0x200)),
         Some(DEVICE_RANGE_INVALID)
     );
 }
@@ -201,12 +204,12 @@ fn a_repeated_request_gets_a_region_of_the_same_pages() {
         test_harness::skip!("boot fdt describes no virtio,mmio device");
     };
 
-    let first = acquire(pages.offset, pages.size).expect("first request granted");
-    let second = acquire(pages.offset, pages.size).expect("second request granted");
+    let first = acquire(pages.cast()).expect("first request granted");
+    let second = acquire(pages.cast()).expect("second request granted");
 
     for region in [first, second] {
         let info = region.inspect().expect("inspect device region");
-        test_harness::check_eq!(info.base, pages.offset as u64);
+        test_harness::check_eq!(info.range.start(), pages.start().get());
     }
 }
 
@@ -216,13 +219,10 @@ fn a_page_of_ram_is_closed() {
     let tree = fdt.tree();
     let ram = find_ram_regions(&tree)
         .and_then(|mut ranges| ranges.next())
-        .and_then(|range| page_span(range, PAGE_BYTES))
+        .and_then(|range| MemoryRange::enclosing(&range.into()))
         .expect("boot fdt describes RAM");
 
-    test_harness::check_eq!(
-        refusal(ram.offset, PAGE_BYTES.get()),
-        Some(DEVICE_RANGE_CLOSED)
-    );
+    test_harness::check_eq!(refusal(first_page(ram)), Some(DEVICE_RANGE_CLOSED));
 }
 
 #[test_harness::test]
@@ -230,10 +230,7 @@ fn the_interrupt_controller_page_is_closed() {
     let fdt = BootFdt::map();
     let controller = interrupt_controller_pages(&fdt.tree());
 
-    test_harness::check_eq!(
-        refusal(controller.offset, PAGE_BYTES.get()),
-        Some(DEVICE_RANGE_CLOSED)
-    );
+    test_harness::check_eq!(refusal(first_page(controller)), Some(DEVICE_RANGE_CLOSED));
 }
 
 #[test_harness::test]

@@ -281,10 +281,7 @@ impl Default for ProcessTable {
 mod tests {
     use core::num::NonZeroU32;
 
-    use memory::{
-        UserVmAllocator,
-        virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
-    };
+    use memory::{UserVmAllocator, virtual_address::PageAlignedVirtualAddress};
 
     use super::*;
 
@@ -302,8 +299,11 @@ mod tests {
 
     fn make_vm() -> UserVmAllocator {
         UserVmAllocator::new(
-            PageAlignedVirtualAddress::from_usize(0x4000_0000).expect("aligned"),
-            VirtualAddress::new(0x4001_0000),
+            io::MemoryRange::from_bounds(
+                PageAlignedVirtualAddress::from_usize(0x4000_0000).expect("aligned"),
+                PageAlignedVirtualAddress::from_usize(0x4001_0000).expect("aligned"),
+            )
+            .expect("arena"),
         )
     }
 

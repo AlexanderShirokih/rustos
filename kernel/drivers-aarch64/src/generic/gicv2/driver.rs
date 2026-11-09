@@ -7,10 +7,12 @@ use alloc::{
 use drivers_common::{
     BootServices, Driver, DriverFactory, DriverRunError, Owners, UncachedPermission,
     probe::{ProbeError, ProbeResult},
-    services::mmio::{MmioAddress, MmioService},
+    services::mmio::MmioService,
 };
 use drivers_common_aarch64::{FdtProbeContext, ProbeContextExt, require_compatible};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
+use memory::physical_address::PhysicalAddress;
 
 use super::{controller::Gicv2Controller, service::GicInterruptsService};
 use crate::register_driver;
@@ -18,8 +20,8 @@ use crate::register_driver;
 /// `Driver`, который мапит GICD/GICC, инициализирует `Gicv2Controller` и
 /// публикует его как `InterruptsService` через `BootServices`.
 pub struct Gicv2 {
-    distributor_address: MmioAddress,
-    cpu_interface_address: MmioAddress,
+    distributor_address: MemoryRange<PhysicalAddress>,
+    cpu_interface_address: MemoryRange<PhysicalAddress>,
 }
 
 // SAFETY: Gicv2 содержит только Mmio (который Sync).
@@ -27,7 +29,10 @@ pub struct Gicv2 {
 unsafe impl Send for Gicv2 {}
 
 impl Gicv2 {
-    pub fn new(distributor_address: MmioAddress, cpu_interface_address: MmioAddress) -> Self {
+    pub fn new(
+        distributor_address: MemoryRange<PhysicalAddress>,
+        cpu_interface_address: MemoryRange<PhysicalAddress>,
+    ) -> Self {
         Self {
             distributor_address,
             cpu_interface_address,
@@ -77,8 +82,8 @@ impl Driver for Gicv2 {
 }
 
 struct Gicv2Factory {
-    gicd: MmioAddress,
-    gicc: MmioAddress,
+    gicd: MemoryRange<PhysicalAddress>,
+    gicc: MemoryRange<PhysicalAddress>,
 }
 
 impl DriverFactory for Gicv2Factory {

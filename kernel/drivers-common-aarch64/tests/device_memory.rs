@@ -1,15 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::unwrap_in_result)]
 
-use core::num::NonZeroUsize;
 use std::collections::BTreeSet;
 
 use drivers_common::DeviceNode;
 use drivers_common_aarch64::{adapt_to_fdt_tree, device_memory::DescribedDeviceMemory};
 use fdt::devicetree::DeviceTree;
 use fdt_test::Token;
+use io::MemoryRange;
 use kernelspace::device_memory::{DeviceMemoryRule, RangeRefusal};
-
-const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(0x1000).unwrap();
+use memory::physical_address::PageAlignedAddress;
 
 const ADDRESS_BITS: u32 = 40;
 
@@ -52,9 +51,14 @@ fn admit(start: usize, end: usize) -> Result<(), RangeRefusal> {
         .filter(|node| node.name().starts_with("claimed"))
         .map(|node| node.id())
         .collect();
-    let rule = DescribedDeviceMemory::new(&dt, &root, &claimed, PAGE_SIZE, ADDRESS_BITS);
+    let rule = DescribedDeviceMemory::new(&dt, &root, &claimed, ADDRESS_BITS);
+    let pages = MemoryRange::from_bounds(
+        PageAlignedAddress::from_usize(start).unwrap(),
+        PageAlignedAddress::from_usize(end).unwrap(),
+    )
+    .unwrap();
 
-    rule.admit(start..end)
+    rule.admit(&pages)
 }
 
 #[test]

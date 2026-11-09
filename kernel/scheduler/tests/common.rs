@@ -21,10 +21,13 @@ use std::{
     vec::Vec,
 };
 
+use io::MemoryRange;
 use memory::{
     frame::Frame,
     frame_allocator::{FrameAllocator, FrameError, ReserveFrameError},
     memory_mapper::AddressSpaceHandle,
+    physical_address::PageAlignedAddress,
+    virtual_address::PageAlignedVirtualAddress,
 };
 use scheduler::{
     ArchContext, ArchCpu, CpuId, CpuLocalError, Priority, ProcessId, StackError, Thread, ThreadId,
@@ -186,6 +189,13 @@ impl ThreadStackAllocator for MockStack {
     }
 }
 
+pub(crate) fn va_range(start: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    PageAlignedVirtualAddress::from_usize(start)
+        .zip(NonZeroUsize::new(size))
+        .and_then(|(start, size)| MemoryRange::new(start, size))
+        .expect("aligned VA range")
+}
+
 pub(crate) fn reset_switches() {
     SWITCH_COUNT.with(|c| c.set(0));
     PREEMPTION_ENABLED.with(|c| c.set(true));
@@ -271,10 +281,9 @@ impl Default for CountingFrameAllocator {
 impl FrameAllocator for CountingFrameAllocator {
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        _to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError> {
-        Ok(from_inclusive)
+        Ok(Frame::from(range.start()))
     }
 
     fn allocate_frame(&self) -> Option<Frame> {

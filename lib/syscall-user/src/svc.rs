@@ -16,6 +16,7 @@
 
 #[cfg(all(target_os = "molecular", target_arch = "aarch64"))]
 use core::arch::asm;
+use core::num::NonZeroU64;
 
 trait Argument {
     fn to_register(self) -> u64;
@@ -36,6 +37,18 @@ impl Argument for u32 {
 impl Argument for u16 {
     fn to_register(self) -> u64 {
         u64::from(self)
+    }
+}
+
+impl Argument for NonZeroU64 {
+    fn to_register(self) -> u64 {
+        self.get()
+    }
+}
+
+impl Argument for PageAlignedU64 {
+    fn to_register(self) -> u64 {
+        self.get()
     }
 }
 
@@ -214,9 +227,10 @@ macro_rules! svc_noreturn {
     }};
 }
 
+use io::MemoryRange;
 use syscall::{
-    Handle, IrqTrigger, MEMORY_MAP_AT, ObjectKind, SyscallError, SyscallOp, Timeout,
-    UserExceptionFrame, UserExceptionHandler, WaitItem, WaitableKind, WakeCount, kind,
+    Handle, IrqTrigger, MEMORY_MAP_AT, ObjectKind, PageAlignedU64, SyscallError, SyscallOp,
+    Timeout, UserExceptionFrame, UserExceptionHandler, WaitItem, WaitableKind, WakeCount, kind,
 };
 
 use crate::IssuedHandle;
@@ -698,7 +712,7 @@ pub fn memory_map(handle: Handle<kind::MemoryRegion>, size_bytes: u64, flags_raw
     unsafe { svc!(SyscallOp::MemoryMap, handle, size_bytes, flags_raw) }
 }
 
-/// Маппит регион `handle`, как [`memory_map`], по page-aligned `va` внутри одной записи
+/// Маппит регион `handle`, как [`memory_map`], на страницы `pages` внутри одной записи
 /// резерва [`memory_reserve`]. Остальная часть записи остаётся резервом.
 ///
 /// Диапазон вне одной записи резерва отвечает `NotFound`, нехватка места под остатки
@@ -706,29 +720,36 @@ pub fn memory_map(handle: Handle<kind::MemoryRegion>, size_bytes: u64, flags_raw
 ///
 /// С [`MEMORY_MAP_REPLACE`](syscall::MEMORY_MAP_REPLACE) в `flags_raw` вызов сначала
 /// снимает маппинги диапазона в резерв, как [`memory_unmap`], и принимает его отказы.
-/// Возврат: `va` либо `-(SyscallError)`.
+/// Возврат: начало `pages` либо `-(SyscallError)`.
 pub fn memory_map_at(
     handle: Handle<kind::MemoryRegion>,
-    size_bytes: u64,
+    pages: MemoryRange<PageAlignedU64>,
     flags_raw: u64,
-    va: u64,
 ) -> i64 {
-    let flags = flags_raw | MEMORY_MAP_AT;
-    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x3. Память не передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryMap, handle, size_bytes, flags, va) }
+    let (size, flags, va) = at_arguments(pages, flags_raw);
+    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x3: handle, size_bytes,
+    // flags, va. Память не передаётся ядру.
+    unsafe { svc!(SyscallOp::MemoryMap, handle, size, flags, va) }
 }
 
-/// Меняет флаги страниц `[va, va + size_bytes)` внутри одного маппинга. `va` выровнен на
-/// страницу, `size_bytes` кратен странице, `flags_raw` - кодировка `RemapFlags`. Вызов не
-/// делит маппинг, часть маппинга снимает [`memory_unmap`].
+/// Меняет флаги страниц `pages` внутри одного маппинга. `flags_raw` - кодировка
+/// `RemapFlags`. Вызов не делит маппинг, часть маппинга снимает [`memory_unmap`].
 ///
 /// Регион остаётся прежним, и handle на этом шаге вызов не проверяет. Расширение доступа
 /// ограничено грантом, снятым при [`memory_map`] либо [`memory_allocate`]. Превышение даёт
 /// `InvalidArgument`, а диапазон вне одного маппинга - `NotFound`.
 /// Возврат: 0 либо `-(SyscallError)`.
-pub fn memory_remap(va: u64, size_bytes: u64, flags_raw: u64) -> i64 {
-    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x2. Память не передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryRemap, va, size_bytes, flags_raw) }
+pub fn memory_remap(pages: MemoryRange<PageAlignedU64>, flags_raw: u64) -> i64 {
+    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x2: va, size_bytes,
+    // flags. Память не передаётся ядру.
+    unsafe {
+        svc!(
+            SyscallOp::MemoryRemap,
+            pages.start(),
+            pages.size(),
+            flags_raw
+        )
+    }
 }
 
 /// Выделяет анонимный регион и сразу маппит его в свободный VA.
@@ -746,7 +767,7 @@ pub fn memory_allocate(resource: Handle<kind::Resource>, size_bytes: u64, flags_
     unsafe { svc!(SyscallOp::MemoryAllocate, resource, size_bytes, flags_raw) }
 }
 
-/// Выделяет анонимный регион, как [`memory_allocate`], и маппит его по page-aligned `va`
+/// Выделяет анонимный регион, как [`memory_allocate`], и маппит его на страницы `pages`
 /// внутри одной записи резерва [`memory_reserve`]. Защитной страницей служит оставленная
 /// часть резерва, и `flags_raw` с
 /// [`MEMORY_ALLOCATE_GUARD_PAGE`](syscall::MEMORY_ALLOCATE_GUARD_PAGE) отвечает
@@ -758,45 +779,52 @@ pub fn memory_allocate(resource: Handle<kind::Resource>, size_bytes: u64, flags_
 /// С [`MEMORY_MAP_REPLACE`](syscall::MEMORY_MAP_REPLACE) в `flags_raw` вызов сначала
 /// снимает маппинги диапазона в резерв, как [`memory_unmap`], и принимает его отказы.
 /// Отказ установки страниц после снятия оставляет диапазон резервом.
-/// Возврат: `va` либо `-(SyscallError)`.
+/// Возврат: начало `pages` либо `-(SyscallError)`.
 pub fn memory_allocate_at(
     resource: Handle<kind::Resource>,
-    size_bytes: u64,
+    pages: MemoryRange<PageAlignedU64>,
     flags_raw: u64,
-    va: u64,
 ) -> i64 {
-    let flags = flags_raw | MEMORY_MAP_AT;
-    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x3. Память не передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryAllocate, resource, size_bytes, flags, va) }
+    let (size, flags, va) = at_arguments(pages, flags_raw);
+    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x3: resource, size_bytes,
+    // flags, va. Память не передаётся ядру.
+    unsafe { svc!(SyscallOp::MemoryAllocate, resource, size, flags, va) }
 }
 
-/// Снимает маппинг по page-aligned `va` длиной `size_bytes` либо освобождает часть резерва.
+fn at_arguments(
+    pages: MemoryRange<PageAlignedU64>,
+    flags_raw: u64,
+) -> (NonZeroU64, u64, PageAlignedU64) {
+    (pages.size(), flags_raw | MEMORY_MAP_AT, pages.start())
+}
+
+/// Снимает маппинг на страницах `pages` либо освобождает часть резерва.
 ///
 /// Маппинг либо его часть, оставленная [`memory_unmap`], снимается только по точной базе и
 /// размеру, а маппинг из резерва возвращает свой диапазон резерву. Резерв принимает любой
 /// поддиапазон одной записи. Прочий диапазон отвечает `NotFound`. Уход последней ссылки на
 /// регион возвращает его страницы аллокатору фреймов, а списанный бюджет - ресурсу.
 /// Возврат: 0 либо `-(SyscallError)`.
-pub fn memory_free(va: u64, size_bytes: u64) -> i64 {
+pub fn memory_free(pages: MemoryRange<PageAlignedU64>) -> i64 {
     // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x1: va, size_bytes. Память не
     // передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryFree, va, size_bytes) }
+    unsafe { svc!(SyscallOp::MemoryFree, pages.start(), pages.size()) }
 }
 
-/// Занимает диапазон VA длиной `size_bytes` без страниц и без расхода бюджета. Нулевой
-/// `va` оставляет выбор адреса ядру, иначе диапазон начинается с page-aligned `va`.
+/// Занимает страницы `pages` без памяти и без расхода бюджета. При нулевом начале `pages`
+/// адрес диапазона размера `pages` выбирает ядро.
 ///
 /// Выделения без адреса обходят резерв, а [`memory_map_at`] и [`memory_allocate_at`] ставят
-/// маппинги внутрь него. Занятый диапазон по `va` отвечает `NotFound`.
+/// маппинги внутрь него. Занятые страницы `pages` отвечают `NotFound`.
 /// Возврат: база диапазона либо `-(SyscallError)`.
-pub fn memory_reserve(va: u64, size_bytes: u64) -> i64 {
+pub fn memory_reserve(pages: MemoryRange<PageAlignedU64>) -> i64 {
     // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x1: va, size_bytes. Память не
     // передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryReserve, va, size_bytes) }
+    unsafe { svc!(SyscallOp::MemoryReserve, pages.start(), pages.size()) }
 }
 
-/// Снимает маппинги и их части в page-aligned диапазоне `[va, va + size_bytes)` и делает
-/// весь диапазон резервом [`memory_reserve`].
+/// Снимает маппинги и их части на страницах `pages` и делает весь диапазон резервом
+/// [`memory_reserve`].
 ///
 /// Остаток маппинга на границе становится отдельным маппингом с общими регионом и отзывом,
 /// и [`memory_free`] снимает его по его базе и размеру. Регион и бюджет освобождаются с
@@ -804,10 +832,10 @@ pub fn memory_reserve(va: u64, size_bytes: u64) -> i64 {
 /// `InvalidArgument`, страница вне маппингов и резервов - `NotFound`, нехватка места под
 /// остатки - `OutOfMappings`. Отказ раскладку не меняет.
 /// Возврат: 0 либо `-(SyscallError)`.
-pub fn memory_unmap(va: u64, size_bytes: u64) -> i64 {
+pub fn memory_unmap(pages: MemoryRange<PageAlignedU64>) -> i64 {
     // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x1: va, size_bytes. Память не
     // передаётся ядру.
-    unsafe { svc!(SyscallOp::MemoryUnmap, va, size_bytes) }
+    unsafe { svc!(SyscallOp::MemoryUnmap, pages.start(), pages.size()) }
 }
 
 /// Инспектирует Memory-регион `handle`. Требует `Rights::READ`.

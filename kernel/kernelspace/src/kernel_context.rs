@@ -1,14 +1,13 @@
 use alloc::sync::Arc;
-use core::num::NonZeroUsize;
 
 use drivers_common::{
     BootServices, RuntimeDriverRegistry,
     services::{interrupts::IrqLineSpan, mmio::MmioService},
 };
+use io::{MemoryRange, PageAddress};
 use memory::{
     frame_allocator::{FrameAllocator, FrameCount},
     memory_mapper::{AddressSpaceFactory, MemoryMapper},
-    page_round_up,
     physical_address::{PageAlignedAddress, PhysicalAddress},
     virtual_address::PageAlignedVirtualAddress,
 };
@@ -16,67 +15,38 @@ use spin::Mutex;
 
 use crate::{device_memory::DeviceMemoryRule, services::mmio::MmioServiceImpl, syscall_bridge};
 
-/// Образ userland из initrd. База приходит от загрузчика и на страницу не выровнена.
+/// Образ userland из initrd. Начало `phys` приходит от загрузчика и на страницу не выровнено.
 #[derive(Clone, Copy)]
 pub struct UserlandImage {
     pub bytes: &'static [u8],
-    pub phys_base: PhysicalAddress,
+    /// Физический диапазон байт `bytes`.
+    pub phys: MemoryRange<PhysicalAddress>,
 }
 
-/// Страничный регион, целиком покрывающий блоб загрузчика.
-#[derive(Clone, Copy)]
-pub struct BlobRegion {
-    /// База региона, выровненная вниз до страницы.
-    pub base: PageAlignedAddress,
-    /// Размер региона, округлённый вверх до страницы.
-    pub size: NonZeroUsize,
-    /// Смещение первого байта блоба от базы региона.
-    pub offset: usize,
-}
-
-impl BlobRegion {
-    /// Строит покрывающий регион по точной базе блоба и его длине.
-    /// `None` - размер не округляется до страницы в пределах адресного пространства.
-    pub fn covering(phys_base: PhysicalAddress, size_bytes: NonZeroUsize) -> Option<Self> {
-        let base = PageAlignedAddress::aligned_down(phys_base);
-        let offset = phys_base.as_usize() - base.as_usize();
-        let span = NonZeroUsize::new(offset.checked_add(size_bytes.get())?)?;
-
-        Some(Self {
-            base,
-            size: page_round_up(span)?,
-            offset,
-        })
-    }
-}
-
-/// DTB от загрузчика: физдиапазон блоба (зарезервирован раскладкой на весь
-/// срок ядра). База приходит от загрузчика и на страницу не выровнена.
+/// DTB от загрузчика. Его байты зарезервированы раскладкой на весь срок ядра, начало приходит
+/// от загрузчика и на страницу не выровнено.
 #[derive(Clone, Copy)]
 pub struct BootDtb {
-    pub phys_base: PhysicalAddress,
-    pub size_bytes: NonZeroUsize,
+    bytes: MemoryRange<PhysicalAddress>,
 }
 
 impl BootDtb {
-    pub fn new(phys_base: PhysicalAddress, size_bytes: NonZeroUsize) -> Self {
-        Self {
-            phys_base,
-            size_bytes,
-        }
+    pub fn new(bytes: MemoryRange<PhysicalAddress>) -> Self {
+        Self { bytes }
     }
 
-    /// Страничный регион под выдачу блоба userspace.
-    pub fn blob_region(&self) -> Option<BlobRegion> {
-        BlobRegion::covering(self.phys_base, self.size_bytes)
+    /// Страницы под выдачу блоба userspace. `None`, если граница страницы над концом блоба
+    /// не представима.
+    pub fn pages(&self) -> Option<MemoryRange<PageAlignedAddress>> {
+        MemoryRange::enclosing(&self.bytes)
     }
-}
 
-/// Виртуальная арена под kernel-MMIO маппинги: база и размер.
-#[derive(Clone, Copy)]
-pub struct KmmioArena {
-    pub base: PageAlignedVirtualAddress,
-    pub size: NonZeroUsize,
+    /// Смещение первого байта блоба от начала его страниц.
+    pub fn offset(&self) -> usize {
+        let start = self.bytes.start();
+
+        start.as_usize() - PageAlignedAddress::page_down(start).as_usize()
+    }
 }
 
 /// Аллокатор фреймов физической памяти в двух представлениях, выделения фреймов и их счёта.
@@ -102,7 +72,7 @@ impl KernelContext {
         memory_mapper: &'static (dyn MemoryMapper + Send + Sync),
         address_space_factory: &'static (dyn AddressSpaceFactory + Send + Sync),
         frames: PhysicalFrames,
-        mmio_arena: KmmioArena,
+        mmio_arena: MemoryRange<PageAlignedVirtualAddress>,
         userland_image: Option<UserlandImage>,
         device_memory: &'static dyn DeviceMemoryRule,
         dtb: BootDtb,
@@ -111,11 +81,7 @@ impl KernelContext {
         syscall_bridge::install_address_space_factory(address_space_factory);
         syscall_bridge::install_frame_allocator(frames.allocator);
 
-        let kernel_arena = Arc::new(MmioServiceImpl::new(
-            memory_mapper,
-            mmio_arena.base,
-            mmio_arena.size,
-        ));
+        let kernel_arena = Arc::new(MmioServiceImpl::new(memory_mapper, mmio_arena));
         let mmio_service: Arc<dyn MmioService> = kernel_arena.clone();
 
         Self {
@@ -166,7 +132,7 @@ impl KernelContext {
         })
     }
 
-    /// DTB от загрузчика: физдиапазон блоба.
+    /// DTB от загрузчика.
     pub fn dtb(&self) -> BootDtb {
         self.dtb
     }

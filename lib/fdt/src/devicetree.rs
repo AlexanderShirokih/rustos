@@ -1,6 +1,8 @@
 #![allow(unsafe_code)]
 
-use core::slice::from_raw_parts;
+use core::{num::NonZeroUsize, slice::from_raw_parts};
+
+use io::MemoryRange;
 
 use crate::{
     cursor::{Cursor, cstr_at},
@@ -234,18 +236,20 @@ impl<'a> DeviceTree<'a> {
         })
     }
 
-    pub fn base_address(&self) -> usize {
-        self.buffer.as_ptr() as usize
-    }
-
-    pub fn size(&self) -> usize {
-        self.header.total_size
+    /// Байты blob от его начала до `total_size` заголовка.
+    pub fn memory_range(&self) -> Option<MemoryRange<usize>> {
+        MemoryRange::new(
+            self.buffer.as_ptr() as usize,
+            NonZeroUsize::new(self.header.total_size)?,
+        )
     }
 
     pub fn memory_reservations(&self) -> MemoryReservationIter<'a> {
         MemoryReservationIter {
-            buffer: self.buffer,
-            position: self.header.mem_rsvmap_off as usize,
+            entries: ReservationEntries {
+                buffer: self.buffer,
+                position: self.header.mem_rsvmap_off as usize,
+            },
         }
     }
 
@@ -303,18 +307,32 @@ impl<'a> DeviceTree<'a> {
 /// Запись блока резервирования памяти FDT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedRange {
-    pub address: usize,
-    pub size: usize,
+    pub range: MemoryRange<usize>,
 }
 
 /// Итератор по 16-байтовым записям блока резервирования (u64 BE address, u64 BE size).
+/// Запись нулевого размера пропускается.
 pub struct MemoryReservationIter<'a> {
+    entries: ReservationEntries<'a>,
+}
+
+struct ReservationEntries<'a> {
     buffer: &'a [u8],
     position: usize,
 }
 
 impl Iterator for MemoryReservationIter<'_> {
     type Item = ReservedRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries
+            .find_map(|entry| entry)
+            .map(|range| ReservedRange { range })
+    }
+}
+
+impl Iterator for ReservationEntries<'_> {
+    type Item = Option<MemoryRange<usize>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let address = read_u64_be(self.buffer, self.position)?;
@@ -324,10 +342,10 @@ impl Iterator for MemoryReservationIter<'_> {
         }
 
         self.position += 2 * size_of::<u64>();
-        Some(ReservedRange {
-            address: usize::try_from(address).ok()?,
-            size: usize::try_from(size).ok()?,
-        })
+        let start = usize::try_from(address).ok()?;
+        let size = usize::try_from(size).ok()?;
+
+        Some(NonZeroUsize::new(size).and_then(|size| MemoryRange::new(start, size)))
     }
 }
 

@@ -1,9 +1,10 @@
 //! Контракт [`hardware`] держателя устройств машины с ядром.
 
+use io::MemoryRange;
 use syscall::kind;
 
-/// Код отказа `acquire_device_memory`: диапазон пустой, не выровнен на страницу либо его
-/// конец выходит за разрядность физического адреса машины.
+/// Код отказа `acquire_device_memory` для диапазона, не выровненного на страницу или с концом за
+/// разрядностью физического адреса машины.
 pub const DEVICE_RANGE_INVALID: u32 = 2;
 
 /// Код отказа `acquire_device_memory`: диапазон затрагивает RAM вне регионов `no-map` либо
@@ -34,28 +35,39 @@ ipc::protocol! {
         /// вместе со смещением блоба внутри региона.
         call fn acquire_boot_fdt() -> own Result<BootFdt, u32>;
 
-        /// Выдаёт регион профиля `Device` над физическим диапазоном `base..base + size`.
+        /// Выдаёт регион профиля `Device` над физическим диапазоном `window`.
         /// Выданные диапазоны ядро не учитывает: повторный запрос получает новый регион.
         /// `Err` - [`DEVICE_RANGE_INVALID`], [`DEVICE_RANGE_CLOSED`] либо отказ выдачи.
-        call fn acquire_device_memory(base: u64, size: u64) -> own Result<ipc::wire::Cap<kind::MemoryRegion>, u32>;
+        call fn acquire_device_memory(window: MemoryRange<u64>) -> own Result<ipc::wire::Cap<kind::MemoryRegion>, u32>;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::{cell::Cell, num::NonZeroU64};
     use std::thread;
 
-    use ipc::{IntoWireValue, wire::Cap};
+    use ipc::{
+        Channel, IntoWireValue, Timeout,
+        wire::{Cap, Header, IpcError, MessageBuf},
+    };
     use ipc_test::{MockHandle, MockResources};
     use syscall::{ObjectKind, kind};
 
-    use super::{BootFdt, DEVICE_RANGE_CLOSED, hardware};
+    use super::{BootFdt, DEVICE_RANGE_CLOSED, MemoryRange, hardware};
 
     fn cap<K: ObjectKind>(raw: u32) -> MockHandle<K> {
         MockHandle::new(raw)
     }
 
-    struct Sink;
+    fn page(start: u64) -> MemoryRange<u64> {
+        MemoryRange::new(start, NonZeroU64::new(0x1000).unwrap()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        device_requests: Cell<usize>,
+    }
 
     impl hardware::Service<MockResources> for Sink {
         fn acquire_irq_control(
@@ -78,11 +90,11 @@ mod tests {
         fn acquire_device_memory(
             &self,
             _frame: &MockResources,
-            base: u64,
-            size: u64,
+            window: MemoryRange<u64>,
         ) -> impl IntoWireValue<MockResources, Read = Result<Cap<kind::MemoryRegion>, u32>>
         {
-            if (base, size) != (0xa00_0000, 0x1000) {
+            self.device_requests.set(self.device_requests.get() + 1);
+            if window != page(0xa00_0000) {
                 return Err(DEVICE_RANGE_CLOSED);
             }
             Ok(cap::<kind::MemoryRegion>(0x91))
@@ -95,7 +107,7 @@ mod tests {
         let client = hardware::Client::new(client_end);
         thread::scope(|scope| {
             scope.spawn(|| {
-                let sink = Sink;
+                let sink = Sink::default();
                 for _ in 0..4 {
                     server_end
                         .serve(|frame| hardware::dispatch(&sink, frame))
@@ -111,13 +123,48 @@ mod tests {
                 })
             );
             assert_eq!(
-                client.acquire_device_memory(0xa00_0000, 0x1000).wait(),
+                client.acquire_device_memory(page(0xa00_0000)).wait(),
                 Ok(cap(0x91))
             );
             assert_eq!(
-                client.acquire_device_memory(0x4000_0000, 0x1000).wait(),
+                client.acquire_device_memory(page(0x4000_0000)).wait(),
                 Err(ipc::CallError::Remote(DEVICE_RANGE_CLOSED))
             );
         });
+    }
+
+    #[test]
+    fn an_empty_device_range_reaches_no_handler() {
+        let (channel, listener) = ipc_test::pair();
+        let sink = Sink::default();
+
+        let dispatched = thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut frame = device_memory_request(0xa00_0000, 0);
+                channel.call(frame.outgoing(), Timeout::INFINITE).map(drop)
+            });
+            listener.serve(|frame| hardware::dispatch(&sink, frame))
+        });
+
+        assert_eq!(dispatched, Err(IpcError::InvalidValue));
+        assert_eq!(sink.device_requests.get(), 0);
+    }
+
+    fn device_memory_request(start: u64, size: u64) -> MessageBuf<MockResources> {
+        let mut window: MessageBuf = MessageBuf::new();
+        window.write_field(1, &start.to_le_bytes()).expect("start");
+        window.write_field(2, &size.to_le_bytes()).expect("size");
+        window.finish().expect("window");
+
+        let mut frame = MessageBuf::new();
+        frame
+            .write_header(&Header::new(hardware::acquire_device_memory::ORDINAL))
+            .expect("header");
+        frame
+            .write_field(1, window.as_bytes())
+            .expect("window field");
+        frame.finish().expect("frame");
+
+        frame
     }
 }

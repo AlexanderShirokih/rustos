@@ -2,52 +2,40 @@
 
 use alloc::vec::Vec;
 
-use drivers_common::{
-    probe::{ProbeContext, ProbeError},
-    services::mmio::MmioAddress,
-};
+use drivers_common::probe::{ProbeContext, ProbeError};
 use fdt::{
     devicetree::Node,
-    devicetreeext::{self, PropExt, translate_window},
+    devicetreeext::{NodeExt, PropExt, translate_window},
 };
+use io::MemoryRange;
+use memory::physical_address::PhysicalAddress;
 
-use crate::{
-    fdt_adapter::FdtNode,
-    tree_ext::{AddressSpace, NodeAddressExt},
-};
+use crate::fdt_adapter::FdtNode;
 
 pub type FdtProbeContext<'a> = ProbeContext<FdtNode<'a>>;
 
 /// Добавляет `ProbeContext`-у чтение `reg`-записи узла в адресном пространстве корня.
 pub trait ProbeContextExt {
     /// Запись `reg_index` свойства `reg` узла, переведённая через `ranges` шин на пути к корню.
-    /// `None`, если записи нет либо адрес не транслируется.
-    fn get_address(&self, reg_index: usize) -> Option<AddressSpace>;
+    /// `None`, если у узла нет такой записи, её размер нулевой либо адрес не транслируется.
+    fn get_address(&self, reg_index: usize) -> Option<MemoryRange<usize>>;
 
-    fn get_mmio_address(&self, reg_index: usize) -> Option<MmioAddress> {
-        self.get_address(reg_index)?.as_mmio()
+    /// MMIO-окно записи `reg_index`. `None` и для окна с нулевой базой.
+    fn get_mmio_address(&self, reg_index: usize) -> Option<MemoryRange<PhysicalAddress>> {
+        self.get_address(reg_index)
+            .filter(|window| window.start() != 0)
+            .map(MemoryRange::cast)
     }
 }
 
 impl ProbeContextExt for FdtProbeContext<'_> {
-    fn get_address(&self, reg_index: usize) -> Option<AddressSpace> {
+    fn get_address(&self, reg_index: usize) -> Option<MemoryRange<usize>> {
         let (node, buses) = self.hierarchy().split_last()?;
-        let cells = buses.last()?.cells_size().unwrap_or_default();
-        let window = node.reg_iter(cells).nth(reg_index)?;
         let path: Vec<Node<'_>> = buses.iter().map(FdtNode::inner).collect();
+        let cells = path.last()?.cells_size().unwrap_or_default();
+        let window = node.inner().prop("reg")?.try_as_reg(cells, reg_index)?;
 
-        let translated = translate_window(
-            &path,
-            devicetreeext::AddressSpace {
-                offset: window.offset,
-                size: window.size,
-            },
-        )?;
-
-        Some(AddressSpace {
-            offset: translated.offset,
-            size: translated.size,
-        })
+        translate_window(&path, window)
     }
 }
 

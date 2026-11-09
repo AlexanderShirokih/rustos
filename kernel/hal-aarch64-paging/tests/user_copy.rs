@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{MockAlloc, allocate_buffer, make_mapper};
+use common::{MockAlloc, allocate_buffer, make_mapper, va_range};
 use hal_aarch64_paging::{
     level::{L1, L2, L3, Level},
     linear_map::{LINEAR_RANGES_MAX, LinearMap, LinearMapError},
@@ -64,11 +64,7 @@ fn kernel_space(blocks: &[(usize, usize, Aarch64MemFlags)]) -> PageMapper<MockAl
 }
 
 fn capture(kernel: &PageMapper<MockAlloc>) -> Result<LinearMap, LinearMapError> {
-    LinearMap::capture(
-        kernel,
-        PageAlignedVirtualAddress::from_usize(LINEAR_OFFSET).unwrap(),
-        LINEAR_WINDOW,
-    )
+    LinearMap::capture(kernel, va_range(LINEAR_OFFSET, LINEAR_WINDOW))
 }
 
 fn ram_linear_map() -> LinearMap {
@@ -187,12 +183,7 @@ fn the_snapshot_covers_only_the_window() {
             KernelData::flags(),
         ),
     ]);
-    let linear = LinearMap::capture(
-        &kernel,
-        PageAlignedVirtualAddress::from_usize(LINEAR_OFFSET).unwrap(),
-        RAM_BLOCK + 0x1000,
-    )
-    .unwrap();
+    let linear = LinearMap::capture(&kernel, va_range(LINEAR_OFFSET, RAM_BLOCK + 0x1000)).unwrap();
 
     for frame in [UNMAPPED_FRAME, RAM_BLOCK + 0x1000, LINEAR_WINDOW] {
         assert_eq!(linear_alias(&linear, frame, UserAccess::Read), None);

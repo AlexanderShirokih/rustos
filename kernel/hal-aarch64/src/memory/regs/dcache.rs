@@ -2,6 +2,9 @@
 
 use core::arch::asm;
 
+use io::{Address, MemoryRange};
+use memory::{physical_address::PhysicalAddress, virtual_address::VirtualAddress};
+
 use crate::memory::regs::common::{EL1, ExceptionLevel};
 
 pub(crate) struct DataCache<EL: ExceptionLevel> {
@@ -11,11 +14,11 @@ pub(crate) struct DataCache<EL: ExceptionLevel> {
 impl DataCache<EL1> {
     // SAFETY: MMU выключен, и адрес операнда `dc` равен физическому. Диапазон принадлежит ядру, и
     // содержимое его грязных строк отбрасывать допустимо.
-    pub(crate) unsafe fn invalidate_range_to_coherency(start: usize, end: usize) {
-        if start >= end {
-            return;
-        }
-
+    pub(crate) unsafe fn invalidate_range_to_coherency<A: Address + Into<PhysicalAddress>>(
+        range: &MemoryRange<A>,
+    ) {
+        let start = range.start().into().as_usize();
+        let end = range.end().into().as_usize();
         let line = Self::line_size();
         let mut address = start & !(line - 1);
 
@@ -31,11 +34,11 @@ impl DataCache<EL1> {
         unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
     }
 
-    pub(crate) fn clean_range_to_coherency(start: usize, end: usize) {
-        if start >= end {
-            return;
-        }
-
+    pub(crate) fn clean_range_to_coherency<A: Address + Into<VirtualAddress>>(
+        range: &MemoryRange<A>,
+    ) {
+        let start = range.start().into().as_usize();
+        let end = range.end().into().as_usize();
         let line = Self::line_size();
         let mut address = start & !(line - 1);
 

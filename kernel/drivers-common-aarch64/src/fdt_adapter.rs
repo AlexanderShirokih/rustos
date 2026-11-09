@@ -1,14 +1,10 @@
 extern crate alloc;
 
-use core::mem::size_of;
-
 use drivers_common::{DeviceNode, DeviceTreeSource, NodeProperty};
 use fdt::{
     devicetree::{DeviceTree, Node, NodeIter, NodeKey, Property},
     devicetreeext::NodeExt,
 };
-
-use crate::tree_ext::{AddressSpace, CellsSize, NodeAddressExt};
 
 #[derive(Clone, Copy)]
 pub struct FdtTree<'a> {
@@ -27,13 +23,6 @@ pub struct FdtProperty<'a> {
 
 pub struct FdtNodeIter<'a> {
     inner: NodeIter<'a>,
-}
-
-pub struct RegIter<'a> {
-    bytes: &'a [u8],
-    cells_size: CellsSize,
-    index: usize,
-    count: usize,
 }
 
 /// Обёртка над `DeviceTree` для передачи в драйверный слой.
@@ -128,101 +117,4 @@ impl<'dt> DeviceTreeSource for FdtTree<'dt> {
             inner: self.inner.nodes(),
         }
     }
-}
-
-impl NodeAddressExt for FdtNode<'_> {
-    fn cells_size(&self) -> Option<CellsSize> {
-        let address_cells = self
-            .inner
-            .prop("#address-cells")
-            .map_or(2, |prop| prop.as_usize());
-        let size_cells = self
-            .inner
-            .prop("#size-cells")
-            .map_or(1, |prop| prop.as_usize());
-
-        Some(CellsSize {
-            address_cells,
-            size_cells,
-        })
-    }
-
-    fn reg_iter(&self, cells_size: CellsSize) -> impl Iterator<Item = AddressSpace> {
-        let Some(reg) = self.inner.prop("reg") else {
-            return RegIter::empty();
-        };
-
-        let stride_cells = cells_size.stride();
-        if stride_cells == 0 {
-            return RegIter::empty();
-        }
-
-        let total_cells = reg.value().len() / size_of::<u32>();
-        if total_cells < stride_cells {
-            return RegIter::empty();
-        }
-
-        let count = total_cells / stride_cells;
-        RegIter::new(reg.value(), cells_size, count)
-    }
-}
-
-impl<'a> RegIter<'a> {
-    fn new(bytes: &'a [u8], cells_size: CellsSize, count: usize) -> Self {
-        Self {
-            bytes,
-            cells_size,
-            index: 0,
-            count,
-        }
-    }
-
-    fn empty() -> Self {
-        Self::new(&[], CellsSize::default(), 0)
-    }
-}
-
-impl Iterator for RegIter<'_> {
-    type Item = AddressSpace;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let stride_cells = self.cells_size.stride();
-        while self.index < self.count {
-            let base = self.index * stride_cells;
-            self.index += 1;
-
-            let Some(address) = try_read_cell(self.bytes, self.cells_size.address_cells, base)
-            else {
-                continue;
-            };
-
-            let Some(size) = try_read_cell(
-                self.bytes,
-                self.cells_size.size_cells,
-                base + self.cells_size.address_cells,
-            ) else {
-                continue;
-            };
-
-            return Some(AddressSpace {
-                offset: address as usize,
-                size: size as usize,
-            });
-        }
-
-        None
-    }
-}
-
-fn try_read_cell(bytes: &[u8], cells: usize, offset_cells: usize) -> Option<u64> {
-    let mut value = 0u64;
-
-    for cell in 0..cells {
-        let offset = (offset_cells + cell) * size_of::<u32>();
-        let slice = bytes.get(offset..offset + size_of::<u32>())?;
-        let reg = u64::from(u32::from_be_bytes(slice.try_into().ok()?));
-        value = (value << 32) | reg;
-    }
-
-    Some(value)
 }

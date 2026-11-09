@@ -3,6 +3,9 @@
 //!
 use core::arch::asm;
 
+use io::MemoryRange;
+use memory::virtual_address::PageAlignedVirtualAddress;
+
 use crate::memory::regs::common::{EL1, ExceptionLevel};
 
 const PAGE_SHIFT: usize = 12;
@@ -41,14 +44,17 @@ impl TranslationLookasideBuffer<EL1> {
         }
     }
 
-    pub(crate) fn invalidate_va_range_asid(va: usize, pages: usize, asid: u16) {
+    pub(crate) fn invalidate_va_range_asid(
+        range: &MemoryRange<PageAlignedVirtualAddress>,
+        asid: u16,
+    ) {
         // tlbi vae1is, Xt: Xt[63:48] = ASID, Xt[43:0] = VA[55:12]. Маска сохраняет биты
         // VA[55:48] адреса верхней половины, и по VA[55] выбирается TTBR1. Барьеры обрамляют
         // всю серию `tlbi`.
         let asid_bits = u64::from(asid) << 48;
         store_barrier();
-        for page in 0..pages {
-            let page_va = (va + (page << PAGE_SHIFT)) as u64;
+        for page in range.pages() {
+            let page_va = page.as_usize() as u64;
             let xt = asid_bits | ((page_va >> PAGE_SHIFT) & VA_OPERAND_MASK);
             // SAFETY: `tlbi vae1is` принимает один регистровый операнд `Xt`;
             // инструкция не модифицирует память и регистры (preserves_flags).
@@ -76,11 +82,11 @@ impl TranslationLookasideBuffer<EL1> {
         }
     }
 
-    pub(crate) fn invalidate_va_range_global(va: usize, pages: usize) {
+    pub(crate) fn invalidate_va_range_global(range: &MemoryRange<PageAlignedVirtualAddress>) {
         store_barrier();
-        for page in 0..pages {
+        for page in range.pages() {
             // tlbi vaae1is, Xt: Xt[43:0] = VA[55:12].
-            let xt = ((va + (page << PAGE_SHIFT)) as u64 >> PAGE_SHIFT) & VA_OPERAND_MASK;
+            let xt = (page.as_usize() as u64 >> PAGE_SHIFT) & VA_OPERAND_MASK;
             // SAFETY: `tlbi vaae1is` принимает один регистровый операнд `Xt`;
             // не модифицирует память.
             unsafe {

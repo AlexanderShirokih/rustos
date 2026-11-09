@@ -18,7 +18,12 @@ fn a_reader_behind_the_ring_capacity_gets_a_gap_with_the_overwritten_count() {
     let kernel = bootstrap::Client::new(PortTransport::new(crate::bootstrap_handle()));
     let ring = kernel.acquire_log().wait().expect("kernel log granted");
     let region = MemoryRegion::from(ring.region);
-    let region_bytes = region.inspect().expect("log region inspected").size_bytes;
+    let region_bytes = region
+        .inspect()
+        .expect("log region inspected")
+        .range
+        .size()
+        .get();
     let mut consumer = LogConsumer::new(LogRing {
         region,
         signal: Signal::from(ring.signal),

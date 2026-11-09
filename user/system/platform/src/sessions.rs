@@ -1,12 +1,12 @@
 //! Сессии `Platform` и описание, линии и регионы, которые они взяли.
 
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::RefCell, fmt, num::NonZeroUsize};
+use core::{cell::RefCell, fmt};
 
 use bootstrap_abi::hardware;
 use device_resolver::{DeviceTreePlatform, InterruptLine, PlatformDescription, ResolveError};
 use executor::PortChannel;
-use fdt::devicetreeext::{AddressSpace, page_span};
+use io::MemoryRange;
 use ipc::{IntoWireValue, wire::Cap};
 use kernel_objects::{
     Delivery, Error, IrqControl, IrqLine, MemoryRegion, ObjectKind, OwnedHandle, SessionTransport,
@@ -14,14 +14,12 @@ use kernel_objects::{
 };
 use platform_abi::{DescriptionRegion, DeviceId, MmioWindow, PlatformError, platform};
 use runtime::log_fmt;
-use syscall::{MemoryAccess, Rights, SyscallError};
+use syscall::{MemoryAccess, PageAlignedU64, Rights, SyscallError};
 
 const RESOURCE_RIGHTS: Rights = Rights::READ
     .union(Rights::WRITE)
     .union(Rights::DUPLICATE)
     .union(Rights::TRANSFER);
-
-const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(syscall::PAGE_SIZE).unwrap();
 
 const DESCRIPTION_RIGHTS: Rights = Rights::READ
     .union(Rights::DUPLICATE)
@@ -45,7 +43,7 @@ struct HeldLine {
 }
 
 struct HeldRegion {
-    pages: AddressSpace,
+    pages: MemoryRange<PageAlignedU64>,
     root: MemoryRegion,
 }
 
@@ -118,7 +116,9 @@ impl Platform {
                     .region
                     .inspect()
                     .map_err(|_| Refusal::Slice)?
-                    .size_bytes;
+                    .range
+                    .size()
+                    .get();
                 let root = self
                     .description
                     .region
@@ -175,14 +175,19 @@ impl Platform {
             return Err(Refusal::NoSession);
         }
 
+        let untranslatable = Refusal::Resolve(ResolveError::Untranslatable);
         let mmio = self
             .resolver
             .mmio(device, resource)
             .map_err(Refusal::Resolve)?;
-        let (window, pages) = window_pages(mmio.base, mmio.size)?;
+        let pages = MemoryRange::<PageAlignedU64>::enclosing(&mmio).ok_or(untranslatable)?;
 
         if sessions.iter().any(|record| {
-            record.badge != badge && record.regions.iter().any(|held| overlap(held.pages, pages))
+            record.badge != badge
+                && record
+                    .regions
+                    .iter()
+                    .any(|held| held.pages.overlaps(&pages))
         }) {
             return Err(Refusal::WindowTaken);
         }
@@ -192,29 +197,27 @@ impl Platform {
             .ok_or(Refusal::NoSession)?;
         let (region, base) = self.region_of(record, pages)?;
 
-        Ok(MmioWindow {
-            region,
-            offset: (window.offset - base) as u64,
-            size: mmio.size,
-        })
+        MemoryRange::new(mmio.start() - base.get(), mmio.size())
+            .map(|bytes| MmioWindow { region, bytes })
+            .ok_or(untranslatable)
     }
 
     fn region_of(
         &self,
         record: &mut SessionRecord,
-        pages: AddressSpace,
-    ) -> Result<(MemoryRegion, usize), Refusal> {
+        pages: MemoryRange<PageAlignedU64>,
+    ) -> Result<(MemoryRegion, PageAlignedU64), Refusal> {
         let held = record
             .regions
             .iter()
-            .find(|held| held.pages.start() <= pages.start() && pages.end() <= held.pages.end());
+            .find(|held| held.pages.contains_range(&pages));
         if let Some(held) = held {
             return Ok((copy(&held.root, RESOURCE_RIGHTS)?, held.pages.start()));
         }
 
         let root = self
             .hardware
-            .acquire_device_memory(pages.offset as u64, pages.size as u64)
+            .acquire_device_memory(pages.cast())
             .wait()
             .map(MemoryRegion::from)
             .map_err(|_| Refusal::WindowNotGranted)?;
@@ -313,19 +316,4 @@ fn copy<K: ObjectKind + 'static>(
     rights: Rights,
 ) -> Result<OwnedHandle<K>, Refusal> {
     root.duplicate(rights, None).map_err(|_| Refusal::Copy)
-}
-
-fn window_pages(base: u64, size: u64) -> Result<(AddressSpace, AddressSpace), Refusal> {
-    let untranslatable = Refusal::Resolve(ResolveError::Untranslatable);
-    let window = AddressSpace {
-        offset: usize::try_from(base).map_err(|_| untranslatable)?,
-        size: usize::try_from(size).map_err(|_| untranslatable)?,
-    };
-    let pages = page_span(window, PAGE_SIZE).ok_or(untranslatable)?;
-
-    Ok((window, pages))
-}
-
-fn overlap(left: AddressSpace, right: AddressSpace) -> bool {
-    left.start() < right.end() && right.start() < left.end()
 }

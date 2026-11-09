@@ -9,6 +9,7 @@ use core::{
 use std::sync::{Arc, Mutex};
 
 use common::{make_range, nz};
+use io::MemoryRange;
 use kbase::MutexCell;
 use memory::{
     AccessMask, BudgetRefund, FrameBitmap, MemFlags, MemoryProfile, MemoryRegion,
@@ -58,10 +59,9 @@ impl MockFrameAllocator {
 impl FrameAllocator for MockFrameAllocator {
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        _to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError> {
-        Ok(from_inclusive)
+        Ok(Frame::from(range.start()))
     }
 
     fn allocate_frame(&self) -> Option<Frame> {
@@ -94,6 +94,10 @@ impl FrameAllocator for MockFrameAllocator {
 
 fn aligned_va(addr: usize) -> PageAlignedVirtualAddress {
     PageAlignedVirtualAddress::from_usize(addr).unwrap()
+}
+
+fn pa_range(addr: usize, size: usize) -> MemoryRange<PageAlignedAddress> {
+    MemoryRange::new(aligned_pa(addr), nz(size)).unwrap()
 }
 
 fn aligned_pa(addr: usize) -> PageAlignedAddress {
@@ -158,7 +162,7 @@ fn virtual_create_oom_returns_all_frames() {
 #[test]
 fn slice_physical_narrows_pa_size_and_access() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x4000), AccessMask::RW);
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW);
     assert_eq!(region.profile(), MemoryProfile::Device);
     let sub = region
         .slice(0x1000, nz(0x1000), AccessMask::R, SliceProfile::Inherited)
@@ -172,22 +176,19 @@ fn slice_physical_narrows_pa_size_and_access() {
 
 #[test]
 fn create_physical_normal_is_cached_profile() {
-    let region =
-        MemoryRegion::create_physical_normal(aligned_pa(0x4000_0000), nz(0x1000), AccessMask::R);
+    let region = MemoryRegion::create_physical_normal(pa_range(0x4000_0000, 0x1000), AccessMask::R);
     assert_eq!(region.profile(), MemoryProfile::Cached);
 }
 
 #[test]
 fn create_physical_device_stays_device_profile() {
-    let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x1000), AccessMask::R);
+    let region = MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x1000), AccessMask::R);
     assert_eq!(region.profile(), MemoryProfile::Device);
 }
 
 #[test]
 fn slice_physical_normal_preserves_cached_profile() {
-    let region =
-        MemoryRegion::create_physical_normal(aligned_pa(0x4000_0000), nz(0x2000), AccessMask::R);
+    let region = MemoryRegion::create_physical_normal(pa_range(0x4000_0000, 0x2000), AccessMask::R);
     let sub = region
         .slice(0x1000, nz(0x1000), AccessMask::R, SliceProfile::Inherited)
         .expect("in-bounds slice");
@@ -197,7 +198,7 @@ fn slice_physical_normal_preserves_cached_profile() {
 #[test]
 fn write_combining_slice_retypes_a_device_window() {
     let device =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x2000), AccessMask::RW);
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x2000), AccessMask::RW);
 
     let combining = device
         .slice(0, nz(0x2000), AccessMask::RW, SliceProfile::WriteCombining)
@@ -218,7 +219,7 @@ fn write_combining_slice_retypes_a_device_window() {
 #[test]
 fn write_combining_slice_refuses_cacheable_sources() {
     let physical =
-        MemoryRegion::create_physical_normal(aligned_pa(0x4000_0000), nz(PAGE_SIZE), AccessMask::R);
+        MemoryRegion::create_physical_normal(pa_range(0x4000_0000, PAGE_SIZE), AccessMask::R);
     let virt = zeroed_virtual(leak_fa(), nz(1), AccessMask::R);
 
     for source in [&physical, &virt] {
@@ -237,7 +238,7 @@ fn write_combining_slice_refuses_cacheable_sources() {
 #[test]
 fn install_physical_forwards_flags_to_map_exact() {
     let region =
-        MemoryRegion::create_physical_normal(aligned_pa(0x8000_0000), nz(PAGE_SIZE), AccessMask::R);
+        MemoryRegion::create_physical_normal(pa_range(0x8000_0000, PAGE_SIZE), AccessMask::R);
     let mapper = PageMapper::new();
     region
         .install(&mapper, aligned_va(0x4000_0000), MemFlags::user_ro())
@@ -263,7 +264,7 @@ fn virtual_region_is_cached_profile() {
 #[test]
 fn slice_rejects_window_past_region_end() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x4000), AccessMask::RW);
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW);
     assert!(matches!(
         region.slice(0x3000, nz(0x2000), AccessMask::R, SliceProfile::Inherited),
         Err(RegionSliceError::OutOfBounds)
@@ -272,8 +273,7 @@ fn slice_rejects_window_past_region_end() {
 
 #[test]
 fn slice_rejects_access_wider_than_region() {
-    let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x4000), AccessMask::R);
+    let region = MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::R);
     assert!(matches!(
         region.slice(0, nz(0x1000), AccessMask::RW, SliceProfile::Inherited),
         Err(RegionSliceError::AccessEscalation)
@@ -283,7 +283,7 @@ fn slice_rejects_access_wider_than_region() {
 #[test]
 fn slice_rejects_misaligned_offset() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(0x4000), AccessMask::RW);
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, 0x4000), AccessMask::RW);
     assert!(matches!(
         region.slice(0x800, nz(0x1000), AccessMask::R, SliceProfile::Inherited),
         Err(RegionSliceError::MisalignedOffset)
@@ -314,7 +314,7 @@ fn slice_of_virtual_maps_the_selected_frames() {
 #[test]
 fn slice_installs_at_offset_pa() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x8000_0000), nz(0x2000), AccessMask::RW);
+        MemoryRegion::create_physical_device(pa_range(0x8000_0000, 0x2000), AccessMask::RW);
     let sub = region
         .slice(0x1000, nz(0x1000), AccessMask::R, SliceProfile::Inherited)
         .unwrap();
@@ -329,8 +329,7 @@ fn slice_installs_at_offset_pa() {
 
 #[test]
 fn physical_base_some_for_physical_none_for_virtual() {
-    let phys =
-        MemoryRegion::create_physical_device(aligned_pa(0x9010_0000), nz(0x1000), AccessMask::RW);
+    let phys = MemoryRegion::create_physical_device(pa_range(0x9010_0000, 0x1000), AccessMask::RW);
     assert_eq!(
         phys.physical_base().map(PageAlignedAddress::as_usize),
         Some(0x9010_0000)
@@ -369,7 +368,7 @@ fn contiguous_region_reports_the_physical_base_of_each_slice() {
 #[test]
 fn physical_drop_does_nothing() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(PAGE_SIZE), AccessMask::R);
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, PAGE_SIZE), AccessMask::R);
     assert_eq!(region.kind_tag(), 2);
     assert_eq!(region.size_bytes().get(), PAGE_SIZE);
     drop(region);
@@ -387,7 +386,7 @@ impl BudgetRefund for CountingRefund {
 fn metered_physical_drop_refunds_exactly_once() {
     let refund = Arc::new(CountingRefund(AtomicUsize::new(0)));
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x4000_0000), nz(PAGE_SIZE), AccessMask::R)
+        MemoryRegion::create_physical_device(pa_range(0x4000_0000, PAGE_SIZE), AccessMask::R)
             .with_refund(refund.clone());
     assert_eq!(refund.0.load(Ordering::Acquire), 0);
     drop(region);
@@ -455,7 +454,7 @@ fn install_uninstall_round_trip_virtual() {
 #[test]
 fn install_uninstall_round_trip_physical() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x8000_0000), nz(PAGE_SIZE), AccessMask::R);
+        MemoryRegion::create_physical_device(pa_range(0x8000_0000, PAGE_SIZE), AccessMask::R);
     let mapper = PageMapper::new();
     let va = aligned_va(0x4000_0000);
     region
@@ -519,45 +518,10 @@ fn install_does_not_write_frames() {
 #[test]
 fn install_physical_does_not_zero() {
     let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x8000_0000), nz(PAGE_SIZE), AccessMask::R);
+        MemoryRegion::create_physical_device(pa_range(0x8000_0000, PAGE_SIZE), AccessMask::R);
     let mapper = PageMapper::new();
     region
         .install(&mapper, aligned_va(0x4000_0000), MemFlags::user_ro())
         .unwrap();
     assert_eq!(mapper.zeroed_frames().len(), 0);
-}
-
-#[test]
-fn install_physical_sub_page_region_succeeds() {
-    let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x8000_0000), nz(0x200), AccessMask::R);
-    let mapper = PageMapper::new();
-    region
-        .install(&mapper, aligned_va(0x4000_0000), MemFlags::user_ro())
-        .expect("sub-page physical region installs");
-
-    let entries = mapper.map_exacts();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].size, 0x200);
-}
-
-#[test]
-fn uninstall_physical_sub_page_region_unmaps_the_whole_page() {
-    let region =
-        MemoryRegion::create_physical_device(aligned_pa(0x8000_0000), nz(0x200), AccessMask::R);
-    let mapper = PageMapper::new();
-    let va = aligned_va(0x4000_0000);
-    region.install(&mapper, va, MemFlags::user_ro()).unwrap();
-
-    region
-        .uninstall(&mapper, va)
-        .expect("sub-page physical region uninstalls");
-
-    assert_eq!(
-        mapper.unmaps(),
-        [UnmapCall {
-            va: va.as_usize(),
-            size: PAGE_SIZE
-        }]
-    );
 }

@@ -2,8 +2,6 @@
 
 use core::marker::PhantomData;
 
-use memory::aligned::Address;
-
 use crate::{
     level::{L0, L1, L1BlockPa, L2, L2BlockPa, L3, Level, PagePa},
     mem_flags::Aarch64MemFlags,
@@ -86,7 +84,7 @@ impl<L: Level> Entry<L, Invalid> {
 
 impl<L: Level + seal::CanTable> Entry<L, Table> {
     pub fn new(next_table: PagePa, flags: TableFlags) -> Self {
-        let addr = next_table.as_u64() & 0x0000_FFFF_FFFF_F000;
+        let addr = next_table.as_physical_address().as_u64() & 0x0000_FFFF_FFFF_F000;
         Self::from_raw_unchecked(0b11 | addr | flags.bits())
     }
 
@@ -109,21 +107,21 @@ impl<L: Level + seal::CanBlock> Entry<L, Block> {
 
 impl Entry<L1, Block> {
     pub fn new(block_pa: L1BlockPa, flags: Aarch64MemFlags) -> Self {
-        let addr = block_pa.as_u64() & 0x0000_FFFF_C000_0000;
+        let addr = block_pa.as_physical_address().as_u64() & 0x0000_FFFF_C000_0000;
         Self::from_raw_unchecked(0b01 | addr | flags.bits())
     }
 }
 
 impl Entry<L2, Block> {
     pub fn new(block_pa: L2BlockPa, flags: Aarch64MemFlags) -> Self {
-        let addr = block_pa.as_u64() & 0x0000_FFFF_FFE0_0000;
+        let addr = block_pa.as_physical_address().as_u64() & 0x0000_FFFF_FFE0_0000;
         Self::from_raw_unchecked(0b01 | addr | flags.bits())
     }
 }
 
 impl<L: Level + seal::CanPage> Entry<L, Page> {
     pub fn new(page_pa: PagePa, flags: Aarch64MemFlags) -> Self {
-        let addr = page_pa.as_u64() & 0x0000_FFFF_FFFF_F000;
+        let addr = page_pa.as_physical_address().as_u64() & 0x0000_FFFF_FFFF_F000;
         let raw = 0b11 | addr | flags.bits();
 
         Self::from_raw_unchecked(raw)

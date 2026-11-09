@@ -95,7 +95,12 @@ fn a_display_session_gets_the_dimension_the_physical_size_and_a_surface_that_hol
 
     test_harness::check_eq!(dimension, DIMENSION);
     test_harness::check_eq!(physical_size, Some(PHYSICAL_SIZE));
-    let size = region.inspect().expect("surface inspects").size_bytes;
+    let size = region
+        .inspect()
+        .expect("surface inspects")
+        .range
+        .size()
+        .get();
     test_harness::check!(
         dimension
             .surface_size()

@@ -548,7 +548,7 @@ pub(crate) fn with_description<T>(inspect: impl FnOnce(&Description<'_>) -> T) -
 }
 
 fn region_base(region: &MemoryRegion) -> u64 {
-    region.inspect().expect("region inspects").base
+    region.inspect().expect("region inspects").range.start()
 }
 
 pub(crate) fn await_status(
@@ -1374,10 +1374,23 @@ fn windows_of_one_session_in_one_page_share_the_region_at_their_offsets_and_size
 
     test_harness::check_eq!(region_base(&first.region), VIRTIO_REGION);
     test_harness::check_eq!(region_base(&second.region), VIRTIO_REGION);
-    test_harness::check_eq!((first.offset, second.offset), (0, VIRTIO_STRIDE));
-    test_harness::check_eq!((first.size, second.size), (VIRTIO_STRIDE, VIRTIO_STRIDE));
+    test_harness::check_eq!(
+        (first.bytes.start(), second.bytes.start()),
+        (0, VIRTIO_STRIDE)
+    );
+    test_harness::check_eq!(
+        (first.bytes.size().get(), second.bytes.size().get()),
+        (VIRTIO_STRIDE, VIRTIO_STRIDE)
+    );
     test_harness::check!(
-        first.region.inspect().expect("region inspects").size_bytes > VIRTIO_STRIDE
+        first
+            .region
+            .inspect()
+            .expect("region inspects")
+            .range
+            .size()
+            .get()
+            > VIRTIO_STRIDE
     );
     drop(session);
     finish(composition);
@@ -1396,7 +1409,8 @@ fn a_write_combining_mapping_of_a_window_starts_at_its_device() {
 
     let mapping = WriteCombiningMapping::new(device).expect("device window maps write-combining");
     let magic: u32 = mapping.mmio().read(0);
-    let device_end = usize::try_from(mapping.window().size).expect("window size fits usize");
+    let device_end =
+        usize::try_from(mapping.window().bytes.size().get()).expect("window size fits usize");
     let past_end = mapping.copy_in_at(device_end - 1, &[0u8; 2]);
 
     test_harness::check_eq!(magic, VIRTIO_MAGIC);

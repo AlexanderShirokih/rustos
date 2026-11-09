@@ -1,3 +1,8 @@
+use core::num::NonZeroU64;
+
+use io::MemoryRange;
+use syscall::PageAlignedU64;
+
 /// Сегменты и стек в образе выровнены по грануле трансляции, которой ядро их маппит.
 pub const USERLAND_PAGE_SIZE: u64 = syscall::PAGE_SIZE as u64;
 
@@ -107,11 +112,11 @@ pub fn validate_program<'a, E: ProgramView<'a>>(
     let mut entry_is_executable = false;
     for (index, segment) in program.segments().enumerate() {
         segment_count += 1;
-        let segment_end = segment_end(segment)?;
-        check_no_overlap(program.segments().take(index), segment, segment_end)?;
+        let range = segment_range(segment)?;
+        check_no_overlap(program.segments().take(index), &range)?;
 
-        entry_is_executable |= segment.permissions().is_executable()
-            && (segment.va_base()..segment_end).contains(&program.entry_va());
+        entry_is_executable |=
+            segment.permissions().is_executable() && range.contains(program.entry_va());
     }
 
     if segment_count == 0 {
@@ -123,70 +128,54 @@ pub fn validate_program<'a, E: ProgramView<'a>>(
     Ok(())
 }
 
-/// Промежуток `[start, end)` между концом старшего сегмента и защитной страницей под стеком -
-/// окно, куда раскладываются анонимные маппинги процесса (куча).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserVmWindow {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// Выводит [`UserVmWindow`] из геометрии образа. Конец сегмента округляется
-/// вверх до страницы (переполняющий сегмент отбрасывается). Низ стека -
-/// `stack_top - stack_size`, и страница под ним остаётся вне окна неотображённой.
-/// `None`, если промежутка нет либо стек переполняет.
+/// Окно user_vm, куда раскладываются анонимные маппинги процесса (куча). Окно занимает страницы
+/// между концом старшего сегмента и защитной страницей под стеком. Сегмент занимает
+/// охватывающие его страницы (пустой и переполняющий сегмент отбрасывается). Низ стека -
+/// `stack_top - stack_size`, и страница под ним остаётся вне окна неотображённой. `None`, если
+/// промежутка нет либо стек переполняет.
 pub fn user_vm_window(
     segments: impl Iterator<Item = (u64, u64)>,
     stack_top: u64,
     stack_size: u64,
-) -> Option<UserVmWindow> {
+) -> Option<MemoryRange<PageAlignedU64>> {
     let highest_end = segments
-        .filter_map(|(va_base, mem_size)| {
-            va_base
-                .checked_add(mem_size)?
-                .checked_next_multiple_of(USERLAND_PAGE_SIZE)
-        })
+        .filter_map(|(va_base, mem_size)| segment_pages(va_base, mem_size))
+        .map(|pages| pages.end())
         .max()?;
     let guard_base = stack_top
         .checked_sub(stack_size)?
         .checked_sub(USERLAND_PAGE_SIZE)?;
-    if highest_end >= guard_base {
-        return None;
-    }
-    Some(UserVmWindow {
-        start: highest_end,
-        end: guard_base,
-    })
+
+    MemoryRange::from_bounds(highest_end, PageAlignedU64::new(guard_base)?)
 }
 
-fn segment_end<'a>(segment: impl SegmentView<'a>) -> Result<u64, UserlandValidationError> {
+fn segment_pages(va_base: u64, mem_size: u64) -> Option<MemoryRange<PageAlignedU64>> {
+    let bytes = MemoryRange::new(va_base, NonZeroU64::new(mem_size)?)?;
+
+    MemoryRange::enclosing(&bytes)
+}
+
+fn segment_range<'a>(
+    segment: impl SegmentView<'a>,
+) -> Result<MemoryRange<u64>, UserlandValidationError> {
     if !segment.va_base().is_multiple_of(USERLAND_PAGE_SIZE) {
         return Err(UserlandValidationError::MisalignedSegment);
     }
-    if segment.mem_size() == 0 {
-        return Err(UserlandValidationError::ZeroSegmentMemory);
-    }
+    let size =
+        NonZeroU64::new(segment.mem_size()).ok_or(UserlandValidationError::ZeroSegmentMemory)?;
     if segment.mem_size() < segment.bytes().len() as u64 {
         return Err(UserlandValidationError::InitBytesExceedMemory);
     }
 
-    segment
-        .va_base()
-        .checked_add(segment.mem_size())
-        .ok_or(UserlandValidationError::SegmentRangeOverflow)
+    MemoryRange::new(segment.va_base(), size).ok_or(UserlandValidationError::SegmentRangeOverflow)
 }
 
 fn check_no_overlap<'a, S: SegmentView<'a>>(
     earlier: impl Iterator<Item = S>,
-    segment: S,
-    segment_end: u64,
+    range: &MemoryRange<u64>,
 ) -> Result<(), UserlandValidationError> {
     for other in earlier {
-        let other_end = other
-            .va_base()
-            .checked_add(other.mem_size())
-            .ok_or(UserlandValidationError::SegmentRangeOverflow)?;
-        if segment_end > other.va_base() && other_end > segment.va_base() {
+        if segment_range(other)?.overlaps(range) {
             return Err(UserlandValidationError::OverlappingSegments);
         }
     }
@@ -313,8 +302,8 @@ mod tests {
             0x4000,
         )
         .expect("gap exists");
-        assert_eq!(window.start, 0x40_3000);
-        assert_eq!(window.end, 0x1_0000_0000 - 0x4000 - PAGE);
+        assert_eq!(window.start().get(), 0x40_3000);
+        assert_eq!(window.end().get(), 0x1_0000_0000 - 0x4000 - PAGE);
     }
 
     #[test]
@@ -342,7 +331,7 @@ mod tests {
             PAGE,
         )
         .expect("valid segment bounds window");
-        assert_eq!(window.start, 0x40_1000);
+        assert_eq!(window.start().get(), 0x40_1000);
     }
 
     #[test]

@@ -10,12 +10,12 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use capability::{Capability, HandleId, HandleTable, Resource};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
 use memory::{
     AccessMask, FrameBitmap, MemoryRegion, UserVmAllocator, UserVmEntry,
     frame_allocator::PhysicalFrameAllocator, memory_mapper::MemoryMapper,
-    memory_range::MemoryRange, physical_address::PageAlignedAddress, testing::PageMapper,
-    virtual_address::VirtualAddress,
+    physical_address::PageAlignedAddress, testing::PageMapper, virtual_address::VirtualAddress,
 };
 use syscall::{MEMORY_MAP_AT, MEMORY_MAP_REPLACE, UserMemFlags};
 use syscall_kernel::{SyscallError, SyscallOp};
@@ -42,8 +42,9 @@ fn setup() -> Env {
 
     let frames = MemoryRange::new(
         PageAlignedAddress::from_usize(0).unwrap(),
-        PageAlignedAddress::from_usize(FRAMES * PAGE).unwrap(),
-    );
+        NonZeroUsize::new(FRAMES * PAGE).unwrap(),
+    )
+    .unwrap();
     let fa: &'static PhysicalFrameAllocator<MutexCell<FrameBitmap>> = Box::leak(Box::new(
         PhysicalFrameAllocator::new([frames].into_iter()).unwrap(),
     ));
@@ -149,8 +150,7 @@ fn unmap_refuses_free_page_split_physical_mapping_and_bad_range() {
     let env = setup();
     let base = ok(allocate(&env, 2, 0, 0));
     let region = Arc::new(MemoryRegion::create_physical_normal(
-        PageAlignedAddress::from_usize(0x8000_0000).unwrap(),
-        NonZeroUsize::new(2 * PAGE).unwrap(),
+        common::pa_range(0x8000_0000, 2 * PAGE),
         AccessMask::RW,
     ));
     let handle = env
@@ -169,6 +169,12 @@ fn unmap_refuses_free_page_split_physical_mapping_and_bad_range() {
         dispatch(SyscallOp::MemoryUnmap, [base as u64, 0, 0, 0, 0, 0]),
         err(SyscallError::InvalidArgument)
     );
+    for op in [SyscallOp::MemoryUnmap, SyscallOp::MemoryFree] {
+        assert_eq!(
+            dispatch(op, [base as u64, (PAGE + 1) as u64, 0, 0, 0, 0]),
+            err(SyscallError::InvalidArgument)
+        );
+    }
     assert!(env.mapper.unmaps().is_empty());
     assert_eq!(unmap(physical, 2), Ok(0));
 }
@@ -251,7 +257,7 @@ fn replace_without_room_keeps_old_mapping_and_budget() {
             alloc
                 .allocate(size, UserVmEntry::Reserve)
                 .ok()
-                .map(|range| range.base())
+                .map(|range| range.range())
         })
         .collect()
     });
@@ -267,7 +273,7 @@ fn replace_without_room_keeps_old_mapping_and_budget() {
     assert!(env.mapper.unmaps().is_empty());
     env.allocator.with_lock(|alloc| {
         for filler in fillers {
-            alloc.free(filler, size).unwrap();
+            alloc.free(filler).unwrap();
         }
     });
 }

@@ -45,19 +45,16 @@ pub fn user_entry_from_image(
 
 #[cfg(test)]
 mod tests {
+    use io::MemoryRange;
     use memory::{
-        MemFlags,
+        MemFlags, PAGE_SIZE,
         virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
     };
 
     use super::*;
     use crate::image::{UserImage, UserSegment};
 
-    const PAGE: usize = memory::PAGE_SIZE.get();
-
-    fn aligned(addr: usize) -> PageAlignedVirtualAddress {
-        PageAlignedVirtualAddress::from_usize(addr).expect("aligned addr")
-    }
+    const PAGE: usize = PAGE_SIZE.get();
 
     fn fake_kernel_top() -> NonNull<u8> {
         NonNull::new(0x8000_0000usize as *mut u8).expect("non-null pointer literal")
@@ -74,9 +71,11 @@ mod tests {
 
     #[test]
     fn from_image_propagates_pc_sp_and_arg() {
+        let range = PageAlignedVirtualAddress::from_usize(0x4000_0000)
+            .and_then(|start| MemoryRange::new(start, PAGE_SIZE))
+            .expect("segment range");
         let segs = [UserSegment {
-            va_base: aligned(0x4000_0000),
-            mapped_size: PAGE,
+            range,
             init_bytes: &[],
             perms: MemFlags::user_rx(),
         }];

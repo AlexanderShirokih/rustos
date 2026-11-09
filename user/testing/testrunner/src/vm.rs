@@ -1,11 +1,14 @@
 //! Проверка memory-syscall из EL0 по выданному VA и содержимому страниц.
 
+use core::num::NonZeroU64;
+
+use io::MemoryRange;
 use kernel_objects::{Error, Mapping, Resource};
 use runtime::{
     FAILED_EXIT_CODE, MemoryAccess, SUCCESS_EXIT_CODE, UserMemFlags, memory_allocate,
     memory_allocate_at, memory_free, memory_map_at, memory_remap, memory_reserve, memory_unmap,
 };
-use syscall::{MEMORY_MAP_REPLACE, RemapFlags, Rights, SyscallError};
+use syscall::{MEMORY_MAP_REPLACE, PageAlignedU64, RemapFlags, Rights, SyscallError};
 
 use crate::fixture::{JOIN_TIMEOUT, spawn_entry};
 
@@ -125,7 +128,7 @@ fn partial_remap_sets_segment_rights_in_one_mapping() {
 
     drop(mapping);
     test_harness::check_eq!(
-        memory_free(va, 3 * PAGE_SIZE),
+        memory_free(pages(va, 3 * PAGE_SIZE)),
         SyscallError::NotFound.as_return_value()
     );
 }
@@ -144,6 +147,12 @@ fn read_of_no_access_page_terminates_process() {
     process.join(JOIN_TIMEOUT).expect("fixture terminates");
     let exit_code = process.exit_code().expect("exit code").cast_signed();
     test_harness::check!(![SUCCESS_EXIT_CODE, FAILED_EXIT_CODE].contains(&exit_code));
+}
+
+pub(crate) fn pages(va: u64, size: u64) -> MemoryRange<PageAlignedU64> {
+    let start = PageAlignedU64::new(va).expect("va on a page boundary");
+
+    MemoryRange::new(start, NonZeroU64::new(size).expect("nonzero size")).expect("whole pages")
 }
 
 fn returned_va(ret: i64, call: &str) -> u64 {
@@ -171,21 +180,24 @@ fn write_and_read_back_first_word(va: u64, value: u64) {
 #[test_harness::test]
 fn reserve_lays_out_image_span_by_address() {
     let resource = Resource::self_resource().expect("self metering resource");
-    let raw = returned_va(memory_reserve(0, 2 * SPAN_SIZE), "reserve with slack");
+    let raw = returned_va(
+        memory_reserve(pages(0, 2 * SPAN_SIZE)),
+        "reserve with slack",
+    );
     let span = raw.next_multiple_of(SPAN_SIZE);
     if span > raw {
-        test_harness::check_eq!(memory_free(raw, span - raw), 0);
+        test_harness::check_eq!(memory_free(pages(raw, span - raw)), 0);
     }
     let slack_end = raw + 2 * SPAN_SIZE;
     if slack_end > span + SPAN_SIZE {
         test_harness::check_eq!(
-            memory_free(span + SPAN_SIZE, slack_end - span - SPAN_SIZE),
+            memory_free(pages(span + SPAN_SIZE, slack_end - span - SPAN_SIZE)),
             0
         );
     }
-    test_harness::check_eq!(memory_free(span + SPAN_SIZE / 2, SPAN_SIZE / 2), 0);
+    test_harness::check_eq!(memory_free(pages(span + SPAN_SIZE / 2, SPAN_SIZE / 2)), 0);
     test_harness::check_eq!(
-        memory_reserve(span + SPAN_SIZE / 2, SPAN_SIZE / 2),
+        memory_reserve(pages(span + SPAN_SIZE / 2, SPAN_SIZE / 2)),
         i64::try_from(span + SPAN_SIZE / 2).expect("va fits i64")
     );
 
@@ -195,9 +207,8 @@ fn reserve_lays_out_image_span_by_address() {
     let text_va = returned_va(
         memory_map_at(
             text.as_raw(),
-            2 * PAGE_SIZE,
+            pages(span, 2 * PAGE_SIZE),
             UserMemFlags::ReadWrite.raw(),
-            span,
         ),
         "map text",
     );
@@ -206,9 +217,8 @@ fn reserve_lays_out_image_span_by_address() {
         returned_va(
             memory_allocate_at(
                 resource.as_raw(),
-                PAGE_SIZE,
-                UserMemFlags::ReadWrite.raw(),
-                data_va
+                pages(data_va, PAGE_SIZE),
+                UserMemFlags::ReadWrite.raw()
             ),
             "allocate data",
         ),
@@ -217,20 +227,18 @@ fn reserve_lays_out_image_span_by_address() {
     test_harness::check_eq!(text_va, span);
     write_and_read_back_first_word(text_va + PAGE_SIZE, PATTERN);
     write_and_read_back_first_word(data_va, !PATTERN);
-    test_harness::check_eq!(memory_free(data_va, PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(data_va, PAGE_SIZE)), 0);
     test_harness::check_eq!(
         memory_allocate_at(
             resource.as_raw(),
-            PAGE_SIZE,
-            UserMemFlags::ReadWrite.raw(),
-            data_va
+            pages(data_va, PAGE_SIZE),
+            UserMemFlags::ReadWrite.raw()
         ),
         i64::try_from(data_va).expect("va fits i64")
     );
     test_harness::check_eq!(
         memory_remap(
-            span + 2 * PAGE_SIZE,
-            PAGE_SIZE,
+            pages(span + 2 * PAGE_SIZE, PAGE_SIZE),
             UserMemFlags::ReadOnly.raw()
         ),
         SyscallError::NotFound.as_return_value()
@@ -243,9 +251,8 @@ fn reserve_lays_out_image_span_by_address() {
             returned_va(
                 memory_allocate_at(
                     resource.as_raw(),
-                    PAGE_SIZE,
-                    UserMemFlags::ReadWrite.raw(),
-                    va
+                    pages(va, PAGE_SIZE),
+                    UserMemFlags::ReadWrite.raw()
                 ),
                 "grow heap",
             ),
@@ -254,7 +261,7 @@ fn reserve_lays_out_image_span_by_address() {
         write_and_read_back_first_word(va, PATTERN + page);
     }
     test_harness::check_eq!(
-        memory_free(text_va, PAGE_SIZE),
+        memory_free(pages(text_va, PAGE_SIZE)),
         SyscallError::NotFound.as_return_value()
     );
 
@@ -264,15 +271,15 @@ fn reserve_lays_out_image_span_by_address() {
         (heap_va, PAGE_SIZE),
         (heap_va + PAGE_SIZE, PAGE_SIZE),
     ] {
-        test_harness::check_eq!(memory_free(va, size), 0);
+        test_harness::check_eq!(memory_free(pages(va, size)), 0);
     }
     drop(text);
-    test_harness::check_eq!(memory_free(span, SPAN_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(span, SPAN_SIZE)), 0);
     test_harness::check_eq!(
-        memory_reserve(span, SPAN_SIZE),
+        memory_reserve(pages(span, SPAN_SIZE)),
         i64::try_from(span).expect("va fits i64")
     );
-    test_harness::check_eq!(memory_free(span, SPAN_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(span, SPAN_SIZE)), 0);
 }
 
 #[test_harness::test]
@@ -290,7 +297,7 @@ fn unmap_splits_mapping_and_replace_swaps_segment() {
         write_and_read_back_first_word(base + page * PAGE_SIZE, PATTERN + page);
     }
 
-    test_harness::check_eq!(memory_unmap(base + PAGE_SIZE, 2 * PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_unmap(pages(base + PAGE_SIZE, 2 * PAGE_SIZE)), 0);
     test_harness::check_eq!(read_first_word(base), PATTERN);
     test_harness::check_eq!(read_first_word(base + 3 * PAGE_SIZE), PATTERN + 3);
     test_harness::check_eq!(
@@ -301,7 +308,7 @@ fn unmap_splits_mapping_and_replace_swaps_segment() {
     let hole = base + PAGE_SIZE;
     test_harness::check_eq!(
         returned_va(
-            memory_allocate_at(resource.as_raw(), PAGE_SIZE, flags, hole),
+            memory_allocate_at(resource.as_raw(), pages(hole, PAGE_SIZE), flags),
             "allocate in the hole",
         ),
         hole
@@ -311,9 +318,8 @@ fn unmap_splits_mapping_and_replace_swaps_segment() {
         returned_va(
             memory_allocate_at(
                 resource.as_raw(),
-                2 * PAGE_SIZE,
-                flags | MEMORY_MAP_REPLACE,
-                hole
+                pages(hole, 2 * PAGE_SIZE),
+                flags | MEMORY_MAP_REPLACE
             ),
             "replace the hole segment",
         ),
@@ -322,13 +328,13 @@ fn unmap_splits_mapping_and_replace_swaps_segment() {
     test_harness::check_eq!(read_first_word(hole), 0);
     test_harness::check_eq!(read_first_word(hole + PAGE_SIZE), 0);
 
-    test_harness::check_eq!(memory_free(base, PAGE_SIZE), 0);
-    test_harness::check_eq!(memory_free(base + 3 * PAGE_SIZE, PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(base, PAGE_SIZE)), 0);
+    test_harness::check_eq!(memory_free(pages(base + 3 * PAGE_SIZE, PAGE_SIZE)), 0);
     let refilled = returned_va(
         memory_allocate(budget.as_raw(), 4 * PAGE_SIZE, flags),
         "allocate the returned budget",
     );
-    test_harness::check_eq!(memory_free(refilled, 4 * PAGE_SIZE), 0);
-    test_harness::check_eq!(memory_free(hole, 2 * PAGE_SIZE), 0);
-    test_harness::check_eq!(memory_free(hole, 2 * PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(refilled, 4 * PAGE_SIZE)), 0);
+    test_harness::check_eq!(memory_free(pages(hole, 2 * PAGE_SIZE)), 0);
+    test_harness::check_eq!(memory_free(pages(hole, 2 * PAGE_SIZE)), 0);
 }

@@ -8,10 +8,12 @@ use drivers_common::{
     BootServices, DeviceNode, Driver, DriverFactory, DriverRunError, NodeProperty, Owners,
     UncachedPermission,
     probe::{ProbeError, ProbeResult},
-    services::mmio::{MmioAddress, MmioService},
+    services::mmio::MmioService,
 };
 use drivers_common_aarch64::{FdtProbeContext, ProbeContextExt, require_compatible};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
+use memory::physical_address::PhysicalAddress;
 
 use super::{
     controller::Gicv3Controller,
@@ -23,18 +25,18 @@ use crate::register_driver;
 /// `Driver`, который мапит GICD и Redistributor, инициализирует `Gicv3Controller` и
 /// публикует его как `InterruptsService` через `BootServices`.
 pub struct Gicv3 {
-    distributor_address: MmioAddress,
-    redistributor_address: MmioAddress,
+    distributor_address: MemoryRange<PhysicalAddress>,
+    redistributor_address: MemoryRange<PhysicalAddress>,
     redistributor_stride: usize,
 }
 
-// SAFETY: Gicv3 содержит только MmioAddress (Copy-тип без внутреннего состояния).
+// SAFETY: Gicv3 содержит только диапазоны MMIO-окон (Copy-тип без внутреннего состояния).
 unsafe impl Send for Gicv3 {}
 
 impl Gicv3 {
     pub fn new(
-        distributor_address: MmioAddress,
-        redistributor_address: MmioAddress,
+        distributor_address: MemoryRange<PhysicalAddress>,
+        redistributor_address: MemoryRange<PhysicalAddress>,
         redistributor_stride: usize,
     ) -> Self {
         Self {
@@ -91,8 +93,8 @@ impl Driver for Gicv3 {
 }
 
 struct Gicv3Factory {
-    gicd: MmioAddress,
-    gicr: MmioAddress,
+    gicd: MemoryRange<PhysicalAddress>,
+    gicr: MemoryRange<PhysicalAddress>,
     gicr_stride: usize,
 }
 

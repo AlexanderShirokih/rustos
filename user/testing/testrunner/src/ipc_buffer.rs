@@ -18,6 +18,8 @@ use runtime::{
 };
 use syscall::{IPC_BUFFER_DATA_MAX, MEMORY_MAP_REPLACE, SyscallError, encode_tag};
 
+use crate::vm::pages;
+
 const JOIN_TIMEOUT: Timeout = Timeout::from_secs(5);
 const PAGE_SIZE: u64 = syscall::PAGE_SIZE as u64;
 
@@ -111,28 +113,27 @@ fn memory_calls_leave_thread_ipc_buffer_alone() {
     }
 
     test_harness::check_eq!(
-        memory_remap(va, PAGE_SIZE, UserMemFlags::ReadOnly.raw()),
+        memory_remap(pages(va, PAGE_SIZE), UserMemFlags::ReadOnly.raw()),
         SyscallError::NotFound.as_return_value()
     );
     test_harness::check_eq!(
-        memory_free(va, PAGE_SIZE),
+        memory_free(pages(va, PAGE_SIZE)),
         SyscallError::NotFound.as_return_value()
     );
     test_harness::check_eq!(
-        memory_reserve(va, PAGE_SIZE),
+        memory_reserve(pages(va, PAGE_SIZE)),
         SyscallError::NotFound.as_return_value()
     );
     test_harness::check_eq!(
-        memory_unmap(va, PAGE_SIZE),
+        memory_unmap(pages(va, PAGE_SIZE)),
         SyscallError::NotFound.as_return_value()
     );
     let resource = Resource::self_resource().expect("self metering resource");
     test_harness::check_eq!(
         memory_allocate_at(
             resource.as_raw(),
-            PAGE_SIZE,
-            UserMemFlags::ReadWrite.raw() | MEMORY_MAP_REPLACE,
-            va
+            pages(va, PAGE_SIZE),
+            UserMemFlags::ReadWrite.raw() | MEMORY_MAP_REPLACE
         ),
         SyscallError::NotFound.as_return_value()
     );
@@ -141,8 +142,8 @@ fn memory_calls_leave_thread_ipc_buffer_alone() {
     thread.join(JOIN_TIMEOUT).expect("held worker joins");
 
     test_harness::check_eq!(
-        memory_reserve(va, PAGE_SIZE),
+        memory_reserve(pages(va, PAGE_SIZE)),
         i64::try_from(va).expect("va fits i64")
     );
-    test_harness::check_eq!(memory_free(va, PAGE_SIZE), 0);
+    test_harness::check_eq!(memory_free(pages(va, PAGE_SIZE)), 0);
 }

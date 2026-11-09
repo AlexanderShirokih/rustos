@@ -22,6 +22,7 @@ bootstrap-abi = { workspace = true }
 component-startup = { workspace = true }
 device-resolver = { workspace = true }
 fdt = { workspace = true }
+io = { workspace = true }
 ipc = { workspace = true }
 platform-abi = { workspace = true }
 program-entry = { workspace = true }

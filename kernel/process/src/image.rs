@@ -1,8 +1,9 @@
 //! Архитектурно-независимое описание user-process образа: сегменты
 //! VA -> init-байты + права + параметры user-стека.
 
+use io::MemoryRange;
 use memory::{
-    MemFlags, PAGE_SIZE,
+    MemFlags,
     memory_mapper::MemoryMappingError,
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
@@ -10,12 +11,9 @@ use memory::{
 /// Один сегмент user-образа: непрерывный диапазон VA с инициализационными
 /// данными и правами.
 pub struct UserSegment<'a> {
-    /// Базовый VA сегмента (выровнен на 4К).
-    pub va_base: PageAlignedVirtualAddress,
-    /// Размер замапленной области в байтах (кратно 4К). Хвост, не покрытый
-    /// `init_bytes`, остаётся занулённым (BSS).
-    pub mapped_size: usize,
-    /// Байты, копируемые в начало сегмента. Длина не должна превышать `mapped_size`.
+    /// VA-диапазон сегмента. Хвост, не покрытый `init_bytes`, остаётся занулённым (BSS).
+    pub range: MemoryRange<PageAlignedVirtualAddress>,
+    /// Байты, копируемые в начало сегмента. Длина не должна превышать размер `range`.
     pub init_bytes: &'a [u8],
     /// Права доступа (типичные конструкторы - `MemFlags::user_rx/ro/rw`).
     pub perms: MemFlags,
@@ -39,12 +37,10 @@ pub struct UserImage<'a> {
 /// Ошибки валидации/загрузки `UserImage`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserImageError {
-    /// `mapped_size` сегмента или его база не выровнены на 4К.
-    MisalignedSegment,
     /// `user_stack_size` не кратен 4К или равен нулю, `user_stack_top` не выровнена на
     /// 4К, либо `user_stack_size` превышает `user_stack_top`.
     MisalignedStack,
-    /// `init_bytes.len() > mapped_size`.
+    /// `init_bytes.len()` больше размера сегмента.
     InitBytesExceedMapped,
     /// Два сегмента пересекаются по VA-диапазону.
     OverlappingSegments,
@@ -52,8 +48,6 @@ pub enum UserImageError {
     EntryNotInExecSegment,
     /// User-стек пересекается с одним из сегментов.
     StackOverlapsSegment,
-    /// `va_base + mapped_size` сегмента переполняет адресное пространство.
-    SegmentAddressOverflow,
     /// Ошибка маппинга / выделения фреймов.
     Mapping(MemoryMappingError),
 }
@@ -65,66 +59,45 @@ impl From<MemoryMappingError> for UserImageError {
 }
 
 impl UserImage<'_> {
-    /// Базовый VA user-стека (top - size, выровнен на 4К).
-    pub fn user_stack_base(&self) -> Result<PageAlignedVirtualAddress, UserImageError> {
+    /// VA-диапазон user-стека `[user_stack_top - user_stack_size, user_stack_top)`.
+    pub fn user_stack(&self) -> Result<MemoryRange<PageAlignedVirtualAddress>, UserImageError> {
+        let top = PageAlignedVirtualAddress::new(self.user_stack_top)
+            .ok_or(UserImageError::MisalignedStack)?;
         let base = self
             .user_stack_top
             .as_usize()
             .checked_sub(self.user_stack_size)
+            .and_then(PageAlignedVirtualAddress::from_usize)
             .ok_or(UserImageError::MisalignedStack)?;
-        PageAlignedVirtualAddress::from_usize(base).ok_or(UserImageError::MisalignedStack)
+
+        MemoryRange::from_bounds(base, top).ok_or(UserImageError::MisalignedStack)
     }
 
     /// Проверяет инварианты образа без выполнения каких-либо аллокаций.
     pub fn validate(&self) -> Result<(), UserImageError> {
-        if self.user_stack_size == 0 || !self.user_stack_size.is_multiple_of(PAGE_SIZE.get()) {
-            return Err(UserImageError::MisalignedStack);
-        }
-        if !self
-            .user_stack_top
-            .as_usize()
-            .is_multiple_of(PAGE_SIZE.get())
-        {
-            return Err(UserImageError::MisalignedStack);
-        }
-        let stack_base = self.user_stack_base()?;
-        let stack_end = self.user_stack_top.as_usize();
+        let stack = self.user_stack()?;
+        // Границы сегментов выровнены, поэтому страница точки входа лежит в сегменте
+        // вместе с ней.
+        let entry_page = PageAlignedVirtualAddress::aligned_down(self.entry);
 
         let mut found_entry_in_exec = false;
         for (i, seg) in self.segments.iter().enumerate() {
-            if seg.mapped_size == 0 || !seg.mapped_size.is_multiple_of(PAGE_SIZE.get()) {
-                return Err(UserImageError::MisalignedSegment);
-            }
-            if !seg.va_base.as_usize().is_multiple_of(PAGE_SIZE.get()) {
-                return Err(UserImageError::MisalignedSegment);
-            }
-            if seg.init_bytes.len() > seg.mapped_size {
+            if seg.init_bytes.len() > seg.range.size().get() {
                 return Err(UserImageError::InitBytesExceedMapped);
             }
-
-            let seg_start = seg.va_base.as_usize();
-            let seg_end = seg_start
-                .checked_add(seg.mapped_size)
-                .ok_or(UserImageError::SegmentAddressOverflow)?;
-
-            if seg_end > stack_base.as_usize() && stack_end > seg_start {
+            if seg.range.overlaps(&stack) {
                 return Err(UserImageError::StackOverlapsSegment);
             }
-
-            for other in self.segments.iter().take(i) {
-                let other_start = other.va_base.as_usize();
-                // `other` уже прошёл проверку overflow на своей итерации, поэтому
-                // checked_add тут не вернёт None; на всякий случай - overflow-ошибка.
-                let other_end = other_start
-                    .checked_add(other.mapped_size)
-                    .ok_or(UserImageError::SegmentAddressOverflow)?;
-                if seg_end > other_start && other_end > seg_start {
-                    return Err(UserImageError::OverlappingSegments);
-                }
+            if self
+                .segments
+                .iter()
+                .take(i)
+                .any(|other| other.range.overlaps(&seg.range))
+            {
+                return Err(UserImageError::OverlappingSegments);
             }
 
-            let entry = self.entry.as_usize();
-            if entry >= seg_start && entry < seg_end && segment_is_executable(seg.perms) {
+            if seg.range.contains(entry_page) && segment_is_executable(seg.perms) {
                 found_entry_in_exec = true;
             }
         }
@@ -145,18 +118,22 @@ fn segment_is_executable(flags: MemFlags) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
     use super::*;
 
-    const PAGE: usize = PAGE_SIZE.get();
+    const PAGE: usize = memory::PAGE_SIZE.get();
 
-    fn aligned(addr: usize) -> PageAlignedVirtualAddress {
-        PageAlignedVirtualAddress::from_usize(addr).expect("aligned addr in test")
+    fn span(va: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+        PageAlignedVirtualAddress::from_usize(va)
+            .zip(NonZeroUsize::new(size))
+            .and_then(|(start, size)| MemoryRange::new(start, size))
+            .expect("segment range in test")
     }
 
     fn rx_segment(va: usize, size: usize, init: &[u8]) -> UserSegment<'_> {
         UserSegment {
-            va_base: aligned(va),
-            mapped_size: size,
+            range: span(va, size),
             init_bytes: init,
             perms: MemFlags::user_rx(),
         }
@@ -164,8 +141,7 @@ mod tests {
 
     fn rw_segment(va: usize, size: usize, init: &[u8]) -> UserSegment<'_> {
         UserSegment {
-            va_base: aligned(va),
-            mapped_size: size,
+            range: span(va, size),
             init_bytes: init,
             perms: MemFlags::user_rw(),
         }
@@ -185,19 +161,6 @@ mod tests {
         let segs = [rx_segment(0x4000_0000, PAGE, &[0xAA; 8])];
         let image = make_image(&segs, 0x4000_0000);
         assert_eq!(image.validate(), Ok(()));
-    }
-
-    #[test]
-    fn validate_rejects_misaligned_segment() {
-        let init = [0u8; 10];
-        let segs = [UserSegment {
-            va_base: aligned(0x4000_0000),
-            mapped_size: PAGE + 1,
-            init_bytes: &init,
-            perms: MemFlags::user_rx(),
-        }];
-        let image = make_image(&segs, 0x4000_0000);
-        assert_eq!(image.validate(), Err(UserImageError::MisalignedSegment));
     }
 
     #[test]
@@ -269,36 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_zero_mapped_size() {
-        let segs = [UserSegment {
-            va_base: aligned(0x4000_0000),
-            mapped_size: 0,
-            init_bytes: &[],
-            perms: MemFlags::user_rx(),
-        }];
-        let image = make_image(&segs, 0x4000_0000);
-        assert_eq!(image.validate(), Err(UserImageError::MisalignedSegment));
-    }
-
-    #[test]
     fn validate_rejects_entry_on_exclusive_segment_end() {
         // entry == seg_end (exclusive граница) не считается точкой внутри сегмента.
         // Проверка `entry < seg_end` поэтому отвергает такой образ.
         let segs = [rx_segment(0x4000_0000, PAGE, &[])];
         let image = make_image(&segs, 0x4000_0000 + PAGE);
         assert_eq!(image.validate(), Err(UserImageError::EntryNotInExecSegment));
-    }
-
-    #[test]
-    fn validate_rejects_segment_address_overflow() {
-        // va_base + mapped_size переполняет usize: должен быть отклонён без паники.
-        let huge = usize::MAX - PAGE + 1; // выровнен на 4К, +PAGE даёт overflow
-        let segs = [rx_segment(huge, PAGE, &[])];
-        let image = make_image(&segs, huge);
-        assert_eq!(
-            image.validate(),
-            Err(UserImageError::SegmentAddressOverflow)
-        );
     }
 
     #[test]

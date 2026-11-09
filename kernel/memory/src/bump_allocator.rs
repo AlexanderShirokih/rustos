@@ -1,8 +1,9 @@
-use core::{alloc::Layout, fmt::Formatter, ptr::NonNull};
+use core::{alloc::Layout, fmt::Formatter, num::NonZeroUsize, ptr::NonNull};
+
+use io::MemoryRange;
 
 use crate::{
     align::align_up_checked,
-    memory_range::MemoryRange,
     physical_address::{PageAlignedAddress, PhysicalAddress},
 };
 
@@ -17,30 +18,25 @@ pub struct BumpAllocator {
 }
 
 impl BumpAllocator {
-    pub const fn new(from: PageAlignedAddress, to: PageAlignedAddress) -> Self {
-        let start = from.as_usize();
-        let to = to.as_usize();
-        // Поддерживаем инвариант `end >= start`: вырожденный диапазон `to < from`
-        // схлопывается в пустой, иначе `remaining()` ушёл бы в underflow.
-        let end = if to < start { start } else { to };
+    pub fn new(range: MemoryRange<PageAlignedAddress>) -> Self {
         Self {
-            start,
-            end,
+            start: range.start().as_usize(),
+            end: range.end().as_usize(),
             offset: 0,
         }
     }
 
     pub const fn remaining(&self) -> usize {
-        // Инвариант `end >= start` гарантируется в `new`; offset не превосходит
-        // `end - start` по построению. saturating_sub - страховка от регрессий.
+        // `end > start` по построению диапазона, offset не превосходит `end - start`.
         (self.end - self.start).saturating_sub(self.offset)
     }
 
-    /// Возвращает диапазон фактически использованной памяти [start, start + offset)
-    pub fn used(&self) -> MemoryRange<PhysicalAddress> {
+    /// Диапазон фактически использованной памяти `[start, start + offset)`. `None` до первой
+    /// выдачи.
+    pub fn used(&self) -> Option<MemoryRange<PhysicalAddress>> {
         MemoryRange::new(
             PhysicalAddress::new(self.start),
-            PhysicalAddress::new(self.start).add(self.offset),
+            NonZeroUsize::new(self.offset)?,
         )
     }
 

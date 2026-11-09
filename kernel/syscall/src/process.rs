@@ -14,9 +14,7 @@ use capability::{
 };
 use kbase::{LockCell, MutexCell};
 use memory::{
-    MemoryRegion, UserVmContext,
-    memory_mapper::UserCopyError,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    MemoryRegion, UserVmContext, memory_mapper::UserCopyError, virtual_address::VirtualAddress,
 };
 use syscall::{
     MAX_PROCESS_NAME_LEN, MAX_SEGMENTS_PER_IMG, SEGMENT_ABI_VERSION, SyscallError,
@@ -27,6 +25,7 @@ use super::{
     bridge::parse_handle_id,
     error::{map_ipc_error, map_mapping_error, map_spawn_error},
     flags::{access_mask_for, rights_for_access, to_mem_flags},
+    memory::parse_range,
     runtime::runtime as syscall_runtime,
 };
 
@@ -208,31 +207,19 @@ pub(crate) fn sys_process_load_image(
         if !region.access_mask().allows(access_mask_for(flags)) {
             return Err(SyscallError::AccessDenied);
         }
-        let va_base = usize::try_from(seg.va_base)
-            .ok()
-            .and_then(PageAlignedVirtualAddress::from_usize)
-            .ok_or(SyscallError::InvalidArgument)?;
         segments.push(UserSegmentInstall {
-            va_base,
-            mapped_size: usize::try_from(seg.mapped_size)
-                .map_err(|_| SyscallError::InvalidArgument)?,
+            range: parse_range(seg.va_base, seg.mapped_size)?,
             region,
             flags: to_mem_flags(flags),
         });
     }
 
-    let user_vm_base = usize::try_from(desc.user_vm_base)
-        .ok()
-        .and_then(PageAlignedVirtualAddress::from_usize)
-        .ok_or(SyscallError::InvalidArgument)?;
+    let user_vm = parse_range(desc.user_vm_base, desc.user_vm_size)?;
     let entry = usize::try_from(desc.entry_va).map_err(|_| SyscallError::InvalidArgument)?;
-    let user_vm_size =
-        usize::try_from(desc.user_vm_size).map_err(|_| SyscallError::InvalidArgument)?;
     let install = UserImageInstall {
         segments,
         entry: VirtualAddress::new(entry),
-        user_vm_base,
-        user_vm_size,
+        user_vm,
     };
     syscall_runtime()
         .load_user_image_into(&process_object, &install)
@@ -358,9 +345,7 @@ fn load_image_err_to_syscall(e: LoadImageError) -> SyscallError {
     match e {
         LoadImageError::ProcessNotFound => SyscallError::BadHandle,
         LoadImageError::WrongState | LoadImageError::NoUserAddressSpace => SyscallError::WrongType,
-        LoadImageError::UserVmRangeOverflow | LoadImageError::InvalidGeometry => {
-            SyscallError::InvalidArgument
-        }
+        LoadImageError::InvalidGeometry => SyscallError::InvalidArgument,
         LoadImageError::MappingFailed(m) => map_mapping_error(&m),
     }
 }

@@ -10,6 +10,7 @@ spin = { workspace = true }
 kbase = { workspace = true }
 memory = { workspace = true }
 syscall = { workspace = true }
+io = { workspace = true }
 
 [lints]
 workspace = true

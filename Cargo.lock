@@ -25,6 +25,7 @@ dependencies = [
 name = "bootstrap-abi"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "ipc-test",
  "log-abi",
@@ -36,6 +37,7 @@ dependencies = [
 name = "capability"
 version = "0.1.0"
 dependencies = [
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -66,6 +68,7 @@ version = "0.1.0"
 dependencies = [
  "fdt",
  "fdt-test",
+ "io",
  "platform-abi",
  "syscall",
 ]
@@ -95,7 +98,9 @@ dependencies = [
  "drivers-common",
  "fdt",
  "fdt-test",
+ "io",
  "kernelspace",
+ "memory",
 ]
 
 [[package]]
@@ -175,6 +180,7 @@ dependencies = [
 name = "hal-aarch64-paging"
 version = "0.1.0"
 dependencies = [
+ "io",
  "memory",
 ]
 
@@ -231,6 +237,7 @@ dependencies = [
 name = "ipc"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc-test",
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
@@ -309,6 +316,8 @@ name = "linux-elf"
 version = "0.1.0"
 dependencies = [
  "elf",
+ "io",
+ "syscall",
 ]
 
 [[package]]
@@ -369,6 +378,7 @@ version = "0.1.0"
 dependencies = [
  "fdt",
  "fdt-test",
+ "io",
  "ipc",
  "kernel-objects",
  "syscall",
@@ -395,6 +405,7 @@ dependencies = [
 name = "process"
 version = "0.1.0"
 dependencies = [
+ "io",
  "memory",
  "userland",
 ]
@@ -442,6 +453,7 @@ name = "scheduler"
 version = "0.1.0"
 dependencies = [
  "capability",
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -550,6 +562,7 @@ dependencies = [
 name = "syscall"
 version = "0.1.0"
 dependencies = [
+ "io",
  "rustc-std-workspace-core",
  "trybuild",
 ]
@@ -559,6 +572,7 @@ name = "syscall-kernel"
 version = "0.1.0"
 dependencies = [
  "capability",
+ "io",
  "kbase",
  "memory",
  "spin",
@@ -569,6 +583,7 @@ dependencies = [
 name = "syscall-user"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "rustc-std-workspace-core",
  "syscall",
@@ -674,6 +689,7 @@ version = "0.1.0"
 dependencies = [
  "component-abi",
  "elf",
+ "io",
  "syscall",
 ]
 

@@ -7,14 +7,14 @@ use drivers_aarch64::drivers;
 use drivers_common::scanner::EmbeddedDriversScanner;
 use drivers_common_aarch64::{adapt_to_fdt_tree, device_memory::DescribedDeviceMemory};
 use hal_common::cpu::CpuTopology;
+use io::MemoryRange;
 use kernelspace::{
-    kernel_context::{BootDtb, KernelContext, KmmioArena, PhysicalFrames, UserlandImage},
+    kernel_context::{BootDtb, KernelContext, PhysicalFrames, UserlandImage},
     kmain::kmain,
     scheduler_bootstrap::KernelTimerSource,
 };
 use klog::{BufferedWriter, info};
 use memory::{
-    PAGE_SIZE,
     physical_address::{PageAlignedAddress, PhysicalAddress},
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
@@ -22,11 +22,11 @@ use scheduler::{Bootstrapped, CpuId, Scheduler, SchedulerConfig};
 
 use crate::{
     boot::boot_early::{_stack_bottom, _stack_top, BOOT_STACK_FILL},
-    consts::{HIGHER_HALF_BASE, KMMIO_BASE, KMMIO_MAX_SIZE},
+    consts::{HIGHER_HALF_BASE, KHEAP_BASE, KHEAP_MAX_SIZE, KMMIO_BASE, KMMIO_MAX_SIZE},
     cpu,
     exception::ExceptionVectors,
     memory::{
-        memory_setup::{Enabled, MemorySetup},
+        memory_setup::{Enabled, KernelWindows, MemorySetup},
         regs::tcr::IPS_40BIT_ADDRESS_BITS,
     },
     sched::Aarch64Context,
@@ -49,8 +49,7 @@ pub(super) struct BootHandoff {
     /// адресации.
     pub lower_root_pa: usize,
     pub frame_allocator_phys: usize,
-    pub initrd_start: usize,
-    pub initrd_size: usize,
+    pub initrd: Option<MemoryRange<PhysicalAddress>>,
 }
 
 pub(crate) fn primary_main(
@@ -61,13 +60,14 @@ pub(crate) fn primary_main(
     initrd_size: usize,
     lower_root_pa: usize,
 ) -> ! {
+    let initrd = NonZeroUsize::new(initrd_size)
+        .and_then(|size| MemoryRange::new(PhysicalAddress::new(initrd_start), size));
     let handoff = BootHandoff {
         dtb_phys,
         higher_root_pa,
         lower_root_pa,
         frame_allocator_phys,
-        initrd_start,
-        initrd_size,
+        initrd,
     };
     primary_main_impl(&handoff)
 }
@@ -81,6 +81,7 @@ enum PrimaryBootError {
     BootStackExhausted,
     UnalignedLowerRoot,
     LinearMapSnapshot,
+    KernelWindowOverflow,
 }
 
 impl core::fmt::Display for PrimaryBootError {
@@ -90,10 +91,13 @@ impl core::fmt::Display for PrimaryBootError {
             PrimaryBootError::DtbParse => "DTB at the handed-off address is not parseable",
             PrimaryBootError::DtbRootMissing => "DTB has no root node",
             PrimaryBootError::DtbScanDepth => "DTB nesting depth exceeds the supported limit",
-            PrimaryBootError::EmptyDtb => "DTB totalsize is zero",
+            PrimaryBootError::EmptyDtb => "DTB totalsize is zero or overflows the address space",
             PrimaryBootError::BootStackExhausted => "pre-MMU phase used up the whole boot stack",
             PrimaryBootError::UnalignedLowerRoot => "identity root table PA is not 4K-aligned",
             PrimaryBootError::LinearMapSnapshot => "the linear map does not fit its snapshot",
+            PrimaryBootError::KernelWindowOverflow => {
+                "the kernel linear map, heap or MMIO window overflows the address space"
+            }
         };
         f.write_str(text)
     }
@@ -115,8 +119,7 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
         higher_root_pa,
         lower_root_pa,
         frame_allocator_phys,
-        initrd_start,
-        initrd_size,
+        initrd,
     } = handoff;
 
     let higher_half_base =
@@ -124,11 +127,13 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
     let higher_root = PageAlignedAddress::from_usize(higher_root_pa)
         .ok_or(PrimaryBootError::UnalignedHigherRoot)?;
     let frame_allocator_phys = PhysicalAddress::new(frame_allocator_phys);
+    let windows = kernel_windows(higher_half_base)?;
 
     let result = MemorySetup::<Enabled>::switch_to_heap_allocator(
         higher_root,
         frame_allocator_phys,
         higher_half_base,
+        &windows,
     )
     .map_err(|_| PrimaryBootError::LinearMapSnapshot)?;
 
@@ -179,14 +184,9 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
     // Страницы окон узлов, под которые ядро подобрало драйвер, закрыты для регионов устройств
     // держателя `Hardware`.
     let claimed: BTreeSet<usize> = driver_scanner.claimed_node_ids().collect();
-    let device_memory: &'static DescribedDeviceMemory<'static> =
-        Box::leak(Box::new(DescribedDeviceMemory::new(
-            device_tree,
-            &root,
-            &claimed,
-            PAGE_SIZE,
-            IPS_40BIT_ADDRESS_BITS,
-        )));
+    let device_memory: &'static DescribedDeviceMemory<'static> = Box::leak(Box::new(
+        DescribedDeviceMemory::new(device_tree, &root, &claimed, IPS_40BIT_ADDRESS_BITS),
+    ));
 
     let memory_mapper: &'static (dyn memory::memory_mapper::MemoryMapper + Send + Sync) =
         result.memory_mapper;
@@ -195,22 +195,11 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
                  dyn memory::memory_mapper::AddressSpaceFactory + Send + Sync
              ) = Box::leak(result.address_space_factory);
 
-    let boot_dtb = BootDtb::new(
-        PhysicalAddress::new(dtb_phys),
-        NonZeroUsize::new(device_tree.size()).ok_or(PrimaryBootError::EmptyDtb)?,
-    );
-
-    let userland_image = if initrd_size > 0 {
-        let va = initrd_start + HIGHER_HALF_BASE;
-        // SAFETY: initrd зарезервирован, фреймы не переиспользуются.
-        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, initrd_size) };
-        Some(UserlandImage {
-            bytes,
-            phys_base: PhysicalAddress::new(initrd_start),
-        })
-    } else {
-        None
-    };
+    let boot_dtb = device_tree
+        .memory_range()
+        .and_then(|blob| MemoryRange::new(PhysicalAddress::new(dtb_phys), blob.size()))
+        .map(BootDtb::new)
+        .ok_or(PrimaryBootError::EmptyDtb)?;
 
     let kernel = Box::leak(Box::new(KernelContext::new(
         memory_mapper,
@@ -219,11 +208,8 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
             allocator: result.frame_allocator,
             count: result.frame_count,
         },
-        KmmioArena {
-            base: KMMIO_BASE,
-            size: KMMIO_MAX_SIZE,
-        },
-        userland_image,
+        windows.mmio,
+        initrd.map(userland_image),
         device_memory,
         boot_dtb,
     )));
@@ -235,6 +221,27 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
         SCHED_CONFIG,
         spawn_initial_process_impl(),
     )
+}
+
+fn kernel_windows(
+    higher_half_base: PageAlignedVirtualAddress,
+) -> Result<KernelWindows, PrimaryBootError> {
+    let linear = MemoryRange::from_bounds(higher_half_base, KHEAP_BASE);
+    let heap = MemoryRange::new(KHEAP_BASE, KHEAP_MAX_SIZE);
+    let mmio = MemoryRange::new(KMMIO_BASE, KMMIO_MAX_SIZE);
+
+    match (linear, heap, mmio) {
+        (Some(linear), Some(heap), Some(mmio)) => Ok(KernelWindows { linear, heap, mmio }),
+        _ => Err(PrimaryBootError::KernelWindowOverflow),
+    }
+}
+
+fn userland_image(phys: MemoryRange<PhysicalAddress>) -> UserlandImage {
+    let va = phys.start().as_usize() + HIGHER_HALF_BASE;
+    // SAFETY: initrd зарезервирован, фреймы не переиспользуются.
+    let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, phys.size().get()) };
+
+    UserlandImage { bytes, phys }
 }
 
 struct BootStackUsage {

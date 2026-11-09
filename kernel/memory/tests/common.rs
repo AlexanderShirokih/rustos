@@ -9,9 +9,10 @@
 use core::num::NonZeroUsize;
 use std::sync::Arc;
 
+use io::MemoryRange;
 use memory::{
-    aligned::Aligned, memory::MemoryAccessProvider, memory_range::MemoryRange,
-    physical_address::PageAlignedAddress, virtual_address::AlignedVirtualAddress,
+    aligned::Aligned, memory::MemoryAccessProvider, physical_address::PageAlignedAddress,
+    virtual_address::AlignedVirtualAddress,
 };
 
 #[allow(dead_code)]
@@ -32,10 +33,10 @@ pub(crate) fn make_range(
     start_frame: usize,
     frame_count: usize,
 ) -> MemoryRange<PageAlignedAddress> {
-    assert!(frame_count > 0, "frame_count must be > 0");
     let start = frame_to_address(start_frame);
     let end = frame_to_address(start_frame + frame_count);
-    MemoryRange::new(start, end)
+
+    MemoryRange::from_bounds(start, end).expect("make_range: empty range")
 }
 
 struct MockMemoryAccessProviderInner {

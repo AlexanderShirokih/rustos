@@ -1638,7 +1638,12 @@ fn filesystem_does_not_pin_a_backing_for_a_call_without_a_reply_channel() {
     let pinned = observer.slot(watched.fd);
     test_harness::check!(pinned.published());
     test_harness::check_eq!((pinned.size, pinned.generation), (unpinned.size, 0));
-    let capacity = backing.inspect().expect("inspect backing").size_bytes;
+    let capacity = backing
+        .inspect()
+        .expect("inspect backing")
+        .range
+        .size()
+        .get();
     let refused = client.write(opened.fd, capacity, b"y");
     test_harness::check_eq!(refused, Err(CallError::Remote(FileSystemError::NoSpace)));
 

@@ -1,5 +1,6 @@
 //! Маппинг виртуальных адресов на физические.
 
+use io::MemoryRange;
 use memory::{
     aligned::Aligned,
     physical_address::{PageAlignedAddress, PhysicalAddress},
@@ -472,7 +473,7 @@ pub enum UnmapError {
 
 const HIGH_HALF_MASK: usize = 0xFFFF_0000_0000_0000;
 
-/// Снимает leaf-записи в `[va, va + size)`. Опустевшие L1/L2/L3
+/// Снимает leaf-записи в `range`. Опустевшие L1/L2/L3
 /// возвращаются через `visitor.on_table`. Block-leaf снимается
 /// только целиком. Partial -> [`UnmapError::UnsupportedPartialBlock`].
 ///
@@ -489,19 +490,17 @@ const HIGH_HALF_MASK: usize = 0xFFFF_0000_0000_0000;
 pub unsafe fn unmap_range<A, V>(
     root: *mut PageTable<L0>,
     alloc: &A,
-    va: usize,
-    size: usize,
+    range: MemoryRange<PageAlignedVirtualAddress>,
     visitor: &mut V,
 ) -> Result<(), UnmapError>
 where
     A: TableAlloc,
     V: TableVisitor + ?Sized,
 {
-    if size == 0 {
-        return Ok(());
-    }
+    let va = range.start().as_usize();
     let canonical_top = va & HIGH_HALF_MASK;
-    let range_last = va + (size - 1);
+    // Конец непустого диапазона выше его начала, поэтому вычитание не уходит ниже нуля.
+    let range_last = range.end().as_usize() - 1;
     // SAFETY: см. контракт.
     let _ = unsafe { L0::unmap_subtree(root, alloc, canonical_top, va, range_last, visitor)? };
     Ok(())

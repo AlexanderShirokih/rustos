@@ -6,12 +6,13 @@
 #![no_std]
 #![no_main]
 
+use io::{MemoryRange, PageAddress};
 use kernel_objects::MemoryRegion;
 use runtime::{
     ExitCode, FAILED_EXIT_CODE, Priority, SUCCESS_EXIT_CODE, UserMemFlags, memory_allocate,
     memory_free, memory_map, metering_handle, process_self, thread_create, thread_exit,
 };
-use syscall::SyscallError;
+use syscall::{PageAlignedU64, SyscallError};
 use userland::USERLAND_PAGE_SIZE;
 
 const FILL_ATTEMPTS_MAX: usize = 4096;
@@ -54,7 +55,11 @@ fn run(probe: &MemoryRegion) -> ExitCode {
     let Some(refusal) = refusal else {
         return ExitCode::from(NO_REFUSAL_EXIT_CODE);
     };
-    let Some(Ok(last)) = last.map(u64::try_from) else {
+    let last = last
+        .and_then(|ret| u64::try_from(ret).ok())
+        .and_then(PageAlignedU64::new)
+        .and_then(|start| MemoryRange::new(start, PageAlignedU64::PAGE));
+    let Some(last) = last else {
         return ExitCode::from(FIRST_ALLOCATION_REFUSED_EXIT_CODE);
     };
     if refusal != SyscallError::OutOfMappings {
@@ -75,7 +80,7 @@ fn run(probe: &MemoryRegion) -> ExitCode {
     let thread = thread_create(
         process.as_raw(),
         stray_thread as *const () as u64,
-        last + USERLAND_PAGE_SIZE,
+        last.end().get(),
         0,
         u64::from(THREAD_PRIORITY),
     );
@@ -83,7 +88,7 @@ fn run(probe: &MemoryRegion) -> ExitCode {
         return ExitCode::from(THREAD_REFUSAL_EXIT_CODE);
     }
 
-    if memory_free(last, USERLAND_PAGE_SIZE) != 0 {
+    if memory_free(last) != 0 {
         return ExitCode::from(FREE_FAILED_EXIT_CODE);
     }
     if SyscallError::from_return(allocate()).is_some() {

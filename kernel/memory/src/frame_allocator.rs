@@ -5,13 +5,10 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use io::Vec;
+use io::{MemoryRange, Vec};
 use kbase::LockCell;
 
-use crate::{
-    frame::Frame, frame_bitmap::FrameBitmap, memory_range::MemoryRange,
-    physical_address::PageAlignedAddress,
-};
+use crate::{frame::Frame, frame_bitmap::FrameBitmap, physical_address::PageAlignedAddress};
 
 /// Ошибки при работе с фреймами
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,24 +24,21 @@ pub enum FrameError {
 pub enum ReserveFrameError {
     /// Запрошенный диапазон выходит за пределы управляемых регионов.
     OutOfTargetBoundary {
-        /// Начало запрошенного диапазона (включительно).
-        from_inclusive: Frame,
-        /// Конец запрошенного диапазона (эксклюзивно).
-        to_exclusive: Frame,
+        /// Запрошенный диапазон.
+        range: MemoryRange<PageAlignedAddress>,
     },
 }
 
 /// Трейт аллокатора фреймов физической памяти. Методы принимают `&self`. Реализация
 /// отвечает за синхронизацию доступа к своему состоянию.
 pub trait FrameAllocator {
-    /// Резервирует диапазон `[from_inclusive, to_exclusive)`. Помечает каждый фрейм диапазона
-    /// занятым без проверки его прежнего состояния - вызов идемпотентен для уже занятых
-    /// фреймов. Отказывает [`ReserveFrameError::OutOfTargetBoundary`], если диапазон не
-    /// умещается целиком в одном управляемом регионе.
+    /// Резервирует диапазон `range`. Помечает каждый фрейм диапазона занятым без проверки
+    /// его прежнего состояния - вызов идемпотентен для уже занятых фреймов. Отказывает
+    /// [`ReserveFrameError::OutOfTargetBoundary`], если диапазон не умещается целиком в одном
+    /// управляемом регионе.
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError>;
 
     /// Выделяет свободный фрейм из любого управляемого региона.
@@ -143,25 +137,16 @@ impl<L: LockCell<FrameBitmap>> PhysicalFrameAllocator<L> {
         })
     }
 
-    fn find_containing_region(&self, from_inclusive: Frame, to_exclusive: Frame) -> Option<&L> {
-        // Преобразуем эксклюзивную границу в инклюзивную
-        let to_inclusive = if to_exclusive.number() > from_inclusive.number() {
-            to_exclusive.sub(1)
-        } else {
-            from_inclusive
-        };
+    fn find_containing_region(&self, range: &MemoryRange<PageAlignedAddress>) -> Option<&L> {
+        self.regions
+            .iter()
+            .find(|region| region.with_lock(|bitmap| bitmap.range().contains_range(range)))
+    }
 
-        for region in &self.regions {
-            let region_range = region.with_lock(|region| region.range());
-
-            if region_range.contains(from_inclusive.page_address())
-                && region_range.contains(to_inclusive.page_address())
-            {
-                return Some(region);
-            }
-        }
-
-        None
+    fn find_frame_region(&self, frame: Frame) -> Option<&L> {
+        self.regions
+            .iter()
+            .find(|region| region.with_lock(|bitmap| bitmap.is_in_range(frame)))
     }
 
     fn try_alloc_in(bitmap: &mut FrameBitmap, current: Frame) -> Option<Frame> {
@@ -208,7 +193,7 @@ impl<L: LockCell<FrameBitmap>> FrameCount for PhysicalFrameAllocator<L> {
     fn managed_frames(&self) -> usize {
         self.regions
             .iter()
-            .map(|region| region.with_lock(|bitmap| bitmap.range().frame_count()))
+            .map(|region| region.with_lock(|bitmap| bitmap.range().page_count()))
             .sum()
     }
 
@@ -223,21 +208,15 @@ impl<L: LockCell<FrameBitmap>> FrameCount for PhysicalFrameAllocator<L> {
 impl<L: LockCell<FrameBitmap>> FrameAllocator for PhysicalFrameAllocator<L> {
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError> {
-        let target_region = self.find_containing_region(from_inclusive, to_exclusive);
+        let region = self
+            .find_containing_region(&range)
+            .ok_or(ReserveFrameError::OutOfTargetBoundary { range })?;
 
-        if let Some(region) = target_region {
-            region.with_lock(|bitmap| bitmap.set_range_unchecked(from_inclusive, to_exclusive));
+        region.with_lock(|bitmap| bitmap.set_range_unchecked(&range));
 
-            Ok(from_inclusive)
-        } else {
-            Err(ReserveFrameError::OutOfTargetBoundary {
-                from_inclusive,
-                to_exclusive,
-            })
-        }
+        Ok(Frame::from(range.start()))
     }
 
     fn allocate_frame(&self) -> Option<Frame> {
@@ -274,8 +253,7 @@ impl<L: LockCell<FrameBitmap>> FrameAllocator for PhysicalFrameAllocator<L> {
     }
 
     fn deallocate_frame(&self, frame: Frame) -> Result<(), FrameError> {
-        // Передача эксклюзивной границы frame.add(1) для одного фрейма
-        let target_region = self.find_containing_region(frame, frame.add(1));
+        let target_region = self.find_frame_region(frame);
 
         if let Some(region) = target_region {
             let was_allocated = region.with_lock(|bitmap| bitmap.clear(frame));
@@ -291,7 +269,7 @@ impl<L: LockCell<FrameBitmap>> FrameAllocator for PhysicalFrameAllocator<L> {
     }
 
     fn is_allocated(&self, frame: Frame) -> bool {
-        let region = self.find_containing_region(frame, frame);
+        let region = self.find_frame_region(frame);
 
         if let Some(region) = region {
             region.with_lock(|bitmap| bitmap.is_allocated(frame))

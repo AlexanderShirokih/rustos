@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 elf = { workspace = true }
+io = { workspace = true }
+syscall = { workspace = true }
 
 [lints]
 workspace = true

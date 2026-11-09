@@ -3,14 +3,21 @@
 //! Стартующий CPU входит с выключенными MMU и кэшами. Эту память он читает мимо кэша и по
 //! физическому адресу. Boot CPU публикует записи, вытесняя их до точки когерентности.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use hal_common::smp::OnlineCpus;
+use io::MemoryRange;
+use memory::virtual_address::VirtualAddress;
 use scheduler::MAX_CPUS;
 
 use crate::memory::regs::{common::EL1, dcache::DataCache};
 
 pub(super) const SECONDARY_STACK_SIZE: usize = 16 * 1024;
+
+const HANDOFF_BYTES: NonZeroUsize = NonZeroUsize::new(size_of::<Handoff>()).unwrap();
 
 #[repr(C, align(128))]
 pub(super) struct SecondaryStack([u8; SECONDARY_STACK_SIZE]);
@@ -77,6 +84,8 @@ pub(super) fn roots() -> TranslationRoots {
 }
 
 fn flush() {
-    let start = core::ptr::from_ref(&HANDOFF) as usize;
-    DataCache::<EL1>::clean_range_to_coherency(start, start + size_of::<Handoff>());
+    let start = VirtualAddress::new(core::ptr::from_ref(&HANDOFF) as usize);
+    if let Some(bytes) = MemoryRange::new(start, HANDOFF_BYTES) {
+        DataCache::<EL1>::clean_range_to_coherency(&bytes);
+    }
 }

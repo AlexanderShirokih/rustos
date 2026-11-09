@@ -20,6 +20,5 @@ pub mod device_memory;
 pub mod fdt_adapter;
 pub mod gic_interrupt;
 pub mod ipi_affinity;
-pub mod tree_ext;
 pub use commons::*;
 pub use fdt_adapter::adapt_to_fdt_tree;

@@ -3,48 +3,23 @@
 use alloc::{boxed::Box, string::String};
 use core::fmt::{Display, Formatter};
 
-use io::mmio::{Reg, VolatileInt};
+use io::{
+    MemoryRange,
+    mmio::{Reg, VolatileInt},
+};
 use memory::{
     mem_flags::{Owners, UncachedPermission},
+    physical_address::PhysicalAddress,
     virtual_address::PageAlignedVirtualAddress,
 };
 
-// Адрес MMIO-региона.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct MmioAddress {
-    address: usize,
-    size: usize,
-}
+pub type CleanupCallback = dyn FnOnce(MemoryRange<PageAlignedVirtualAddress>);
 
-impl MmioAddress {
-    pub const fn new(address: usize, size: usize) -> Option<Self> {
-        if address == 0usize {
-            None
-        } else {
-            Some(MmioAddress { address, size })
-        }
-    }
-
-    pub const fn base(&self) -> usize {
-        self.address
-    }
-
-    pub const fn size(&self) -> usize {
-        self.size
-    }
-}
-
-impl Display for MmioAddress {
-    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        write!(f, "0x{:x}(size 0x{:x})", self.address, self.size)
-    }
-}
-
-pub type CleanupCallback = dyn FnOnce(PageAlignedVirtualAddress, usize);
-
+/// Отображение MMIO-окна `device` на страницы `mapping`. База окна совпадает с началом
+/// `mapping`.
 pub struct MmioBound {
-    mmio_address: MmioAddress,
-    virtual_address: PageAlignedVirtualAddress,
+    device: MemoryRange<PhysicalAddress>,
+    mapping: MemoryRange<PageAlignedVirtualAddress>,
     cleanup: Option<Box<CleanupCallback>>,
 }
 
@@ -55,26 +30,26 @@ unsafe impl Sync for MmioBound {}
 
 impl MmioBound {
     pub fn new(
-        mmio_address: MmioAddress,
-        virtual_address: PageAlignedVirtualAddress,
+        device: MemoryRange<PhysicalAddress>,
+        mapping: MemoryRange<PageAlignedVirtualAddress>,
         cleanup: Box<CleanupCallback>,
     ) -> Self {
         Self {
-            mmio_address,
-            virtual_address,
+            device,
+            mapping,
             cleanup: Some(cleanup),
         }
     }
 
-    pub fn base(&self) -> MmioAddress {
-        self.mmio_address
+    pub fn base(&self) -> MemoryRange<PhysicalAddress> {
+        self.device
     }
 
     /// `true`, если `len` байт от смещения `offset` лежат внутри области.
     pub fn contains(&self, offset: usize, len: usize) -> bool {
         offset
             .checked_add(len)
-            .is_some_and(|end| end <= self.mmio_address.size())
+            .is_some_and(|end| end <= self.device.size().get())
     }
 
     fn in_bounds<T>(&self, offset: usize) -> bool {
@@ -92,8 +67,8 @@ impl MmioBound {
             return;
         }
 
-        let ptr: *mut T = self.virtual_address.as_ptr::<T>().wrapping_byte_add(offset);
-        // SAFETY: `MmioBound` владеет замапленным `[virtual_address; mmio_address.size]`-регионом
+        let ptr: *mut T = self.mapping.start().as_ptr::<T>().wrapping_byte_add(offset);
+        // SAFETY: `MmioBound` владеет замапленным `[mapping.start; device.size]`-регионом
         // (инвариант `MmioService::map_mmio`); проверка выше оставила
         // `offset + size_of::<T>()` внутри региона и выровненным,
         // `write_volatile` корректен для MMIO.
@@ -110,7 +85,7 @@ impl MmioBound {
             return T::default();
         }
 
-        let ptr: *const T = self.virtual_address.as_ptr::<T>().wrapping_byte_add(offset);
+        let ptr: *const T = self.mapping.start().as_ptr::<T>().wrapping_byte_add(offset);
         // SAFETY: см. `write` - регион замаплен и принадлежит этому `MmioBound`,
         // проверка выше оставила регистр внутри региона, `read_volatile` корректен для MMIO.
         unsafe { ptr.read_volatile() }
@@ -124,7 +99,7 @@ impl MmioBound {
 impl Drop for MmioBound {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            cleanup(self.virtual_address, self.mmio_address.size);
+            cleanup(self.mapping);
         }
     }
 }
@@ -141,20 +116,27 @@ impl Display for MmioMapError {
 pub trait MmioService: Send + Sync {
     fn map_mmio(
         &self,
-        address: MmioAddress,
+        address: MemoryRange<PhysicalAddress>,
         permissions: Owners<UncachedPermission>,
     ) -> Result<MmioBound, MmioMapError>;
 }
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
     use super::*;
 
     fn bound(size: usize) -> MmioBound {
+        let size = NonZeroUsize::new(size).expect("non-zero size");
         MmioBound::new(
-            MmioAddress::new(0x1000, size).expect("non-zero base"),
-            PageAlignedVirtualAddress::from_usize(0x4000).expect("aligned"),
-            Box::new(|_, _| {}),
+            MemoryRange::new(PhysicalAddress::new(0x1000), size).expect("representable end"),
+            MemoryRange::new(
+                PageAlignedVirtualAddress::from_usize(0x4000).expect("aligned"),
+                memory::PAGE_SIZE,
+            )
+            .expect("representable end"),
+            Box::new(|_| {}),
         )
     }
 

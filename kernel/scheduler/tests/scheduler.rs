@@ -10,9 +10,7 @@ use std::{
 };
 
 use memory::{
-    AccessMask, MemFlags, MemoryRegion,
-    testing::PageMapperFactory,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
+    AccessMask, MemFlags, MemoryRegion, testing::PageMapperFactory, virtual_address::VirtualAddress,
 };
 use scheduler::{
     CpuBootstrapError, CpuEntry, CpuId, DEFAULT_QUANTUM_NS, Priority, Scheduler, SchedulerConfig,
@@ -22,7 +20,7 @@ use scheduler::{
 use crate::common::{
     CountingFrameAllocator, MockContext, MockTimer, MockTimerSource, preemption_enabled,
     reset_switches, set_current_cpu, switch_count, take_address_space_switches, take_reschedules,
-    with_simulated_irq,
+    va_range, with_simulated_irq,
 };
 
 type TestScheduler = Scheduler<MockContext, MockTimerSource, Uninit>;
@@ -587,8 +585,7 @@ fn mark_process_loaded(
     let install = capability::UserImageInstall {
         segments: Vec::new(),
         entry: VirtualAddress::new(0x4000_0000),
-        user_vm_base: PageAlignedVirtualAddress::from_usize(0x4000_0000).expect("aligned"),
-        user_vm_size: 0x100_0000,
+        user_vm: va_range(0x4000_0000, 0x100_0000),
     };
     handle
         .load_user_image_into(process, &install)
@@ -1420,8 +1417,7 @@ fn load_user_image_into_rejects_double_load() {
     let install = capability::UserImageInstall {
         segments: Vec::new(),
         entry: VirtualAddress::new(0x4000_0000),
-        user_vm_base: PageAlignedVirtualAddress::from_usize(0x4000_0000).expect("aligned"),
-        user_vm_size: 0x100_0000,
+        user_vm: va_range(0x4000_0000, 0x100_0000),
     };
     match handle.load_user_image_into(&process, &install) {
         Err(LoadImageError::WrongState) => {}
@@ -1797,14 +1793,12 @@ fn load_user_image_into_keeps_segment_frames_alive_after_caller_drops_arc() {
 
     let install = capability::UserImageInstall {
         segments: vec![capability::UserSegmentInstall {
-            va_base: PageAlignedVirtualAddress::from_usize(0x4000_0000).unwrap(),
-            mapped_size: 2 * memory::PAGE_SIZE.get(),
+            range: va_range(0x4000_0000, 2 * memory::PAGE_SIZE.get()),
             region: region.clone(),
             flags: MemFlags::user_rw(),
         }],
         entry: VirtualAddress::new(0x4000_0000),
-        user_vm_base: PageAlignedVirtualAddress::from_usize(0x6000_0000).unwrap(),
-        user_vm_size: 0x100_0000,
+        user_vm: va_range(0x6000_0000, 0x100_0000),
     };
     handle
         .load_user_image_into(&process, &install)

@@ -98,6 +98,7 @@ dependencies = [
 name = "bootstrap-abi"
 version = "0.1.0"
 dependencies = [
+ "io",
  "ipc",
  "log-abi",
  "syscall",
@@ -359,6 +360,7 @@ version = "0.1.0"
 name = "ipc"
 version = "0.1.0"
 dependencies = [
+ "io",
  "syscall",
 ]
 
@@ -788,6 +790,9 @@ dependencies = [
 [[package]]
 name = "syscall"
 version = "0.1.0"
+dependencies = [
+ "io",
+]
 
 [[package]]
 name = "tempfile"
@@ -908,6 +913,7 @@ version = "0.1.0"
 dependencies = [
  "component-abi",
  "elf",
+ "io",
  "syscall",
 ]
 

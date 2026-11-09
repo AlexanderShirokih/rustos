@@ -85,8 +85,8 @@ impl Gicv3Controller {
         Self::set_irq_mask();
 
         debug!("Enabling GICv3");
-        debug!("  GICD @ {}", self.distributor.base());
-        debug!("  GICR @ {}", self.redistributor.base());
+        debug!("  GICD @ {:?}", self.distributor.base());
+        debug!("  GICR @ {:?}", self.redistributor.base());
 
         Self::enable_sre();
         self.init_distributor();

@@ -8,12 +8,14 @@ publish.workspace = true
 [features]
 rustc-dep-of-std = [
     "dep:core",
+    "io/rustc-dep-of-std",
     "ipc/rustc-dep-of-std",
     "log-abi/rustc-dep-of-std",
     "syscall/rustc-dep-of-std",
 ]
 
 [dependencies]
+io = { workspace = true }
 ipc = { workspace = true }
 log-abi = { workspace = true }
 syscall = { workspace = true }

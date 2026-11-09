@@ -3,7 +3,9 @@
 use alloc::{boxed::Box, vec};
 use core::num::NonZeroUsize;
 
-use crate::{frame::Frame, memory_range::MemoryRange, physical_address::PageAlignedAddress};
+use io::MemoryRange;
+
+use crate::{PAGE_SIZE, frame::Frame, physical_address::PageAlignedAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EntryPos {
@@ -41,14 +43,14 @@ impl FrameBitmap {
 
         FrameBitmap {
             bitmap,
-            free: target_region.frame_count(),
+            free: target_region.page_count(),
             base_frame: Frame::from(target_region.start()),
             target_region,
         }
     }
 
     fn calc_entry_count(region: &MemoryRange<PageAlignedAddress>) -> usize {
-        region.frame_count().div_ceil(Self::BITS_PER_ENTRY)
+        region.page_count().div_ceil(Self::BITS_PER_ENTRY)
     }
 
     pub fn remaining(&self) -> usize {
@@ -68,27 +70,19 @@ impl FrameBitmap {
         self.bitmap.get(offset).copied().unwrap_or(u64::MAX)
     }
 
-    pub const fn start(&self) -> PageAlignedAddress {
+    pub fn start(&self) -> PageAlignedAddress {
         self.target_region.start()
     }
 
-    pub const fn range(&self) -> MemoryRange<PageAlignedAddress> {
+    pub fn range(&self) -> MemoryRange<PageAlignedAddress> {
         self.target_region
     }
 
-    /// Помечает `[from_inclusive, to_exclusive)` занятыми. Подсчёт свободных фреймов
-    /// идемпотентен для уже занятых фреймов диапазона. Вырожденный диапазон
-    /// (`from_inclusive >= to_exclusive`) не меняет состояние.
-    pub fn set_range_unchecked(&mut self, from_inclusive: Frame, to_exclusive: Frame) {
-        let from = from_inclusive.number();
-        let to = to_exclusive.number();
-
-        if from >= to {
-            return;
-        }
-
-        let start = self.entry_pos(from_inclusive);
-        let end = self.entry_pos(to_exclusive);
+    /// Помечает фреймы `range` занятыми. Подсчёт свободных фреймов идемпотентен для уже
+    /// занятых фреймов диапазона.
+    pub fn set_range_unchecked(&mut self, range: &MemoryRange<PageAlignedAddress>) {
+        let start = self.entry_pos(Frame::from(range.start()));
+        let end = self.entry_pos(Frame::from(range.end()));
 
         let mut allocated_count = 0usize;
 
@@ -267,17 +261,23 @@ impl FrameBitmap {
     /// первый фрейм. Участок не выходит за конец региона. Возвращает `None`, если регион
     /// не содержит свободного участка такой длины.
     pub fn alloc_contiguous(&mut self, count: NonZeroUsize) -> Option<Frame> {
+        let first = self.base_frame.add(self.find_free_run(count)?);
+        let run = MemoryRange::new(first.page_address(), count.checked_mul(PAGE_SIZE)?)?;
+        self.set_range_unchecked(&run);
+
+        Some(first)
+    }
+
+    fn find_free_run(&self, count: NonZeroUsize) -> Option<usize> {
         let mut run_start = 0;
-        for index in 0..self.target_region.frame_count() {
-            let frame = self.base_frame.add(index);
-            if self.is_allocated(frame) {
+        for index in 0..self.target_region.page_count() {
+            if self.is_allocated(self.base_frame.add(index)) {
                 run_start = index + 1;
             } else if index + 1 - run_start == count.get() {
-                let first = self.base_frame.add(run_start);
-                self.set_range_unchecked(first, frame.add(1));
-                return Some(first);
+                return Some(run_start);
             }
         }
+
         None
     }
 

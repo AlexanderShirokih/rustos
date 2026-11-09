@@ -13,10 +13,12 @@ use std::{
     vec,
 };
 
+use io::MemoryRange;
 use memory::{
     AccessMask, MemoryRegion,
     frame::Frame,
     frame_allocator::{FrameAllocator, FrameError, ReserveFrameError},
+    physical_address::PageAlignedAddress,
     testing::PageMapperFactory,
 };
 use scheduler::{AddressSpace, Process, ProcessId, ProcessName};
@@ -45,10 +47,9 @@ impl WitnessAllocator {
 impl FrameAllocator for WitnessAllocator {
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        _to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError> {
-        Ok(from_inclusive)
+        Ok(Frame::from(range.start()))
     }
 
     fn allocate_frame(&self) -> Option<Frame> {

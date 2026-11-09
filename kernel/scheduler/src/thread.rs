@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 
 use capability::{CancelTarget, ThreadObject};
+use io::MemoryRange;
 use memory::virtual_address::PageAlignedVirtualAddress;
 use syscall::UserExceptionHandler;
 
@@ -47,7 +48,7 @@ pub struct Thread<A: ArchContext> {
     stack: ThreadStack,
     name: &'static str,
     target: Arc<ThreadObject>,
-    ipc_buffer: Option<PageAlignedVirtualAddress>,
+    ipc_buffer: Option<MemoryRange<PageAlignedVirtualAddress>>,
     blocked_cancel: Option<Arc<dyn CancelTarget>>,
     requests: ThreadRequests,
     deferred_cleanup: usize,
@@ -145,18 +146,18 @@ impl<A: ArchContext> Thread<A> {
 
     /// User-VA per-thread IPC-буфера. `None`, пока [`Self::set_ipc_buffer`]
     /// не вызван. Kernel-потокам буфер не назначают вовсе.
-    pub fn ipc_buffer_va(&self) -> Option<PageAlignedVirtualAddress> {
+    pub fn ipc_buffer(&self) -> Option<MemoryRange<PageAlignedVirtualAddress>> {
         self.ipc_buffer
     }
 
-    /// Прикрепляет адрес IPC-буфера к потоку. Вызывается один раз при создании user-потока.
-    pub fn set_ipc_buffer(&mut self, user_va: PageAlignedVirtualAddress) {
-        self.arch.set_ipc_buffer(Some(user_va.as_virtual()));
-        self.ipc_buffer = Some(user_va);
+    /// Прикрепляет IPC-буфер к потоку. Вызывается один раз при создании user-потока.
+    pub fn set_ipc_buffer(&mut self, buffer: MemoryRange<PageAlignedVirtualAddress>) {
+        self.arch.set_ipc_buffer(Some(buffer.start().as_virtual()));
+        self.ipc_buffer = Some(buffer);
     }
 
-    /// Снимает адрес IPC-буфера с потока при терминации.
-    pub fn take_ipc_buffer(&mut self) -> Option<PageAlignedVirtualAddress> {
+    /// Снимает IPC-буфер с потока при терминации.
+    pub fn take_ipc_buffer(&mut self) -> Option<MemoryRange<PageAlignedVirtualAddress>> {
         self.arch.set_ipc_buffer(None);
         self.ipc_buffer.take()
     }

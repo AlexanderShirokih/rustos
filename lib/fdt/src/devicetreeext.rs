@@ -1,6 +1,10 @@
-use core::{cmp::min, num::NonZeroUsize, str::Split};
+use core::{
+    cmp::min,
+    num::{NonZeroU64, NonZeroUsize},
+    str::Split,
+};
 
-use io::Vec;
+use io::{MemoryRange, Vec};
 
 use crate::devicetree::{DeviceTree, Node, NodeIter, Property};
 
@@ -8,23 +12,6 @@ const RANGES_FIELD_MAX_CELLS: usize = 2;
 
 /// Предельная длина пути от корня до узла в узлах, считая корень и сам узел.
 pub const BUS_PATH_MAX_NODES: usize = 16;
-
-/// Содержит пару адрес (сдвиг) и размер
-#[derive(Debug, Copy, Clone)]
-pub struct AddressSpace {
-    pub offset: usize,
-    pub size: usize,
-}
-
-impl AddressSpace {
-    pub fn start(&self) -> usize {
-        self.offset
-    }
-
-    pub fn end(&self) -> usize {
-        self.offset + self.size
-    }
-}
 
 /// Кратность регистров устройства в 32-битных словах
 #[derive(Debug, Copy, Clone)]
@@ -99,8 +86,8 @@ impl<'a> NodeExt<'a> for Node<'a> {
 
     fn first_reg_base(&self, bus: &Node<'_>) -> Option<u64> {
         let cells = bus.cells_size().unwrap_or_default();
-        let windows = self.prop("reg")?.try_as_reg_list::<1>(cells)?;
-        windows.get(0).map(|window| window.offset as u64)
+        let window = self.prop("reg")?.try_as_reg(cells, 0)?;
+        Some(MemoryRange::<u64>::from(window).start())
     }
 
     fn interrupt_cells(&self) -> Option<usize> {
@@ -139,7 +126,7 @@ pub struct DeviceWindows<'a, F> {
 /// Окно устройства, которое выдаёт [`device_windows`].
 #[derive(Debug, Copy, Clone)]
 pub struct DeviceWindow {
-    pub window: AddressSpace,
+    pub window: MemoryRange<usize>,
     /// Предикат `excluded` из [`device_windows`] вернул `true` для узла окна либо его предка.
     pub excluded: bool,
 }
@@ -292,18 +279,18 @@ pub fn available_path<'a>(dt: &'a DeviceTree<'a>, path: &str) -> Option<NodePath
 /// Статический reg-диапазон дочернего узла `/reserved-memory`.
 #[derive(Debug, Copy, Clone)]
 pub struct ReservedRange {
-    pub range: AddressSpace,
+    pub range: MemoryRange<usize>,
     /// Узел содержит свойство `no-map`: ОС не отображает диапазон.
     pub no_map: bool,
 }
 
-/// Непустые reg-диапазоны узлов `memory` корня дерева, то есть RAM, которую описывает дерево.
+/// Reg-диапазоны узлов `memory` корня дерева, то есть RAM, которую описывает дерево.
 ///
 /// Узел относится к RAM по `device_type = "memory"`, а без `device_type` - по имени,
 /// начинающемуся с `memory`.
 pub fn find_ram_regions<'a>(
     dt: &'a DeviceTree<'a>,
-) -> Option<impl Iterator<Item = AddressSpace> + 'a> {
+) -> Option<impl Iterator<Item = MemoryRange<usize>> + 'a> {
     let root = dt.root()?;
     let cells_size = root.cells_size().unwrap_or_default();
 
@@ -321,8 +308,7 @@ pub fn find_ram_regions<'a>(
                 prop.try_as_reg_list::<8>(cells_size)
                     .unwrap_or_default()
                     .into_iter()
-            })
-            .filter(|offset_size| offset_size.size > 0),
+            }),
     )
 }
 
@@ -345,8 +331,7 @@ pub fn reserved_memory_ranges<'a>(
                         .map(move |range| ReservedRange { range, no_map }),
                 )
             })
-            .flatten()
-            .filter(|reserved| reserved.range.size > 0),
+            .flatten(),
     )
 }
 
@@ -354,27 +339,23 @@ pub fn reserved_memory_ranges<'a>(
 ///
 /// Окно, которое не пересекает RAM из [`find_ram_regions`], допустимо. Окно, пересекающее
 /// RAM, допустимо, только если целиком лежит в одном диапазоне `/reserved-memory` с
-/// `no-map`. Окно, конец которого выходит за разрядность `usize`, недопустимо.
-pub fn is_window_admissible(dt: &DeviceTree<'_>, window: AddressSpace) -> bool {
-    let Some(end) = window.offset.checked_add(window.size) else {
-        return false;
-    };
-
+/// `no-map`.
+pub fn is_window_admissible(dt: &DeviceTree<'_>, window: MemoryRange<usize>) -> bool {
     let overlaps_ram = find_ram_regions(dt)
         .into_iter()
         .flatten()
-        .any(|ram| ram.start() < end && window.offset < ram.end());
+        .any(|ram| ram.overlaps(&window));
 
     !overlaps_ram
         || reserved_memory_ranges(dt)
             .into_iter()
             .flatten()
             .filter(|reserved| reserved.no_map)
-            .any(|reserved| reserved.range.start() <= window.offset && end <= reserved.range.end())
+            .any(|reserved| reserved.range.contains_range(&window))
 }
 
 impl<'a, F> DeviceWindows<'a, F> {
-    fn next_window(&mut self, device: &Node<'a>) -> Option<AddressSpace> {
+    fn next_window(&mut self, device: &Node<'a>) -> Option<MemoryRange<usize>> {
         let path = self.path.get(..self.depth)?;
         if !gives_windows(path, device) {
             return None;
@@ -387,9 +368,7 @@ impl<'a, F> DeviceWindows<'a, F> {
             let window = reg_entry(&reg, cells, self.reg_index);
             self.reg_index += 1;
 
-            let translated = window
-                .filter(|window| window.size > 0)
-                .and_then(|window| translate_window(path, window));
+            let translated = window.and_then(|window| translate_window(path, window));
             if translated.is_some() {
                 return translated;
             }
@@ -458,14 +437,15 @@ where
 }
 
 pub trait PropExt<'a> {
-    /// Извлекает список регистров (адрес + размер) из свойства `reg`.
+    /// Извлекает окна первых `N` записей свойства `reg`. Запись нулевого размера окна не даёт.
     fn try_as_reg_list<const N: usize>(
         &self,
         cells_size: CellsSize,
-    ) -> Option<Vec<AddressSpace, N>>;
+    ) -> Option<Vec<MemoryRange<usize>, N>>;
 
-    /// Извлекает окно `index` из свойства `reg`. Индекс за концом списка даёт `None`.
-    fn try_as_reg(&self, cells_size: CellsSize, index: usize) -> Option<AddressSpace>;
+    /// Извлекает окно записи `index` из свойства `reg`. Индекс за концом списка и запись
+    /// нулевого размера дают `None`.
+    fn try_as_reg(&self, cells_size: CellsSize, index: usize) -> Option<MemoryRange<usize>>;
 
     /// Возвращает строки значения (например, `compatible`). Значение без завершающего нуля и не
     /// в UTF-8 даёт `None`.
@@ -489,22 +469,21 @@ impl<'a> PropExt<'a> for Property<'a> {
     fn try_as_reg_list<const N: usize>(
         &self,
         cells_size: CellsSize,
-    ) -> Option<Vec<AddressSpace, N>> {
+    ) -> Option<Vec<MemoryRange<usize>, N>> {
         let count = reg_entry_count(self, cells_size);
         if count == 0 {
             return None;
         }
 
         let mut result = Vec::new();
-
-        for index in 0..min(N, count) {
-            result.push(reg_entry(self, cells_size, index)?);
+        for window in (0..min(N, count)).filter_map(|index| reg_entry(self, cells_size, index)) {
+            result.push(window);
         }
 
         Some(result)
     }
 
-    fn try_as_reg(&self, cells_size: CellsSize, index: usize) -> Option<AddressSpace> {
+    fn try_as_reg(&self, cells_size: CellsSize, index: usize) -> Option<MemoryRange<usize>> {
         if index >= reg_entry_count(self, cells_size) {
             return None;
         }
@@ -587,7 +566,10 @@ where
 /// Возвращает `None`, если на пути есть шина без `ranges`, если окно не укладывается ни в
 /// одну запись, если адрес либо размер записи занимает больше двух ячеек и если конец окна
 /// выходит за разрядность `usize`.
-pub fn translate_window(path: &[Node<'_>], window: AddressSpace) -> Option<AddressSpace> {
+pub fn translate_window(
+    path: &[Node<'_>],
+    window: MemoryRange<usize>,
+) -> Option<MemoryRange<usize>> {
     path.windows(2)
         .rev()
         .try_fold(window, |window, pair| match pair {
@@ -599,8 +581,8 @@ pub fn translate_window(path: &[Node<'_>], window: AddressSpace) -> Option<Addre
 fn translate_through(
     bus: &Node<'_>,
     parent: &Node<'_>,
-    window: AddressSpace,
-) -> Option<AddressSpace> {
+    window: MemoryRange<usize>,
+) -> Option<MemoryRange<usize>> {
     let ranges = bus.prop("ranges")?;
 
     if ranges.value().is_empty() {
@@ -619,44 +601,38 @@ fn translate_through(
 
     let stride = child.stride() + parent_address_cells;
     let entries = (ranges.value().len() / size_of::<u32>()).checked_div(stride)?;
+    let window = MemoryRange::<u64>::from(window);
 
     (0..entries).find_map(|entry| {
-        let at = entry * stride;
-        let child_base = ranges.try_read_cell(child.address_cells, at)?;
-        let parent_base = ranges.try_read_cell(parent_address_cells, at + child.address_cells)?;
-        let size = ranges.try_read_cell(
-            child.size_cells,
-            at + child.address_cells + parent_address_cells,
-        )?;
-
-        let window_size = u64::try_from(window.size).ok()?;
-        let end = u64::try_from(window.offset)
-            .ok()?
-            .checked_sub(child_base)?
-            .checked_add(window_size)
-            .filter(|end| *end <= size)?;
-        let base = parent_base.checked_add(end)? - window_size;
-
-        Some(AddressSpace {
-            offset: usize::try_from(base).ok()?,
-            size: window.size,
-        })
+        translate_by_entry(
+            &ranges,
+            entry * stride,
+            child,
+            parent_address_cells,
+            &window,
+        )
     })
 }
 
-/// Расширяет окно `window` до целых страниц `page_size`: базу выравнивает вниз, конец
-/// округляет вверх. Возвращает `None`, если округлённый конец выходит за разрядность `usize`.
-pub fn page_span(window: AddressSpace, page_size: NonZeroUsize) -> Option<AddressSpace> {
-    let start = window.offset - window.offset % page_size;
-    let end = window
-        .offset
-        .checked_add(window.size)?
-        .checked_next_multiple_of(page_size.get())?;
+fn translate_by_entry(
+    ranges: &Property<'_>,
+    at: usize,
+    child: CellsSize,
+    parent_address_cells: usize,
+    window: &MemoryRange<u64>,
+) -> Option<MemoryRange<usize>> {
+    let child_base = ranges.try_read_cell(child.address_cells, at)?;
+    let parent_base = ranges.try_read_cell(parent_address_cells, at + child.address_cells)?;
+    let size = ranges.try_read_cell(
+        child.size_cells,
+        at + child.address_cells + parent_address_cells,
+    )?;
 
-    Some(AddressSpace {
-        offset: start,
-        size: end - start,
-    })
+    MemoryRange::new(child_base, NonZeroU64::new(size)?)
+        .filter(|entry| entry.contains_range(window))?;
+    let base = parent_base.checked_add(window.start() - child_base)?;
+
+    MemoryRange::new(usize::try_from(base).ok()?, window.size().try_into().ok()?)
 }
 
 fn reg_entry_count(reg: &Property<'_>, cells: CellsSize) -> usize {
@@ -665,13 +641,12 @@ fn reg_entry_count(reg: &Property<'_>, cells: CellsSize) -> usize {
         .unwrap_or(0)
 }
 
-fn reg_entry(reg: &Property<'_>, cells: CellsSize, index: usize) -> Option<AddressSpace> {
+fn reg_entry(reg: &Property<'_>, cells: CellsSize, index: usize) -> Option<MemoryRange<usize>> {
     let at = index.checked_mul(cells.stride())?;
     let address = reg.try_read_cell(cells.address_cells, at)?;
     let size = reg.try_read_cell(cells.size_cells, at + cells.address_cells)?;
 
-    Some(AddressSpace {
-        offset: usize::try_from(address).ok()?,
-        size: usize::try_from(size).ok()?,
-    })
+    let size = usize::try_from(size).ok().and_then(NonZeroUsize::new)?;
+
+    MemoryRange::new(usize::try_from(address).ok()?, size)
 }

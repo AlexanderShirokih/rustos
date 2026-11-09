@@ -188,8 +188,12 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
-    use io::writer::Writer;
-    use memory::mem_flags::{Owners, UncachedPermission};
+    use io::{MemoryRange, writer::Writer};
+    use memory::{
+        mem_flags::{Owners, UncachedPermission},
+        physical_address::PhysicalAddress,
+        virtual_address::PageAlignedVirtualAddress,
+    };
 
     use super::*;
     use crate::services::{
@@ -197,7 +201,7 @@ mod tests {
             CpuInterfaceError, InterruptsService, IrqBinding, IrqBound, IrqLineSpan, IrqNumber,
             IrqRegistrationError,
         },
-        mmio::{MmioAddress, MmioBound, MmioMapError},
+        mmio::{MmioBound, MmioMapError},
         timer::TickHandler,
     };
 
@@ -206,15 +210,16 @@ mod tests {
     impl MmioService for TestMmioService {
         fn map_mmio(
             &self,
-            _address: MmioAddress,
+            address: MemoryRange<PhysicalAddress>,
             _permissions: Owners<UncachedPermission>,
         ) -> Result<MmioBound, MmioMapError> {
-            let cleanup = Box::new(|_, _| {});
-            Ok(MmioBound::new(
-                MmioAddress::new(0x1000, 0x1000).unwrap(),
-                memory::virtual_address::PageAlignedVirtualAddress::from_usize(0x1000).unwrap(),
-                cleanup,
-            ))
+            let cleanup = Box::new(|_| {});
+            let mapping = MemoryRange::new(
+                PageAlignedVirtualAddress::from_usize(0x1000).unwrap(),
+                memory::PAGE_SIZE,
+            )
+            .unwrap();
+            Ok(MmioBound::new(address, mapping, cleanup))
         }
     }
 

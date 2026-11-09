@@ -23,6 +23,7 @@ use hal_aarch64_paging::{
     mapper::PageMapper,
     page_table::PageTable,
 };
+use io::MemoryRange;
 use kbase::MutexCell;
 use kernelspace::syscall_bridge;
 use memory::{
@@ -66,13 +67,9 @@ const PAGE_SIZE: usize = 1usize << L3::SHIFT;
 const L2_BLOCK_SIZE: usize = 1usize << L2::SHIFT;
 const L1_BLOCK_SIZE: usize = 1usize << L1::SHIFT;
 
-const PROBE_BASE: usize = probe_va::UNMAP.base();
-
-const L2_BLOCK_VA: usize = probe_va::UNMAP_L2_BLOCK.base();
-
-const L1_BLOCK_VA: usize = probe_va::UNMAP_L1_BLOCK.base();
-
-const PARTIAL_BLOCK_VA: usize = probe_va::UNMAP_PARTIAL_BLOCK.base();
+fn probe_base() -> usize {
+    probe_va::unmap().start().as_usize()
+}
 
 fn make_user_as() -> Arc<AddressSpace> {
     let factory =
@@ -82,6 +79,12 @@ fn make_user_as() -> Arc<AddressSpace> {
 
 fn va(addr: usize) -> PageAlignedVirtualAddress {
     PageAlignedVirtualAddress::from_usize(addr).expect("aligned VA")
+}
+
+fn range(base: PageAlignedVirtualAddress, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    NonZeroUsize::new(size)
+        .and_then(|size| MemoryRange::new(base, size))
+        .expect("VA range")
 }
 
 fn pa(addr: usize) -> PageAlignedAddress {
@@ -103,24 +106,24 @@ fn user_kind() -> AddressSpaceKind {
 fn mapper_unmap_roundtrip() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE);
+    let base = va(probe_base());
     let pages = 4;
 
     mapper
-        .map(base, pages, &[], MemFlags::user_rw())
+        .map(range(base, pages * PAGE_SIZE), &[], MemFlags::user_rw())
         .expect("initial map must succeed");
 
     for i in 0..pages {
-        let p = va(PROBE_BASE + i * PAGE_SIZE);
+        let p = va(probe_base() + i * PAGE_SIZE);
         test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(p).is_some());
     }
 
     mapper
-        .unmap(base, pages * PAGE_SIZE)
+        .unmap(range(base, pages * PAGE_SIZE))
         .expect("unmap must succeed");
 
     for i in 0..pages {
-        let p = va(PROBE_BASE + i * PAGE_SIZE);
+        let p = va(probe_base() + i * PAGE_SIZE);
         test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(p).is_none());
     }
 }
@@ -129,56 +132,14 @@ fn mapper_unmap_roundtrip() {
 fn mapper_map_rejects_init_longer_than_range() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x50_0000);
+    let base = va(probe_base() + 0x50_0000);
     let pages = 1;
     let init = [0xA5u8; PAGE_SIZE + 1];
 
     let err = mapper
-        .map(base, pages, &init, MemFlags::user_rw())
+        .map(range(base, pages * PAGE_SIZE), &init, MemFlags::user_rw())
         .expect_err("init longer than the range must be rejected");
     test_harness::check!(matches!(err, MemoryMappingError::InitExceedsMapping));
-
-    test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(base).is_none());
-}
-
-#[test_harness::test]
-fn mapper_map_rejects_init_for_empty_range() {
-    let user_as = make_user_as();
-    let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x60_0000);
-
-    let err = mapper
-        .map(base, 0, &[0xA5], MemFlags::user_rw())
-        .expect_err("init for an empty range must be rejected");
-    test_harness::check!(matches!(err, MemoryMappingError::InitExceedsMapping));
-
-    test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(base).is_none());
-}
-
-#[test_harness::test]
-fn mapper_map_rejects_page_count_size_overflow() {
-    let user_as = make_user_as();
-    let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x70_0000);
-
-    let err = mapper
-        .map(base, usize::MAX, &[], MemFlags::user_rw())
-        .expect_err("mapping size overflow must be rejected");
-    test_harness::check!(matches!(err, MemoryMappingError::VirtualMappingError));
-
-    test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(base).is_none());
-}
-
-#[test_harness::test]
-fn mapper_map_rejects_virtual_range_overflow() {
-    let user_as = make_user_as();
-    let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(usize::MAX & !(PAGE_SIZE - 1));
-
-    let err = mapper
-        .map(base, 1, &[], MemFlags::user_rw())
-        .expect_err("virtual range overflow must be rejected");
-    test_harness::check!(matches!(err, MemoryMappingError::VirtualMappingError));
 
     test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(base).is_none());
 }
@@ -187,19 +148,19 @@ fn mapper_map_rejects_virtual_range_overflow() {
 fn mapper_unmap_then_remap() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x10_0000);
+    let base = va(probe_base() + 0x10_0000);
     let pages = 2;
 
     mapper
-        .map(base, pages, &[], MemFlags::user_rw())
+        .map(range(base, pages * PAGE_SIZE), &[], MemFlags::user_rw())
         .expect("initial map");
 
     mapper
-        .unmap(base, pages * PAGE_SIZE)
+        .unmap(range(base, pages * PAGE_SIZE))
         .expect("unmap must succeed");
 
     mapper
-        .map(base, pages, &[], MemFlags::user_ro())
+        .map(range(base, pages * PAGE_SIZE), &[], MemFlags::user_ro())
         .expect("re-map after unmap must succeed");
 
     for i in 0..pages {
@@ -213,7 +174,7 @@ fn mapper_unmap_then_remap() {
     // Очищаем, чтобы Drop AS не упал на остаточном маппинге, когда у него
     // появится sanity-check.
     mapper
-        .unmap(base, pages * PAGE_SIZE)
+        .unmap(range(base, pages * PAGE_SIZE))
         .expect("cleanup unmap");
 }
 
@@ -222,10 +183,10 @@ fn mapper_unmap_then_remap() {
 fn mapper_unmap_unmapped_returns_not_mapped() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x20_0000);
+    let base = va(probe_base() + 0x20_0000);
 
     let err = mapper
-        .unmap(base, PAGE_SIZE)
+        .unmap(range(base, PAGE_SIZE))
         .expect_err("unmap of unmapped VA must fail");
     test_harness::check!(matches!(err, MemoryUnmappingError::NotMapped));
 }
@@ -245,12 +206,18 @@ fn mapper_unmap_after_map_exact_keeps_frame_allocated() {
     let sentinel_pa = sentinel.page_address();
     test_harness::check!(real_fa.is_allocated(sentinel));
 
-    let target_va = va(PROBE_BASE + 0x50_0000);
+    let target_va = va(probe_base() + 0x50_0000);
     mapper
-        .map_exact(target_va, sentinel_pa, PAGE_SIZE, MemFlags::user_rw())
+        .map_exact(
+            range(target_va, PAGE_SIZE),
+            sentinel_pa,
+            MemFlags::user_rw(),
+        )
         .expect("map_exact sentinel");
 
-    mapper.unmap(target_va, PAGE_SIZE).expect("unmap sentinel");
+    mapper
+        .unmap(range(target_va, PAGE_SIZE))
+        .expect("unmap sentinel");
 
     // Главный assert: после unmap sentinel-фрейм всё ещё считается занятым.
     test_harness::check!(real_fa.is_allocated(sentinel));
@@ -285,14 +252,16 @@ fn mapper_unmap_releases_empty_tables() {
     let (mapper, capped, root_frame) = build_capped_mapper();
     let baseline = capped.outstanding();
 
-    let base = va(PROBE_BASE + 0x60_0000);
+    let base = va(probe_base() + 0x60_0000);
     mapper
-        .map(base, 1, &[], MemFlags::user_rw())
+        .map(range(base, PAGE_SIZE), &[], MemFlags::user_rw())
         .expect("initial map");
     // leaf + L1 + L2 + L3 = 4.
     test_harness::check!(capped.outstanding() == baseline + 4);
 
-    mapper.unmap(base, PAGE_SIZE).expect("unmap last page");
+    mapper
+        .unmap(range(base, PAGE_SIZE))
+        .expect("unmap last page");
     test_harness::check!(capped.outstanding() == baseline);
 
     let _ = runtime_frame_allocator().deallocate_frame(root_frame);
@@ -304,13 +273,13 @@ fn mapper_unmap_releases_frames_past_pending_buffer() {
     let (mapper, capped, root_frame) = build_capped_mapper();
     let baseline = capped.outstanding();
 
-    let base = va(PROBE_BASE + 0x70_0000);
+    let base = va(probe_base() + 0x70_0000);
     let pages = UNMAP_PENDING_FRAMES * 2 + 1;
     mapper
-        .map(base, pages, &[], MemFlags::user_rw())
+        .map(range(base, pages * PAGE_SIZE), &[], MemFlags::user_rw())
         .expect("initial map");
     mapper
-        .unmap(base, pages * PAGE_SIZE)
+        .unmap(range(base, pages * PAGE_SIZE))
         .expect("unmap the whole range");
     test_harness::check!(capped.outstanding() == baseline);
 
@@ -322,30 +291,30 @@ fn mapper_unmap_releases_frames_past_pending_buffer() {
 fn mapper_unmap_partial_block_rejected() {
     let (mapper, capped, root_frame) = build_capped_mapper();
 
-    let base = va(PARTIAL_BLOCK_VA);
+    let base = probe_va::unmap_partial_block().start();
     let phys = pa(0x6000_0000);
     mapper
-        .map_exact(base, phys, L2_BLOCK_SIZE, MemFlags::user_rw())
+        .map_exact(range(base, L2_BLOCK_SIZE), phys, MemFlags::user_rw())
         .expect("map_exact 2M block");
     let after_map = capped.outstanding();
 
     // 4К внутри 2М-блока.
     let inside = va(base.as_usize() + PAGE_SIZE);
     let err = mapper
-        .unmap(inside, PAGE_SIZE)
+        .unmap(range(inside, PAGE_SIZE))
         .expect_err("partial unmap inside block must reject");
     test_harness::check!(matches!(err, MemoryUnmappingError::UnsupportedBlockMapping));
     test_harness::check!(capped.outstanding() == after_map);
 
     // Aligned start, но size < block.
     let err = mapper
-        .unmap(base, PAGE_SIZE)
+        .unmap(range(base, PAGE_SIZE))
         .expect_err("aligned-start short unmap inside block must reject");
     test_harness::check!(matches!(err, MemoryUnmappingError::UnsupportedBlockMapping));
     test_harness::check!(capped.outstanding() == after_map);
 
     mapper
-        .unmap(base, L2_BLOCK_SIZE)
+        .unmap(range(base, L2_BLOCK_SIZE))
         .expect("whole-block unmap must succeed after partial reject");
 
     let _ = runtime_frame_allocator().deallocate_frame(root_frame);
@@ -357,22 +326,24 @@ fn mapper_unmap_partial_block_rejected() {
 fn mapper_unmap_l2_block_then_remap() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(L2_BLOCK_VA);
+    let base = probe_va::unmap_l2_block().start();
     let phys = pa(0x2000_0000);
 
     mapper
-        .map_exact(base, phys, L2_BLOCK_SIZE, MemFlags::user_rw())
+        .map_exact(range(base, L2_BLOCK_SIZE), phys, MemFlags::user_rw())
         .expect("map_exact 2M block");
 
     mapper
-        .unmap(base, L2_BLOCK_SIZE)
+        .unmap(range(base, L2_BLOCK_SIZE))
         .expect("unmap exact 2M block");
 
     mapper
-        .map_exact(base, phys, L2_BLOCK_SIZE, MemFlags::user_ro())
+        .map_exact(range(base, L2_BLOCK_SIZE), phys, MemFlags::user_ro())
         .expect("re-map after 2M block unmap");
 
-    mapper.unmap(base, L2_BLOCK_SIZE).expect("cleanup 2M block");
+    mapper
+        .unmap(range(base, L2_BLOCK_SIZE))
+        .expect("cleanup 2M block");
 }
 
 /// Аналогично для L1 block descriptor: exact 1G block unmap снимает leaf без
@@ -381,44 +352,24 @@ fn mapper_unmap_l2_block_then_remap() {
 fn mapper_unmap_l1_block_then_remap() {
     let user_as = make_user_as();
     let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(L1_BLOCK_VA);
+    let base = probe_va::unmap_l1_block().start();
     let phys = pa(0x4000_0000);
 
     mapper
-        .map_exact(base, phys, L1_BLOCK_SIZE, MemFlags::user_rw())
+        .map_exact(range(base, L1_BLOCK_SIZE), phys, MemFlags::user_rw())
         .expect("map_exact 1G block");
 
     mapper
-        .unmap(base, L1_BLOCK_SIZE)
+        .unmap(range(base, L1_BLOCK_SIZE))
         .expect("unmap exact 1G block");
 
     mapper
-        .map_exact(base, phys, L1_BLOCK_SIZE, MemFlags::user_ro())
+        .map_exact(range(base, L1_BLOCK_SIZE), phys, MemFlags::user_ro())
         .expect("re-map after 1G block unmap");
 
-    mapper.unmap(base, L1_BLOCK_SIZE).expect("cleanup 1G block");
-}
-
-/// `unmap` с size, не кратным странице, отбивается типом ошибки до любых
-/// модификаций таблиц.
-#[test_harness::test]
-fn mapper_unmap_misaligned_size_rejected() {
-    let user_as = make_user_as();
-    let mapper = user_as.mapper().expect("user variant has mapper");
-    let base = va(PROBE_BASE + 0x30_0000);
-
     mapper
-        .map(base, 1, &[], MemFlags::user_rw())
-        .expect("initial map");
-
-    let err = mapper
-        .unmap(base, PAGE_SIZE + 1)
-        .expect_err("unmap must reject misaligned size");
-    test_harness::check!(matches!(err, MemoryUnmappingError::MisalignedRange));
-
-    test_harness::check!(downcast_user_mapper(mapper).query_leaf_raw(base).is_some());
-
-    mapper.unmap(base, PAGE_SIZE).expect("cleanup unmap");
+        .unmap(range(base, L1_BLOCK_SIZE))
+        .expect("cleanup 1G block");
 }
 
 struct CappedAllocator<'a> {
@@ -441,8 +392,11 @@ impl<'a> CappedAllocator<'a> {
 }
 
 impl FrameAllocator for CappedAllocator<'_> {
-    fn reserve_frames_exact(&self, from: Frame, to: Frame) -> Result<Frame, ReserveFrameError> {
-        self.inner.reserve_frames_exact(from, to)
+    fn reserve_frames_exact(
+        &self,
+        range: MemoryRange<PageAlignedAddress>,
+    ) -> Result<Frame, ReserveFrameError> {
+        self.inner.reserve_frames_exact(range)
     }
     fn allocate_frame(&self) -> Option<Frame> {
         if self.remaining.fetch_sub(1, Ordering::SeqCst) <= 0 {
@@ -497,10 +451,10 @@ fn mapper_map_partial_oom_rollback() {
     let mapper: CappedMapper<'static> =
         Aarch64MemoryMapper::new_with_offset(capped, root_ptr, HIGHER_HALF_BASE, user_kind());
 
-    let base = va(PROBE_BASE + 0x40_0000);
+    let base = va(probe_base() + 0x40_0000);
     let pages = 4;
     let err = mapper
-        .map(base, pages, &[], MemFlags::user_rw())
+        .map(range(base, pages * PAGE_SIZE), &[], MemFlags::user_rw())
         .expect_err("map must OOM after capped allocate count");
     test_harness::check!(matches!(err, MemoryMappingError::OutOfMemory));
 

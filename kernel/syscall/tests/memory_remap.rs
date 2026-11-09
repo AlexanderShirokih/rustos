@@ -6,7 +6,6 @@
 
 mod common;
 
-use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use capability::{Capability, HandleTable};
@@ -14,7 +13,6 @@ use kbase::{LockCell, MutexCell};
 use memory::{
     AccessMask, MemoryRegion,
     memory_mapper::{MemoryMapper, UserCopyError},
-    physical_address::PageAlignedAddress,
     testing::{PageMapper, UnmapCall},
     virtual_address::VirtualAddress,
 };
@@ -34,8 +32,7 @@ fn map_three_pages() -> (Arc<PageMapper>, usize) {
     kernel.set_handle_table(table.clone());
 
     let region = Arc::new(MemoryRegion::create_physical_normal(
-        PageAlignedAddress::from_usize(0x8000_0000).unwrap(),
-        NonZeroUsize::new(MAPPING_PAGES * PAGE).unwrap(),
+        common::pa_range(0x8000_0000, MAPPING_PAGES * PAGE),
         AccessMask::RW,
     ));
     let handle = table

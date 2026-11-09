@@ -1,29 +1,21 @@
 //! Раскладка физической памяти ядра.
 
-use hal_aarch64_paging::{mem_flags::Aarch64MemFlags, preset::Mmio};
-use io::Vec;
+use hal_aarch64_paging::mem_flags::Aarch64MemFlags;
+use io::{MemoryRange, Vec};
 use kbase::interval_set::StaticIntervalSet;
 use memory::{
-    aligned::{Address, Aligned},
-    memory_range::MemoryRange,
+    aligned::Aligned,
     physical_address::{PageAlignedAddress, PhysicalAddress},
     virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
 };
 
 pub(crate) const MAX_MEMORY_REGIONS: usize = 128;
 
-/// Тег типа региона памяти
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegionTag {
-    /// Код и данные ядра
+pub(crate) enum RegionTag {
     Kernel,
-    /// Куча (свободная RAM)
     Heap,
-    /// Memory-mapped I/O
-    Mmio,
-    /// Зарезервированная память, которую ядро не отображает и аллокатор не выдаёт
     Unmapped,
-    /// Неизвестный/служебный регион
     Other,
 }
 
@@ -31,7 +23,7 @@ pub enum RegionTag {
 pub(crate) struct TooManyMemoryRegions;
 
 pub(crate) struct MemoryLayout {
-    regions: Vec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS>,
+    regions: Vec<MemoryRegion, MAX_MEMORY_REGIONS>,
 }
 
 impl MemoryLayout {
@@ -41,14 +33,11 @@ impl MemoryLayout {
         }
     }
 
-    pub(crate) fn add(
-        &mut self,
-        region: MemoryRegion<PageAlignedAddress>,
-    ) -> Result<(), TooManyMemoryRegions> {
+    pub(crate) fn add(&mut self, region: MemoryRegion) -> Result<(), TooManyMemoryRegions> {
         self.regions.push(region).ok_or(TooManyMemoryRegions)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &MemoryRegion<PageAlignedAddress>> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.regions.iter()
     }
 
@@ -59,16 +48,12 @@ impl MemoryLayout {
 
         // Добавление свободных областей (heap-регионы)
         for heap in self.iter().filter(|region| region.is_heap()) {
-            if free_regions.add(heap.start, heap.end).is_none() {
-                return Err(());
-            }
+            free_regions.add(heap.range).ok_or(())?;
         }
 
         // Вычитаем занятые (зарезервированные) области
         for region in self.iter().filter(|region| !region.is_heap()) {
-            if free_regions.remove(region.start, region.end).is_none() {
-                return Err(());
-            }
+            free_regions.remove(region.range).ok_or(())?;
         }
 
         Ok(free_regions)
@@ -76,7 +61,7 @@ impl MemoryLayout {
 
     pub(crate) fn push_mapped_non_heap_regions(
         &self,
-        out: &mut Vec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS>,
+        out: &mut Vec<MemoryRegion, MAX_MEMORY_REGIONS>,
     ) -> Result<(), TooManyMemoryRegions> {
         for region in self
             .iter()
@@ -84,119 +69,70 @@ impl MemoryLayout {
         {
             if region.tag == RegionTag::Kernel {
                 out.push(*region).ok_or(TooManyMemoryRegions)?;
-                continue;
+            } else {
+                self.push_outside_unmapped(region, out)?;
             }
+        }
 
-            let mut pieces = StaticIntervalSet::<PageAlignedAddress, MAX_MEMORY_REGIONS>::new();
-            pieces
-                .add(region.start, region.end)
-                .ok_or(TooManyMemoryRegions)?;
+        Ok(())
+    }
 
-            for hole in self.iter().filter(|hole| hole.tag == RegionTag::Unmapped) {
-                pieces
-                    .remove(hole.start, hole.end)
-                    .ok_or(TooManyMemoryRegions)?;
-            }
+    fn push_outside_unmapped(
+        &self,
+        region: &MemoryRegion,
+        out: &mut Vec<MemoryRegion, MAX_MEMORY_REGIONS>,
+    ) -> Result<(), TooManyMemoryRegions> {
+        let mut pieces = StaticIntervalSet::<PageAlignedAddress, MAX_MEMORY_REGIONS>::new();
+        pieces.add(region.range).ok_or(TooManyMemoryRegions)?;
 
-            for piece in pieces.iter() {
-                out.push(MemoryRegion {
-                    start: piece.start,
-                    end: piece.end,
-                    ..*region
-                })
-                .ok_or(TooManyMemoryRegions)?;
-            }
+        for hole in self.iter().filter(|hole| hole.tag == RegionTag::Unmapped) {
+            pieces.remove(hole.range).ok_or(TooManyMemoryRegions)?;
+        }
+
+        for piece in pieces.iter() {
+            out.push(MemoryRegion {
+                range: *piece,
+                ..*region
+            })
+            .ok_or(TooManyMemoryRegions)?;
         }
 
         Ok(())
     }
 }
 
-/// Регион физической памяти.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemoryRegion<A: Address + Aligned> {
+pub(crate) struct MemoryRegion {
     /// Тип региона.
     pub tag: RegionTag,
-    /// Начальный адрес (включительно).
-    pub start: A,
-    /// Конечный адрес (исключительно).
-    pub end: A,
+    /// Страницы региона.
+    pub range: MemoryRange<PageAlignedAddress>,
     /// Атрибуты памяти.
     pub flags: Aarch64MemFlags,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct LinkTimeRange {
-    start: usize,
-    end: usize,
-}
-
-impl LinkTimeRange {
-    // SAFETY: вызывающий обязан находиться в pre-MMU фазе. Только там PC, а с ним и значение
-    // символа, совпадает с физическим адресом секции.
-    pub(crate) unsafe fn physical(start: &u8, end: &u8) -> Self {
-        Self {
-            start: core::ptr::from_ref::<u8>(start) as usize,
-            end: core::ptr::from_ref::<u8>(end) as usize,
-        }
-    }
-
-    pub(crate) fn into_region(
-        self,
+impl MemoryRegion {
+    pub(crate) fn enclosing(
         tag: RegionTag,
+        bytes: &MemoryRange<PhysicalAddress>,
         flags: Aarch64MemFlags,
-    ) -> MemoryRegion<PageAlignedAddress> {
-        MemoryRegion::new(tag, self.start, self.end, flags)
-    }
-}
-
-impl MemoryRegion<PageAlignedAddress> {
-    /// Создаёт регион из физических адресов.
-    pub const fn new(
-        tag: RegionTag,
-        start_addr: usize,
-        end_addr: usize,
-        flags: Aarch64MemFlags,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        Some(Self {
             tag,
+            range: MemoryRange::enclosing(bytes)?,
             flags,
-            start: PageAlignedAddress::aligned_down(PhysicalAddress::new(start_addr)),
-            end: PageAlignedAddress::aligned_up(PhysicalAddress::new(end_addr)),
-        }
+        })
     }
 
-    pub const fn mmio(start_addr: usize, size: usize) -> Self {
-        Self::new(
-            RegionTag::Mmio,
-            start_addr,
-            start_addr + size,
-            Mmio::flags(),
-        )
-    }
-
-    /// Возвращает размер региона в байтах.
-    pub fn size(&self) -> usize {
-        self.end.as_usize().saturating_sub(self.start.as_usize())
-    }
-
-    /// Возвращает виртуальный адрес в higher half.
-    pub fn virtual_start(&self, higher_half_base: usize) -> PageAlignedVirtualAddress {
+    pub(crate) fn virtual_start(&self, higher_half_base: usize) -> PageAlignedVirtualAddress {
         // База higher-half и start выровнены по странице, сумма тоже.
         debug_assert!(higher_half_base.is_multiple_of(PageAlignedVirtualAddress::ALIGNMENT));
         PageAlignedVirtualAddress::aligned_down(VirtualAddress::new(
-            higher_half_base + self.start.as_usize(),
+            higher_half_base + self.range.start().as_usize(),
         ))
     }
 
-    pub fn is_heap(&self) -> bool {
+    pub(crate) fn is_heap(&self) -> bool {
         self.tag == RegionTag::Heap
-    }
-}
-
-impl From<MemoryRegion<PageAlignedAddress>> for MemoryRange<PageAlignedAddress> {
-    fn from(region: MemoryRegion<PageAlignedAddress>) -> Self {
-        // `MemoryRegion` и `MemoryRange` оба полуоткрытые [start, end).
-        MemoryRange::new(region.start, region.end)
     }
 }

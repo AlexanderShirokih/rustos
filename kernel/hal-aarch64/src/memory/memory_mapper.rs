@@ -1,6 +1,9 @@
 //! Маппинг виртуальных адресов на физические для AArch64.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use hal_aarch64_paging::{
     level::{L0, L1, L2, L3, Level},
@@ -14,9 +17,10 @@ use hal_aarch64_paging::{
     table_alloc::TableAlloc,
     user_copy::{UserAccess, kernel_alias},
 };
+use io::MemoryRange;
 use kbase::LockCell;
 use memory::{
-    MemFlags,
+    MemFlags, PAGE_SIZE,
     aligned::Aligned,
     frame::Frame,
     frame_allocator::FrameAllocator,
@@ -150,9 +154,12 @@ where
         base.ng(matches!(self.kind, AddressSpaceKind::User { .. }))
     }
 
-    fn clean_for_instruction_fetch(&self, pa: PageAlignedAddress, size: usize) {
-        let start = pa.as_usize() + self.vaddr_offset;
-        DataCache::<EL1>::clean_range_to_coherency(start, start + size);
+    fn clean_for_instruction_fetch(&self, frames: &MemoryRange<PageAlignedAddress>) {
+        let start = VirtualAddress::new(frames.start().as_usize() + self.vaddr_offset);
+        // Линейная карта покрывает фреймы целиком, поэтому их отображение представимо.
+        if let Some(alias) = MemoryRange::new(start, frames.size()) {
+            DataCache::<EL1>::clean_range_to_coherency(&alias);
+        }
     }
 
     #[allow(dead_code)]
@@ -166,22 +173,15 @@ where
 
     pub(crate) fn map_exact_impl(
         &self,
-        source_address: PageAlignedVirtualAddress,
+        source: MemoryRange<PageAlignedVirtualAddress>,
         target_address: PageAlignedAddress,
-        size: usize,
         mem_flags: Aarch64MemFlags,
     ) -> Result<(), MemoryMappingError> {
-        if size == 0 {
-            return Ok(());
-        }
-
-        let page_size = PageAlignedAddress::ALIGNMENT;
-        let total_size = size.div_ceil(page_size) * page_size;
         let mem_flags = self.leaf_flags(mem_flags);
 
         self.mapper.with_lock(|mapper| {
-            let mut remaining = total_size;
-            let mut virt = source_address.as_virtual();
+            let mut remaining = source.size().get();
+            let mut virt = source.start().as_virtual();
             let mut phys = target_address.as_physical_address();
 
             let l1_block = 1usize << L1::SHIFT;
@@ -252,40 +252,35 @@ where
         // Страницы `0..mapped_pages` замаплены этим же вызовом `map` под тем же lock.
         // Отказ обхода по ним означает, что таблицы уже несогласованы, и откат
         // останавливается на нём.
-        let _ = self.unmap_locked(mapper, va, mapped_pages * PageAlignedAddress::ALIGNMENT);
+        let _ = prefix(va, mapped_pages * PageAlignedAddress::ALIGNMENT)
+            .map(|mapped| self.unmap_locked(mapper, mapped));
     }
 
     fn unmap_locked(
         &self,
         mapper: &mut PageMapper<FrameTableAlloc<'a, FA>>,
-        address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), UnmapError> {
         let mut visitor = UnmapPath::new(self);
         let root = mapper.root_ptr();
         // SAFETY: caller держит mapper-lock, `root` - корень этого AS.
-        let result =
-            unsafe { unmap_range(root, mapper.alloc(), address.as_usize(), size, &mut visitor) };
+        let result = unsafe { unmap_range(root, mapper.alloc(), range, &mut visitor) };
         // Отказ на середине оставляет снятым префикс диапазона, поэтому инвалидация и
         // возврат фреймов выполняются и при ошибке.
         if visitor.cleared {
-            self.invalidate_tlb_range(address.as_usize(), size);
+            self.invalidate_tlb_range(&range);
             visitor.release();
         }
         result
     }
 
-    fn invalidate_tlb_range(&self, va: usize, size: usize) {
-        let pages = size.div_ceil(PageAlignedAddress::ALIGNMENT);
-        if pages == 0 {
-            return;
-        }
+    fn invalidate_tlb_range(&self, range: &MemoryRange<PageAlignedVirtualAddress>) {
         // Каждый широковещательный `tlbi` синхронизирует все CPU домена, а сброс ASID
         // заставляет заново заполнять TLB всего адресного пространства. Под QEMU на 8 CPU
         // снятие до 16 страниц по VA обходится не дороже сброса ASID, с 64 страниц дороже в
         // разы. Диапазон не длиннее порога освобождает не больше двух таблиц на каждом уровне
         // ниже корня, и его кадры помещаются в буфер `UnmapPath` без промежуточного сброса.
-        if pages > TLBI_BY_VA_MAX_PAGES {
+        if range.page_count() > TLBI_BY_VA_MAX_PAGES {
             self.invalidate_tlb_all();
             return;
         }
@@ -293,11 +288,11 @@ where
             AddressSpaceKind::User { .. } => {
                 let asid = self.user_asid_after_clear();
                 if asid != 0 {
-                    TranslationLookasideBuffer::<EL1>::invalidate_va_range_asid(va, pages, asid);
+                    TranslationLookasideBuffer::<EL1>::invalidate_va_range_asid(range, asid);
                 }
             }
             AddressSpaceKind::Kernel => {
-                TranslationLookasideBuffer::<EL1>::invalidate_va_range_global(va, pages);
+                TranslationLookasideBuffer::<EL1>::invalidate_va_range_global(range);
             }
         }
     }
@@ -393,12 +388,18 @@ where
 
     pub(crate) fn capture_linear_map(
         &self,
-        base: PageAlignedVirtualAddress,
-        size: usize,
+        window: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<LinearMap, LinearMapError> {
         self.mapper
-            .with_lock(|kernel| LinearMap::capture(kernel, base, size))
+            .with_lock(|kernel| LinearMap::capture(kernel, window))
     }
+}
+
+fn prefix(
+    start: PageAlignedVirtualAddress,
+    size: usize,
+) -> Option<MemoryRange<PageAlignedVirtualAddress>> {
+    MemoryRange::new(start, NonZeroUsize::new(size)?)
 }
 
 fn publish_translation_tables() {
@@ -574,24 +575,16 @@ where
 {
     fn map(
         &self,
-        va: PageAlignedVirtualAddress,
-        page_count: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         init: &[u8],
         flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
         let page_size = PageAlignedAddress::ALIGNMENT;
-        let mapped_size = page_count
-            .checked_mul(page_size)
-            .ok_or(MemoryMappingError::VirtualMappingError)?;
-        va.as_usize()
-            .checked_add(mapped_size)
-            .ok_or(MemoryMappingError::VirtualMappingError)?;
-        if init.len() > mapped_size {
+        if init.len() > range.size().get() {
             return Err(MemoryMappingError::InitExceedsMapping);
         }
-        if page_count == 0 {
-            return Ok(());
-        }
+        let va = range.start();
+        let page_count = range.page_count();
 
         let user_exec = is_user_executable(flags);
         let aarch64_flags = self.leaf_flags(Aarch64MemFlags::from_memflags(flags));
@@ -641,8 +634,8 @@ where
                     debug_assert!(false, "just-mapped leaf must walk to L3");
                 }
 
-                if user_exec {
-                    self.clean_for_instruction_fetch(pa, page_size);
+                if user_exec && let Some(frame) = MemoryRange::new(pa, PAGE_SIZE) {
+                    self.clean_for_instruction_fetch(&frame);
                 }
             }
 
@@ -658,23 +651,23 @@ where
 
     fn map_exact(
         &self,
-        source_address: PageAlignedVirtualAddress,
+        source: MemoryRange<PageAlignedVirtualAddress>,
         target_address: PageAlignedAddress,
-        size: usize,
         mem_flags: MemFlags,
     ) -> Result<(), MemoryMappingError> {
         let user_exec = is_user_executable(mem_flags);
 
         self.map_exact_impl(
-            source_address,
+            source,
             target_address,
-            size,
             Aarch64MemFlags::from_memflags(mem_flags),
         )?;
 
         // Код во фреймах записан через другое отображение, например загрузчиком в userspace.
         if user_exec {
-            self.clean_for_instruction_fetch(target_address, size);
+            if let Some(frames) = MemoryRange::new(target_address, source.size()) {
+                self.clean_for_instruction_fetch(&frames);
+            }
             invalidate_instruction_cache();
         }
 
@@ -683,19 +676,10 @@ where
 
     fn unmap(
         &self,
-        address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), MemoryUnmappingError> {
-        if size == 0 {
-            return Ok(());
-        }
-        let page_size = PageAlignedVirtualAddress::ALIGNMENT;
-        if !size.is_multiple_of(page_size) {
-            return Err(MemoryUnmappingError::MisalignedRange);
-        }
-
         self.mapper.with_lock(|mapper| {
-            self.unmap_locked(mapper, address, size)
+            self.unmap_locked(mapper, range)
                 .map_err(|e| unmap_to_unmap_err(&e))
         })
     }
@@ -737,17 +721,11 @@ where
 
     fn remap(
         &self,
-        start_address: PageAlignedVirtualAddress,
-        size: usize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         new_flags: MemFlags,
     ) -> Result<(), MemoryRemappingError> {
-        if size == 0 {
-            return Ok(());
-        }
+        let (start_address, size) = (range.start(), range.size().get());
         let page_size = PageAlignedVirtualAddress::ALIGNMENT;
-        if !size.is_multiple_of(page_size) {
-            return Err(MemoryRemappingError::MisalignedRange);
-        }
         let aarch64_flags = self.leaf_flags(Aarch64MemFlags::from_memflags(new_flags));
         let user_exec = is_user_executable(new_flags);
 
@@ -768,14 +746,16 @@ where
                     .map_err(|e| walk_to_remap_err(&e))?;
                 // Выборка инструкций получает код, записанный через другое отображение кадра,
                 // только после очистки D-cache до точки унификации.
-                if user_exec {
-                    self.clean_for_instruction_fetch(frame, page_size);
+                if user_exec && let Some(frame) = MemoryRange::new(frame, PAGE_SIZE) {
+                    self.clean_for_instruction_fetch(&frame);
                 }
                 updated += page_size;
                 Ok(())
             });
             // Отказ на середине оставляет обновлённым префикс диапазона.
-            self.invalidate_tlb_range(start_address.as_usize(), updated);
+            if let Some(updated) = prefix(start_address, updated) {
+                self.invalidate_tlb_range(&updated);
+            }
             if user_exec {
                 invalidate_instruction_cache();
             }

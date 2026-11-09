@@ -20,11 +20,13 @@ use core::{
 use std::sync::{Arc, OnceLock};
 
 use capability::{Capability, HandleId, HandleTable, Resource};
+use io::MemoryRange;
 use kbase::{LockCell, MutexCell};
 use memory::{
     AccessMask, MappingBacking, MappingTag, MemoryRegion,
     frame::Frame,
     frame_allocator::{FrameAllocator, FrameError, ReserveFrameError},
+    physical_address::PageAlignedAddress,
     range_allocator::RangeError,
     testing::PageMapper,
     user_vm_allocator::{UserVmAllocator, UserVmEntry},
@@ -66,7 +68,10 @@ impl SpyFrameAllocator {
 }
 
 impl FrameAllocator for SpyFrameAllocator {
-    fn reserve_frames_exact(&self, _from: Frame, _to: Frame) -> Result<Frame, ReserveFrameError> {
+    fn reserve_frames_exact(
+        &self,
+        _range: MemoryRange<PageAlignedAddress>,
+    ) -> Result<Frame, ReserveFrameError> {
         unimplemented!()
     }
     fn allocate_frame(&self) -> Option<Frame> {
@@ -144,9 +149,8 @@ fn memory_allocate_rolls_back_va_and_frees_frames_on_install_failure() {
         "rollback must refund the metered budget"
     );
 
-    let base = PageAlignedVirtualAddress::from_usize(USER_VM_ARENA_BASE).unwrap();
-    let size = NonZeroUsize::new(PAGE).unwrap();
-    let err = allocator.with_lock(|alloc| alloc.lookup(base, size).map(|_| ()));
+    let first = common::va_range(USER_VM_ARENA_BASE, PAGE);
+    let err = allocator.with_lock(|alloc| alloc.lookup(first).map(|_| ()));
     assert_eq!(
         err,
         Err(RangeError::NotFound),
@@ -255,7 +259,7 @@ fn memory_allocate_refuses_full_mapping_table_before_frames_and_budget() {
             alloc
                 .allocate(size, UserVmEntry::mapping(tag))
                 .ok()
-                .map(|range| range.base())
+                .map(|range| range.range())
         })
         .collect()
     });
@@ -267,8 +271,8 @@ fn memory_allocate_refuses_full_mapping_table_before_frames_and_budget() {
     );
     fa.set_blocked(false);
     allocator.with_lock(|alloc| {
-        for base in occupied {
-            alloc.free(base, size).unwrap();
+        for range in occupied {
+            alloc.free(range).unwrap();
         }
     });
 
@@ -294,11 +298,10 @@ fn memory_allocate_at_install_failure_returns_range_to_reserve() {
     assert_eq!(res, Err(SyscallError::OutOfMemory.as_return_value()));
     assert_eq!(fa.outstanding(), before);
     assert_eq!(resource.remaining_budget(), budget_before);
-    let span = PageAlignedVirtualAddress::from_usize(usize::try_from(span).unwrap()).unwrap();
-    let span_size = NonZeroUsize::new(4 * PAGE).unwrap();
+    let span = common::va_range(usize::try_from(span).unwrap(), 4 * PAGE);
     allocator.with_lock(|alloc| {
-        assert!(alloc.lookup(span, span_size).unwrap().tag().is_reserve());
-        alloc.free(span, span_size).unwrap();
+        assert!(alloc.lookup(span).unwrap().tag().is_reserve());
+        alloc.free(span).unwrap();
     });
 }
 
@@ -329,7 +332,7 @@ fn memory_allocate_replace_install_failure_leaves_range_reserved() {
             in_reserve: true,
         };
         alloc
-            .split(span, NonZeroUsize::new(PAGE).unwrap(), entry)
+            .split(common::va_range(span.as_usize(), PAGE), entry)
             .unwrap();
     });
     let before = fa.outstanding();
@@ -344,10 +347,10 @@ fn memory_allocate_replace_install_failure_leaves_range_reserved() {
     assert!(old_region.upgrade().is_none());
     assert_eq!(fa.outstanding(), before - 1);
     assert_eq!(resource.remaining_budget(), budget_before);
-    let span_size = NonZeroUsize::new(2 * PAGE).unwrap();
+    let span = common::va_range(span.as_usize(), 2 * PAGE);
     allocator.with_lock(|alloc| {
-        assert!(alloc.lookup(span, span_size).unwrap().tag().is_reserve());
-        alloc.free(span, span_size).unwrap();
+        assert!(alloc.lookup(span).unwrap().tag().is_reserve());
+        alloc.free(span).unwrap();
     });
 }
 
@@ -365,11 +368,11 @@ fn memory_allocate_at_refuses_split_without_room_before_frames_and_budget() {
             alloc
                 .allocate(size, UserVmEntry::Reserve)
                 .ok()
-                .map(|range| range.base())
+                .map(|range| range.range())
         })
         .collect()
     });
-    allocator.with_lock(|alloc| alloc.free(fillers[0], size).unwrap());
+    allocator.with_lock(|alloc| alloc.free(fillers[0]).unwrap());
     let flags = UserMemFlags::ReadWrite.raw() | MEMORY_MAP_AT;
 
     fa.set_blocked(true);
@@ -379,12 +382,11 @@ fn memory_allocate_at_refuses_split_without_room_before_frames_and_budget() {
     );
     fa.set_blocked(false);
     allocator.with_lock(|alloc| {
-        for base in &fillers[1..] {
-            alloc.free(*base, size).unwrap();
+        for filler in &fillers[1..] {
+            alloc.free(*filler).unwrap();
         }
-        let span = PageAlignedVirtualAddress::from_usize(usize::try_from(span).unwrap()).unwrap();
         alloc
-            .free(span, NonZeroUsize::new(4 * PAGE).unwrap())
+            .free(common::va_range(usize::try_from(span).unwrap(), 4 * PAGE))
             .unwrap();
     });
 
@@ -424,9 +426,8 @@ fn memory_map_rolls_back_va_and_keeps_region_frames_on_install_failure() {
         frames_after_create,
         "map rollback must not free the externally-owned region's frames"
     );
-    let base = PageAlignedVirtualAddress::from_usize(USER_VM_ARENA_BASE).unwrap();
-    let size = NonZeroUsize::new(PAGE).unwrap();
-    let err = allocator.with_lock(|alloc| alloc.lookup(base, size).map(|_| ()));
+    let first = common::va_range(USER_VM_ARENA_BASE, PAGE);
+    let err = allocator.with_lock(|alloc| alloc.lookup(first).map(|_| ()));
     assert_eq!(
         err,
         Err(RangeError::NotFound),

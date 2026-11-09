@@ -56,10 +56,12 @@ mod tests {
         panic::{AssertUnwindSafe, catch_unwind},
     };
 
+    use io::MemoryRange;
     use memory::{
         frame::Frame,
         frame_allocator::{FrameError, ReserveFrameError},
         memory_mapper::{AddressSpaceFactory, AsCreateError, MemoryMapper},
+        physical_address::PageAlignedAddress,
     };
     use scheduler::{SpawnConfig, SpawnError, ThreadId};
 
@@ -101,8 +103,7 @@ mod tests {
     impl FrameAllocator for DummyFrameAllocator {
         fn reserve_frames_exact(
             &self,
-            _from: Frame,
-            _to: Frame,
+            _range: MemoryRange<PageAlignedAddress>,
         ) -> Result<Frame, ReserveFrameError> {
             unimplemented!()
         }

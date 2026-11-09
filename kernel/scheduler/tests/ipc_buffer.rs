@@ -13,14 +13,11 @@ mod common;
 use std::sync::Arc;
 
 use capability::{SpawnError, UserThreadEntry};
-use memory::{
-    testing::PageMapperFactory,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
-};
+use memory::{testing::PageMapperFactory, virtual_address::VirtualAddress};
 use scheduler::{Scheduler, SchedulerConfig, SchedulerHandle, Uninit};
 
 use crate::common::{
-    CountingFrameAllocator, MockContext, MockTimer, MockTimerSource, reset_switches,
+    CountingFrameAllocator, MockContext, MockTimer, MockTimerSource, reset_switches, va_range,
 };
 
 type TestScheduler = Scheduler<MockContext, MockTimerSource, Uninit>;
@@ -44,8 +41,7 @@ fn mark_loaded(
     let install = capability::UserImageInstall {
         segments: std::vec::Vec::new(),
         entry: VirtualAddress::new(0x4000_0000),
-        user_vm_base: PageAlignedVirtualAddress::from_usize(0x4000_0000).expect("aligned"),
-        user_vm_size: 0x100_0000,
+        user_vm: va_range(0x4000_0000, 0x100_0000),
     };
     handle
         .load_user_image_into(process, &install)

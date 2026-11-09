@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{allocate_buffer, make_mapper};
+use common::{allocate_buffer, make_mapper, va_range};
 use hal_aarch64_paging::{
     level::{L1, L2, L3, Level},
     mapper::{MapError, TableVisitor, free_all, unmap_range},
@@ -145,8 +145,7 @@ fn unmap_range_multiple_4k_leaves() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            base,
-            3 * (1usize << L3::SHIFT),
+            va_range(base, 3 * (1usize << L3::SHIFT)),
             &mut visitor,
         )
         .expect("unmap of 3 pages");
@@ -178,8 +177,7 @@ fn unmap_range_crossing_l2_boundary() {
         unmap_range(
             mapper.root_ptr(),
             mapper.alloc(),
-            base,
-            2 * two_m,
+            va_range(base, 2 * two_m),
             &mut visitor,
         )
         .expect("unmap 2x2M");

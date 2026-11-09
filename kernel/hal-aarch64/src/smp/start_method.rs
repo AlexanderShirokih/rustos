@@ -3,16 +3,22 @@
 //! Разбор device tree лежит в `hal_common::smp`. Здесь - вызов `CPU_ON` и
 //! освобождение CPU, ждущего на spin-table.
 
+use core::num::NonZeroUsize;
+
 use hal_common::{
     cpu::CpuAffinity,
     smp::{PsciFailure, StartMethod},
 };
+use io::MemoryRange;
+use memory::virtual_address::VirtualAddress;
 
 use crate::{
     consts::HIGHER_HALF_BASE,
     memory::regs::{common::EL1, dcache::DataCache, translate::AddressTranslation},
     psci::{PsciCall, psci_call},
 };
+
+const SLOT_BYTES: NonZeroUsize = NonZeroUsize::new(size_of::<u64>()).unwrap();
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StartError {
@@ -102,9 +108,13 @@ unsafe fn release_spin_table(release_address: usize, entry_point: usize) -> Resu
     // Адрес приходит из device tree, а линейное отображение покрывает только
     // память, описанную им же. Проверка исключает запись по неотображённому
     // адресу; принадлежность адреса именно spin-table она не устанавливает.
-    let Some(slot) = release_address.checked_add(HIGHER_HALF_BASE) else {
+    let Some(slot_bytes) = release_address
+        .checked_add(HIGHER_HALF_BASE)
+        .and_then(|slot| MemoryRange::new(VirtualAddress::new(slot), SLOT_BYTES))
+    else {
         return Err(StartError::ReleaseAddressUnmapped(release_address));
     };
+    let slot = slot_bytes.start().as_usize();
     if !AddressTranslation::<EL1>::is_writable(slot) {
         return Err(StartError::ReleaseAddressUnmapped(release_address));
     }
@@ -115,7 +125,7 @@ unsafe fn release_spin_table(release_address: usize, entry_point: usize) -> Resu
     // Ждущий CPU читает слот мимо кэша, и строка вытесняется следом.
     unsafe { slot.write_volatile(entry_point as u64) };
 
-    DataCache::<EL1>::clean_range_to_coherency(slot as usize, slot as usize + size_of::<u64>());
+    DataCache::<EL1>::clean_range_to_coherency(&slot_bytes);
 
     // SAFETY: `sev` будит CPU, ждущие на `wfe`, и не имеет других эффектов.
     unsafe { core::arch::asm!("sev", options(nomem, nostack, preserves_flags)) };

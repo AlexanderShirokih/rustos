@@ -2,7 +2,10 @@
 #![allow(unsafe_code)]
 #![allow(clippy::expect_used, clippy::std_instead_of_core)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use hal_aarch64_paging::{
     level::{L0, Level},
@@ -10,7 +13,11 @@ use hal_aarch64_paging::{
     page_table::PageTable,
     table_alloc::TableAlloc,
 };
-use memory::{aligned::Aligned, physical_address::PageAlignedAddress};
+use io::MemoryRange;
+use memory::{
+    aligned::Aligned, physical_address::PageAlignedAddress,
+    virtual_address::PageAlignedVirtualAddress,
+};
 
 const PAGE_SIZE: usize = PageAlignedAddress::ALIGNMENT;
 
@@ -79,4 +86,13 @@ pub(crate) fn make_mapper(buffer: &'static [u8]) -> (PageMapper<MockAlloc>, usiz
     // SAFETY: страница занулена через `Vec<u8>`, эксклюзивно владеется тестом.
     unsafe { root_ptr.write(PageTable::<L0>::new()) };
     (PageMapper::new(root_ptr, alloc), base)
+}
+
+#[allow(dead_code)]
+pub(crate) fn va_range(start: usize, size: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+    MemoryRange::new(
+        PageAlignedVirtualAddress::from_usize(start).expect("aligned VA"),
+        NonZeroUsize::new(size).expect("non-zero size"),
+    )
+    .expect("representable end")
 }

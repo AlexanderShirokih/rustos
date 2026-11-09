@@ -14,16 +14,13 @@
 
 mod common;
 
-use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use capability::{
     Capability, CapabilityTarget, HandleId, HandleTable, ProcessObject, Rights, default_rights_for,
 };
 use kbase::{LockCell, MutexCell};
-use memory::{
-    AccessMask, MemFlags, MemoryRegion, physical_address::PageAlignedAddress, testing::PageMapper,
-};
+use memory::{AccessMask, MemFlags, MemoryRegion, testing::PageMapper};
 use syscall_kernel::{SyscallError, SyscallOp, USER_IMAGE_DESC_SIZE, USER_SEGMENT_SIZE};
 
 use crate::common::{dispatch, runtimes, test_lock};
@@ -97,8 +94,7 @@ fn insert_region_with_rights(
     rights: Option<Rights>,
 ) -> HandleId {
     let region = Arc::new(MemoryRegion::create_physical_device(
-        PageAlignedAddress::from_usize(0x8000_0000).unwrap(),
-        NonZeroUsize::new(size).unwrap(),
+        common::pa_range(0x8000_0000, size),
         access,
     ));
     let target = CapabilityTarget::Memory(region);

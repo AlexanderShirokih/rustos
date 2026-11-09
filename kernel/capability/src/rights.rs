@@ -107,10 +107,12 @@ mod tests {
             sync::atomic::{AtomicUsize, Ordering},
         };
 
+        use io::MemoryRange;
         use memory::{
             MemoryRegion,
             frame::Frame,
             frame_allocator::{FrameAllocator, FrameError, ReserveFrameError},
+            physical_address::PageAlignedAddress,
         };
 
         struct StubFrameAllocator {
@@ -120,10 +122,9 @@ mod tests {
         impl FrameAllocator for StubFrameAllocator {
             fn reserve_frames_exact(
                 &self,
-                from_inclusive: Frame,
-                _to_exclusive: Frame,
+                range: MemoryRange<PageAlignedAddress>,
             ) -> Result<Frame, ReserveFrameError> {
-                Ok(from_inclusive)
+                Ok(Frame::from(range.start()))
             }
             fn allocate_frame(&self) -> Option<Frame> {
                 Some(Frame::new(self.next.fetch_add(1, Ordering::Relaxed)))

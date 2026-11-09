@@ -6,12 +6,16 @@ use core::num::NonZeroUsize;
 use fdt::{
     devicetree::{DeviceTree, DtError, Node},
     devicetreeext::{
-        AddressSpace, BUS_PATH_MAX_NODES, NodeExt, PropExt, available_path, device_windows,
-        find_ram_regions, is_window_admissible, node_path, page_span, reserved_memory_ranges,
-        translate_window,
+        BUS_PATH_MAX_NODES, NodeExt, PropExt, available_path, device_windows, find_ram_regions,
+        is_window_admissible, node_path, reserved_memory_ranges, translate_window,
     },
 };
 use fdt_test::Token;
+use io::MemoryRange;
+
+fn span(range: &MemoryRange<usize>) -> (usize, usize) {
+    (range.start(), range.size().get())
+}
 
 fn build_dtb_two_banks() -> Vec<u8> {
     let mut buf = Vec::new();
@@ -243,7 +247,7 @@ fn reg_single_entry() {
         .try_as_reg_list::<8>(cells)
         .unwrap()
         .into_iter()
-        .map(|entry| (entry.offset, entry.size))
+        .map(|entry| span(&entry))
         .collect();
 
     assert_eq!(list, [(0x00, 0x4000_0000)]);
@@ -309,10 +313,7 @@ fn nested_children() {
                 .unwrap()
                 .try_as_reg_list::<4>(cells)
                 .unwrap();
-            let entries: Vec<_> = reg
-                .into_iter()
-                .map(|entry| (entry.offset, entry.size))
-                .collect();
+            let entries: Vec<_> = reg.into_iter().map(|entry| span(&entry)).collect();
             (child.name(), entries)
         })
         .collect();
@@ -347,7 +348,7 @@ fn reg_two_banks_stride4() {
         .try_as_reg_list::<8>(cells)
         .unwrap()
         .into_iter()
-        .map(|entry| (entry.offset, entry.size))
+        .map(|entry| span(&entry))
         .collect();
 
     assert_eq!(stride, 4);
@@ -371,17 +372,60 @@ fn reg_list_n_limits_result() {
         .try_as_reg_list::<8>(cells)
         .unwrap()
         .into_iter()
-        .map(|entry| (entry.offset, entry.size))
+        .map(|entry| span(&entry))
         .collect();
     let limited: Vec<_> = reg
         .try_as_reg_list::<1>(cells)
         .unwrap()
         .into_iter()
-        .map(|entry| (entry.offset, entry.size))
+        .map(|entry| span(&entry))
         .collect();
 
     assert_eq!(full.len(), 2);
     assert_eq!(limited, &full[..1]);
+}
+
+const EMPTY_REG_TREE: &[Token<'static>] = &fdt_test::tree! {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    memory@1000 {
+        device_type = "memory";
+        reg = <0x1000 0x1000 0x3000 0x0 0x5000 0x1000>;
+    };
+};
+
+fn empty_reg_entry_tree() -> Vec<u8> {
+    fdt_test::build(EMPTY_REG_TREE)
+}
+
+#[test]
+fn an_empty_reg_entry_is_skipped_by_the_list() {
+    let dtb = empty_reg_entry_tree();
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+    let root = dt.root().unwrap();
+    let reg = root.children().next().unwrap().prop("reg").unwrap();
+
+    let list: Vec<_> = reg
+        .try_as_reg_list::<8>(root.cells_size().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|entry| span(&entry))
+        .collect();
+
+    assert_eq!(list, [(0x1000, 0x1000), (0x5000, 0x1000)]);
+}
+
+#[test]
+fn an_empty_reg_entry_keeps_the_index_of_the_next_one() {
+    let dtb = empty_reg_entry_tree();
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+    let root = dt.root().unwrap();
+    let cells = root.cells_size().unwrap();
+    let reg = root.children().next().unwrap().prop("reg").unwrap();
+
+    let entries = [1, 2].map(|index| reg.try_as_reg(cells, index).map(|entry| span(&entry)));
+
+    assert_eq!(entries, [None, Some((0x5000, 0x1000))]);
 }
 
 fn build_dtb_with_reservations(reservations: &[(u64, u64)]) -> Vec<u8> {
@@ -451,7 +495,24 @@ fn mem_reservations_yields_entries_until_terminator() {
 
     let list: Vec<_> = dt
         .memory_reservations()
-        .map(|reservation| (reservation.address, reservation.size))
+        .map(|reservation| span(&reservation.range))
+        .collect();
+
+    assert_eq!(list, [(0x1000_0000, 0x2000), (0xA000_0000, 0x4000)]);
+}
+
+#[test]
+fn an_empty_reservation_is_skipped() {
+    let dtb = build_dtb_with_reservations(&[
+        (0x1000_0000, 0x2000),
+        (0x3000_0000, 0),
+        (0xA000_0000, 0x4000),
+    ]);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+
+    let list: Vec<_> = dt
+        .memory_reservations()
+        .map(|reservation| span(&reservation.range))
         .collect();
 
     assert_eq!(list, [(0x1000_0000, 0x2000), (0xA000_0000, 0x4000)]);
@@ -480,7 +541,7 @@ fn mem_reservations_stops_at_buffer_end() {
 
     let list: Vec<_> = dt
         .memory_reservations()
-        .map(|reservation| (reservation.address, reservation.size))
+        .map(|reservation| span(&reservation.range))
         .collect();
 
     assert_eq!(list, [(0x1000_0000, 0x2000)]);
@@ -508,10 +569,10 @@ fn reserved_memory_ranges_yields_static_only() {
 
     let ranges: Vec<_> = reserved_memory_ranges(&dt)
         .unwrap()
-        .map(|reserved| (reserved.range.offset, reserved.range.size, reserved.no_map))
+        .map(|reserved| (span(&reserved.range), reserved.no_map))
         .collect();
 
-    assert_eq!(ranges, [(0x2000_0000, 0x1000, false)]);
+    assert_eq!(ranges, [((0x2000_0000, 0x1000), false)]);
 }
 
 #[test]
@@ -521,7 +582,7 @@ fn find_ram_regions_yields_both_banks() {
 
     let banks: Vec<_> = find_ram_regions(&dt)
         .unwrap()
-        .map(|bank| (bank.offset, bank.size))
+        .map(|bank| span(&bank))
         .collect();
 
     assert_eq!(
@@ -1098,7 +1159,7 @@ fn bus_path<'a>(dt: &'a DeviceTree<'a>, device: &str) -> Vec<Node<'a>> {
     path
 }
 
-fn first_window(bus: &Node<'_>, device: &Node<'_>) -> AddressSpace {
+fn first_window(bus: &Node<'_>, device: &Node<'_>) -> MemoryRange<usize> {
     let cells = bus.cells_size().unwrap();
     let reg = device
         .prop("reg")
@@ -1111,7 +1172,7 @@ fn first_window(bus: &Node<'_>, device: &Node<'_>) -> AddressSpace {
 fn translated_first_window(dt: &DeviceTree<'_>, device: &str) -> Option<(usize, usize)> {
     let path = bus_path(dt, device);
     let window = first_window(path.last()?, &dt.find(device)?);
-    translate_window(&path, window).map(|window| (window.offset, window.size))
+    translate_window(&path, window).map(|window| span(&window))
 }
 
 #[test]
@@ -1220,7 +1281,9 @@ fn is_admissible(offset: usize, size: usize) -> bool {
     let dtb = build_dtb_with_carveouts();
     let dt = DeviceTree::from_bytes(&dtb).unwrap();
 
-    is_window_admissible(&dt, AddressSpace { offset, size })
+    let window = MemoryRange::new(offset, NonZeroUsize::new(size).unwrap()).unwrap();
+
+    is_window_admissible(&dt, window)
 }
 
 #[test]
@@ -1230,7 +1293,7 @@ fn reserved_memory_ranges_report_no_map() {
 
     let ranges: Vec<_> = reserved_memory_ranges(&dt)
         .unwrap()
-        .map(|reserved| (reserved.range.offset, reserved.no_map))
+        .map(|reserved| (reserved.range.start(), reserved.no_map))
         .collect();
 
     assert_eq!(ranges, [(0x8400_0000, true), (0x8800_0000, false)]);
@@ -1267,13 +1330,6 @@ fn a_window_across_a_no_map_edge_is_rejected() {
 #[test]
 fn a_window_inside_a_mapped_reservation_is_rejected() {
     let admissible = is_admissible(0x8800_0000, 0x1000);
-
-    assert!(!admissible);
-}
-
-#[test]
-fn a_window_past_the_address_width_is_rejected() {
-    let admissible = is_admissible(usize::MAX - 0xfff, 0x2000);
 
     assert!(!admissible);
 }
@@ -1340,7 +1396,10 @@ fn windows_excluding(dtb: &[u8], excluded: &str) -> Vec<(usize, usize, bool)> {
     let dt = DeviceTree::from_bytes(dtb).unwrap();
 
     device_windows(dt.root().unwrap(), |node| node.name() == excluded)
-        .map(|window| (window.window.offset, window.window.size, window.excluded))
+        .map(|window| {
+            let (offset, size) = span(&window.window);
+            (offset, size, window.excluded)
+        })
         .collect()
 }
 
@@ -1435,32 +1494,6 @@ fn reserved_memory_children_have_no_windows() {
         .any(|(offset, _, _)| *offset == 0x800_0000);
 
     assert!(!pool_listed);
-}
-
-const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(0x1000).unwrap();
-
-fn pages_of(offset: usize, size: usize) -> Option<(usize, usize)> {
-    page_span(AddressSpace { offset, size }, PAGE_SIZE).map(|pages| (pages.offset, pages.size))
-}
-
-#[test]
-fn a_window_is_widened_to_its_pages() {
-    assert_eq!(pages_of(0x901_0200, 0x100), Some((0x901_0000, 0x1000)));
-}
-
-#[test]
-fn a_window_across_a_page_boundary_takes_both_pages() {
-    assert_eq!(pages_of(0xc00_0f80, 0x100), Some((0xc00_0000, 0x2000)));
-}
-
-#[test]
-fn an_aligned_window_keeps_its_pages() {
-    assert_eq!(pages_of(0x1000_0000, 0x1000), Some((0x1000_0000, 0x1000)));
-}
-
-#[test]
-fn a_window_whose_pages_pass_the_address_space_has_no_pages() {
-    assert_eq!(pages_of(usize::MAX - 0x100, 0x10), None);
 }
 
 const REFERENCE_TREE: &[Token<'static>] = &fdt_test::tree! {

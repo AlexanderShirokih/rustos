@@ -1,8 +1,7 @@
 //! Generic-аллокатор переменных диапазонов виртуальных адресов.
 //!
-//! Управляет полуоткрытой ареной `[arena_start, arena_end)`, выдавая
-//! постранично выровненные диапазоны произвольной длины. Освобождённые
-//! диапазоны возвращаются обратно в пул и автоматически сливаются с
+//! Управляет ареной и выдаёт из неё постранично выровненные диапазоны произвольной длины.
+//! Освобождённые диапазоны возвращаются обратно в пул и автоматически сливаются с
 //! соседними свободными - фрагментация ограничена сверху количеством
 //! живых регионов.
 
@@ -12,12 +11,11 @@ use core::{
     num::NonZeroUsize,
 };
 
-use crate::{
-    aligned::Aligned,
-    virtual_address::{PageAlignedVirtualAddress, VirtualAddress},
-};
+use io::MemoryRange;
 
-const PAGE_SIZE: usize = PageAlignedVirtualAddress::ALIGNMENT;
+use crate::{PAGE_SIZE, page_round_up, virtual_address::PageAlignedVirtualAddress};
+
+type Range = MemoryRange<PageAlignedVirtualAddress>;
 
 /// Дефолтный лимит одновременно живых регионов в реестре.
 pub const DEFAULT_LIVE_REGION_CAPACITY: usize = 256;
@@ -52,80 +50,71 @@ impl Display for AllocateError {
 /// Ошибки операций над выданными диапазонами [`RangeAllocator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeError {
-    /// Нет выданного диапазона, который отвечает запросу: с той же базой и размером либо
-    /// содержащего запрошенный поддиапазон.
+    /// Нет выданного диапазона, который отвечает запросу: равного запрошенному либо
+    /// содержащего его.
     NotFound,
-    /// Запрошенный размер не кратен размеру страницы.
-    UnalignedSize,
     /// Таблице живых регионов не хватает места под остатки разрезанного диапазона.
     OutOfSlots,
-}
-
-fn pages_of(size_bytes: NonZeroUsize) -> Option<NonZeroUsize> {
-    if !size_bytes.get().is_multiple_of(PAGE_SIZE) {
-        return None;
-    }
-    NonZeroUsize::new(size_bytes.get() / PAGE_SIZE)
 }
 
 impl Display for RangeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             RangeError::NotFound => f.write_str("No allocated range matches the request"),
-            RangeError::UnalignedSize => f.write_str("Range size must be page-aligned"),
             RangeError::OutOfSlots => f.write_str("Range allocator slot table is full"),
         }
     }
 }
 
+/// Выданный диапазон. `reserved` кончается там же, где `range`, и начинается с его
+/// защитных страниц.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllocatedRange<Tag: Clone> {
-    reserved_base: PageAlignedVirtualAddress,
-    guard_pages: usize,
-    base: PageAlignedVirtualAddress,
-    pages: NonZeroUsize,
+    reserved: Range,
+    range: Range,
     tag: Tag,
 }
 
 impl<Tag: Clone> AllocatedRange<Tag> {
-    pub const fn base(&self) -> PageAlignedVirtualAddress {
-        self.base
-    }
-
-    pub const fn pages(&self) -> NonZeroUsize {
-        self.pages
-    }
-
-    pub const fn size_bytes(&self) -> usize {
-        self.pages.get() * PAGE_SIZE
-    }
-
-    pub const fn end_va(&self) -> VirtualAddress {
-        VirtualAddress::new(self.base.as_usize() + self.pages.get() * PAGE_SIZE)
+    pub fn range(&self) -> MemoryRange<PageAlignedVirtualAddress> {
+        self.range
     }
 
     pub fn tag(&self) -> &Tag {
         &self.tag
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FreeRange {
-    base: PageAlignedVirtualAddress,
-    pages: NonZeroUsize,
-}
-
-impl FreeRange {
-    pub const fn base(&self) -> PageAlignedVirtualAddress {
-        self.base
+    const fn unguarded(range: Range, tag: Tag) -> Self {
+        Self {
+            reserved: range,
+            range,
+            tag,
+        }
     }
 
-    pub const fn pages(&self) -> NonZeroUsize {
-        self.pages
+    fn from_bounds(
+        reserved_start: PageAlignedVirtualAddress,
+        start: PageAlignedVirtualAddress,
+        end: PageAlignedVirtualAddress,
+        tag: Tag,
+    ) -> Option<Self> {
+        Some(Self {
+            reserved: MemoryRange::from_bounds(reserved_start, end)?,
+            range: MemoryRange::from_bounds(start, end)?,
+            tag,
+        })
     }
 
-    pub const fn end_va(&self) -> VirtualAddress {
-        VirtualAddress::new(self.base.as_usize() + self.pages.get() * PAGE_SIZE)
+    fn is_unguarded(&self) -> bool {
+        self.reserved.start() == self.range.start()
+    }
+
+    fn absorb(&mut self, next: Range) {
+        if let (Some(reserved), Some(range)) = (self.reserved.merge(&next), self.range.merge(&next))
+        {
+            self.reserved = reserved;
+            self.range = range;
+        }
     }
 }
 
@@ -138,6 +127,19 @@ struct Replacement<Tag: Clone> {
     right: Option<AllocatedRange<Tag>>,
 }
 
+struct LeftEdge<Tag: Clone> {
+    lo: usize,
+    reserved_start: PageAlignedVirtualAddress,
+    start: PageAlignedVirtualAddress,
+    left: Option<AllocatedRange<Tag>>,
+}
+
+struct RightEdge<Tag: Clone> {
+    hi: usize,
+    end: PageAlignedVirtualAddress,
+    right: Option<AllocatedRange<Tag>>,
+}
+
 impl<Tag: Clone> Replacement<Tag> {
     fn additional(&self) -> usize {
         let inserted = 1 + usize::from(self.left.is_some()) + usize::from(self.right.is_some());
@@ -146,8 +148,8 @@ impl<Tag: Clone> Replacement<Tag> {
     }
 }
 
-/// First-fit аллокатор VA-диапазонов. `free` принимает `base` и `size_bytes` в точности
-/// как у выданного диапазона - иное сочетание отказывает [`RangeError::NotFound`].
+/// First-fit аллокатор VA-диапазонов. `free` принимает диапазон, в точности равный
+/// выданному - иной отказывает [`RangeError::NotFound`].
 /// Освобождённый диапазон сразу сливается с соседними свободными.
 ///
 /// Выданный диапазон делится на части через [`split`](RangeAllocator::split) и
@@ -156,37 +158,23 @@ impl<Tag: Clone> Replacement<Tag> {
 /// диапазонов подряд заменяет одним [`replace`](RangeAllocator::replace). Остатки
 /// разрезания сохраняют тег исходного диапазона.
 pub struct RangeAllocator<Tag: Clone> {
-    arena_start: PageAlignedVirtualAddress,
-    arena_end: VirtualAddress,
-    free_ranges: Vec<FreeRange>,
+    arena: Range,
+    free_ranges: Vec<Range>,
     allocated: Vec<AllocatedRange<Tag>>,
     capacity: usize,
 }
 
 impl<Tag: Clone> RangeAllocator<Tag> {
-    pub fn new(start: PageAlignedVirtualAddress, end: VirtualAddress) -> Self {
-        Self::with_capacity(start, end, DEFAULT_LIVE_REGION_CAPACITY)
+    pub fn new(arena: MemoryRange<PageAlignedVirtualAddress>) -> Self {
+        Self::with_capacity(arena, DEFAULT_LIVE_REGION_CAPACITY)
     }
 
-    pub fn with_capacity(
-        start: PageAlignedVirtualAddress,
-        end: VirtualAddress,
-        capacity: usize,
-    ) -> Self {
-        let has_initial_free_range = end.as_usize() > start.as_usize();
-        let mut free_ranges = Vec::with_capacity(Self::preallocated_free_ranges(
-            capacity,
-            has_initial_free_range,
-        ));
-        if has_initial_free_range {
-            let pages = (end.as_usize() - start.as_usize()) / PAGE_SIZE;
-            if let Some(pages) = NonZeroUsize::new(pages) {
-                free_ranges.push(FreeRange { base: start, pages });
-            }
-        }
+    pub fn with_capacity(arena: MemoryRange<PageAlignedVirtualAddress>, capacity: usize) -> Self {
+        let mut free_ranges = Vec::with_capacity(Self::preallocated_free_ranges(capacity));
+        free_ranges.push(arena);
+
         Self {
-            arena_start: start,
-            arena_end: end,
+            arena,
             free_ranges,
             allocated: Vec::with_capacity(Self::preallocated_live_regions(capacity)),
             capacity,
@@ -201,11 +189,7 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         }
     }
 
-    const fn preallocated_free_ranges(capacity: usize, has_initial_free_range: bool) -> usize {
-        if !has_initial_free_range {
-            return 0;
-        }
-
+    const fn preallocated_free_ranges(capacity: usize) -> usize {
         let max_free_ranges = capacity.saturating_add(1);
         if max_free_ranges < DEFAULT_PREALLOCATED_FREE_RANGES {
             max_free_ranges
@@ -214,12 +198,8 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         }
     }
 
-    pub fn arena_start(&self) -> PageAlignedVirtualAddress {
-        self.arena_start
-    }
-
-    pub fn arena_end(&self) -> VirtualAddress {
-        self.arena_end
+    pub fn arena(&self) -> MemoryRange<PageAlignedVirtualAddress> {
+        self.arena
     }
 
     pub fn live_count(&self) -> usize {
@@ -230,7 +210,7 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         &self.allocated
     }
 
-    pub fn free_ranges(&self) -> &[FreeRange] {
+    pub fn free_ranges(&self) -> &[MemoryRange<PageAlignedVirtualAddress>] {
         &self.free_ranges
     }
 
@@ -261,116 +241,83 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         guard_pages: usize,
         tag: Tag,
     ) -> Result<AllocatedRange<Tag>, AllocateError> {
-        let requested_pages = pages_of(size_bytes).ok_or(AllocateError::UnalignedSize)?;
-        let reserved_pages = requested_pages
-            .checked_add(guard_pages)
+        if page_round_up(size_bytes) != Some(size_bytes) {
+            return Err(AllocateError::UnalignedSize);
+        }
+        let guard = guard_pages
+            .checked_mul(PAGE_SIZE.get())
             .ok_or(AllocateError::NotEnoughSpace)?;
         self.ensure_free_slot()?;
 
-        // `None` в остатке означает точное совпадение с запрошенным размером.
-        let (idx, reserved_base, remainder) = self
+        let (idx, (reserved, range)) = self
             .free_ranges
             .iter()
             .enumerate()
-            .find_map(|(i, r)| {
-                let remainder = r.pages.get().checked_sub(reserved_pages.get())?;
-                Some((i, r.base, NonZeroUsize::new(remainder)))
-            })
+            .find_map(|(idx, free)| Some((idx, place_guarded(free, guard, size_bytes)?)))
             .ok_or(AllocateError::NotEnoughSpace)?;
-
-        match remainder {
-            None => {
-                self.free_ranges.remove(idx);
-            }
-            Some(remainder) => {
-                // Сдвигаем свободный хвост вправо - сортировка сохраняется без resort-а.
-                if let Some(free) = self.free_ranges.get_mut(idx) {
-                    free.base = free.base.add_blocks(reserved_pages.get());
-                    free.pages = remainder;
-                }
-            }
-        }
-
-        let picked_base = reserved_base.add_blocks(guard_pages);
-        let allocated = AllocatedRange {
-            reserved_base,
-            guard_pages,
-            base: picked_base,
-            pages: requested_pages,
-            tag,
-        };
-
-        Ok(self.insert_allocated(allocated))
-    }
-
-    /// Выдаёт диапазон `[base, base + size_bytes)`, который целиком лежит внутри одного
-    /// свободного диапазона арены. Иначе - [`AllocateError::Occupied`].
-    pub fn allocate_at(
-        &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
-        tag: Tag,
-    ) -> Result<AllocatedRange<Tag>, AllocateError> {
-        let pages = pages_of(size_bytes).ok_or(AllocateError::UnalignedSize)?;
-        self.ensure_free_slot()?;
-        let idx = self
-            .free_index_containing(base, pages)
-            .ok_or(AllocateError::Occupied)?;
-        self.cut_free_range(idx, base, pages);
+        self.cut_free_range(idx, reserved);
 
         Ok(self.insert_allocated(AllocatedRange {
-            reserved_base: base,
-            guard_pages: 0,
-            base,
-            pages,
+            reserved,
+            range,
             tag,
         }))
     }
 
+    /// Выдаёт `range`, который целиком лежит внутри одного свободного диапазона арены.
+    /// Иначе - [`AllocateError::Occupied`].
+    pub fn allocate_at(
+        &mut self,
+        range: MemoryRange<PageAlignedVirtualAddress>,
+        tag: Tag,
+    ) -> Result<AllocatedRange<Tag>, AllocateError> {
+        self.ensure_free_slot()?;
+        let idx = self
+            .free_index_containing(range)
+            .ok_or(AllocateError::Occupied)?;
+        self.cut_free_range(idx, range);
+
+        Ok(self.insert_allocated(AllocatedRange::unguarded(range, tag)))
+    }
+
     pub fn free(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<AllocatedRange<Tag>, RangeError> {
-        let idx = self.find_exact(base, size_bytes)?;
+        let idx = self.find_exact(range)?;
         let removed = self.allocated.remove(idx);
-        self.insert_free(
-            removed.reserved_base,
-            removed.pages.saturating_add(removed.guard_pages),
-        );
+        self.insert_free(removed.reserved);
+
         Ok(removed)
     }
 
     pub fn lookup(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<&AllocatedRange<Tag>, RangeError> {
-        let idx = self.find_exact(base, size_bytes)?;
+        let idx = self.find_exact(range)?;
+
         self.allocated.get(idx).ok_or(RangeError::NotFound)
     }
 
     /// Выданный диапазон, который без учёта своих защитных страниц целиком содержит
-    /// `[base, base + size_bytes)`. Размер, не кратный странице, даёт
-    /// [`RangeError::UnalignedSize`], отсутствие такого диапазона - [`RangeError::NotFound`].
+    /// `range`. Отсутствие такого диапазона даёт [`RangeError::NotFound`].
     pub fn lookup_containing(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<&AllocatedRange<Tag>, RangeError> {
-        match self.covering_indices(base, size_bytes)? {
+        match self.covering_indices(range)? {
             (first, last) if first == last => self.allocated.get(first).ok_or(RangeError::NotFound),
             _ => Err(RangeError::NotFound),
         }
     }
 
-    /// Тег выданного диапазона с той же базой и размером для правки на месте.
+    /// Тег выданного диапазона, равного `range`, для правки на месте.
     pub fn tag_mut(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<&mut Tag, RangeError> {
-        let idx = self.find_exact(base, size_bytes)?;
+        let idx = self.find_exact(range)?;
         let region = self.allocated.get_mut(idx).ok_or(RangeError::NotFound)?;
 
         Ok(&mut region.tag)
@@ -380,39 +327,35 @@ impl<Tag: Clone> RangeAllocator<Tag> {
     /// Вызывающий проверяет место до затрат, которые нужны для тега поддиапазона.
     pub fn ensure_split_room(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), RangeError> {
-        let replacement = self.plan_within_one(base, size_bytes)?;
+        let replacement = self.plan_within_one(range)?;
 
         self.ensure_room(replacement.additional())
     }
 
-    /// Выделяет поддиапазон `[base, base + size_bytes)` выданного диапазона в отдельный
-    /// диапазон с тегом `tag`. Защитные страницы исходного диапазона остаются у части с его
-    /// базой. Остатки слева и справа требуют места в таблице, и при отказе таблицы не
-    /// меняются.
+    /// Выделяет поддиапазон `range` выданного диапазона в отдельный диапазон с тегом
+    /// `tag`. Защитные страницы исходного диапазона остаются у части с его базой. Остатки
+    /// слева и справа требуют места в таблице, и при отказе таблицы не меняются.
     pub fn split(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         tag: Tag,
     ) -> Result<AllocatedRange<Tag>, RangeError> {
-        let replacement = self.plan_within_one(base, size_bytes)?;
+        let replacement = self.plan_within_one(range)?;
         self.ensure_room(replacement.additional())?;
 
         Ok(self.apply(replacement, tag))
     }
 
-    /// Возвращает в арену поддиапазон `[base, base + size_bytes)` выданного диапазона.
-    /// Остатки слева и справа требуют места в таблице сверх освобождённого диапазона, и
-    /// при отказе таблицы не меняются.
+    /// Возвращает в арену поддиапазон `range` выданного диапазона. Остатки слева и справа
+    /// требуют места в таблице сверх освобождённого диапазона, и при отказе таблицы не
+    /// меняются.
     pub fn free_subrange(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<(), RangeError> {
-        let replacement = self.plan_within_one(base, size_bytes)?;
+        let replacement = self.plan_within_one(range)?;
         self.ensure_room(replacement.additional().saturating_sub(1))?;
 
         let tag = self
@@ -425,24 +368,20 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         self.apply(replacement, tag);
 
         let removed = self.allocated.remove(idx);
-        self.insert_free(
-            removed.reserved_base,
-            removed.pages.saturating_add(removed.guard_pages),
-        );
+        self.insert_free(removed.reserved);
 
         Ok(())
     }
 
-    /// Сливает выданный диапазон с той же базой и размером с соседними вплотную
-    /// диапазонами без защитных страниц, для тегов которых `mergeable` истинен. Итоговый
-    /// диапазон получает тег левого из слитых.
+    /// Сливает выданный диапазон, равный `range`, с соседними вплотную диапазонами без
+    /// защитных страниц, для тегов которых `mergeable` истинен. Итоговый диапазон получает
+    /// тег левого из слитых.
     pub fn merge_neighbors(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         mergeable: impl Fn(&Tag) -> bool,
     ) -> Result<AllocatedRange<Tag>, RangeError> {
-        let mut idx = self.find_exact(base, size_bytes)?;
+        let mut idx = self.find_exact(range)?;
         let right_idx = idx + 1;
         if let (Some(region), Some(right)) =
             (self.allocated.get(idx), self.allocated.get(right_idx))
@@ -451,7 +390,7 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         {
             let right = self.allocated.remove(right_idx);
             if let Some(region) = self.allocated.get_mut(idx) {
-                region.pages = region.pages.saturating_add(right.pages.get());
+                region.absorb(right.range);
             }
         }
         if let Some(left_idx) = idx.checked_sub(1)
@@ -462,7 +401,7 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         {
             let region = self.allocated.remove(idx);
             if let Some(left) = self.allocated.get_mut(left_idx) {
-                left.pages = left.pages.saturating_add(region.pages.get());
+                left.absorb(region.range);
             }
             idx = left_idx;
         }
@@ -470,32 +409,25 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         self.allocated.get(idx).cloned().ok_or(RangeError::NotFound)
     }
 
-    /// Выданные диапазоны, которые вплотную покрывают `[base, base + size_bytes)`. Страница
-    /// диапазона вне выданных диапазонов, в том числе защитная, даёт [`RangeError::NotFound`].
+    /// Выданные диапазоны, которые вплотную покрывают `range`. Страница `range` вне
+    /// выданных диапазонов, в том числе защитная, даёт [`RangeError::NotFound`].
     pub fn covering(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
     ) -> Result<&[AllocatedRange<Tag>], RangeError> {
-        let (first, last) = self.covering_indices(base, size_bytes)?;
+        let (first, last) = self.covering_indices(range)?;
 
         self.allocated.get(first..=last).ok_or(RangeError::NotFound)
     }
 
-    /// Выданные диапазоны, которые целиком лежат в `[base, base + size_bytes)`.
-    pub fn within(
-        &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
-    ) -> &[AllocatedRange<Tag>] {
-        let start = base.as_usize();
-        let end = start.saturating_add(size_bytes.get());
+    /// Выданные диапазоны, которые целиком лежат в `range`.
+    pub fn within(&self, range: MemoryRange<PageAlignedVirtualAddress>) -> &[AllocatedRange<Tag>] {
         let first = self
             .allocated
-            .partition_point(|r| r.base.as_usize() < start);
+            .partition_point(|r| r.range.start() < range.start());
         let stop = self
             .allocated
-            .partition_point(|r| r.end_va().as_usize() <= end);
+            .partition_point(|r| r.range.end() <= range.end());
 
         self.allocated
             .get(first..stop.max(first))
@@ -505,31 +437,29 @@ impl<Tag: Clone> RangeAllocator<Tag> {
     /// Отказывает так же, как [`replace`](Self::replace) того же диапазона, не меняя таблиц.
     pub fn ensure_replace_room(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         mergeable: impl Fn(&Tag) -> bool,
     ) -> Result<(), RangeError> {
-        let replacement = self.plan_replacement(base, size_bytes, mergeable)?;
+        let replacement = self.plan_replacement(range, mergeable)?;
 
         self.ensure_room(replacement.additional())
     }
 
-    /// Заменяет выданные диапазоны, которые вплотную покрывают `[base, base + size_bytes)`,
-    /// одним диапазоном с тегом `tag`. Остатки краевых диапазонов сохраняют их теги. Новый
-    /// диапазон сливается с остатками и соседними вплотную диапазонами без защитных страниц,
-    /// для тегов которых `mergeable` истинен. Место в таблице считается по итогу слияния.
+    /// Заменяет выданные диапазоны, которые вплотную покрывают `range`, одним диапазоном с
+    /// тегом `tag`. Остатки краевых диапазонов сохраняют их теги. Новый диапазон сливается
+    /// с остатками и соседними вплотную диапазонами без защитных страниц, для тегов
+    /// которых `mergeable` истинен. Место в таблице считается по итогу слияния.
     ///
     /// `prepare` получает покрывающие диапазоны после проверки места и до изменения таблиц.
     /// Отказ проверки либо `prepare` таблицы не меняет.
     pub fn replace<E: From<RangeError>>(
         &mut self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: MemoryRange<PageAlignedVirtualAddress>,
         tag: Tag,
         mergeable: impl Fn(&Tag) -> bool,
         prepare: impl FnOnce(&[AllocatedRange<Tag>]) -> Result<(), E>,
     ) -> Result<AllocatedRange<Tag>, E> {
-        let replacement = self.plan_replacement(base, size_bytes, mergeable)?;
+        let replacement = self.plan_replacement(range, mergeable)?;
         self.ensure_room(replacement.additional())?;
         prepare(
             self.allocated
@@ -540,40 +470,31 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         Ok(self.apply(replacement, tag))
     }
 
-    fn covering_indices(
-        &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
-    ) -> Result<(usize, usize), RangeError> {
-        pages_of(size_bytes).ok_or(RangeError::UnalignedSize)?;
-        let start = base.as_usize();
-        let end = start
-            .checked_add(size_bytes.get())
-            .ok_or(RangeError::NotFound)?;
+    fn covering_indices(&self, range: Range) -> Result<(usize, usize), RangeError> {
         let first = self
             .allocated
-            .partition_point(|r| r.base.as_usize() <= start)
+            .partition_point(|r| r.range.start() <= range.start())
             .checked_sub(1)
             .ok_or(RangeError::NotFound)?;
         let mut covered = self
             .allocated
             .get(first)
             .ok_or(RangeError::NotFound)?
-            .end_va()
-            .as_usize();
-        if covered <= start {
+            .range
+            .end();
+        if covered <= range.start() {
             return Err(RangeError::NotFound);
         }
 
         let mut last = first;
-        while covered < end {
+        while covered < range.end() {
             let next = self.allocated.get(last + 1).ok_or(RangeError::NotFound)?;
             // Защитные страницы лежат под базой диапазона, и его база дальше `covered`.
-            if next.base.as_usize() != covered {
+            if next.range.start() != covered {
                 return Err(RangeError::NotFound);
             }
 
-            covered = next.end_va().as_usize();
+            covered = next.range.end();
             last += 1;
         }
 
@@ -582,83 +503,99 @@ impl<Tag: Clone> RangeAllocator<Tag> {
 
     fn plan_replacement(
         &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
+        range: Range,
         mergeable: impl Fn(&Tag) -> bool,
     ) -> Result<Replacement<Tag>, RangeError> {
-        let (first_idx, last_idx) = self.covering_indices(base, size_bytes)?;
+        let (first_idx, last_idx) = self.covering_indices(range)?;
+        let left = self.plan_left_edge(first_idx, range.start(), &mergeable)?;
+        let right = self.plan_right_edge(last_idx, range.end(), &mergeable)?;
+        let middle = AllocatedRange::from_bounds(left.reserved_start, left.start, right.end, ())
+            .ok_or(RangeError::NotFound)?;
+
+        Ok(Replacement {
+            lo: left.lo,
+            hi: right.hi,
+            covering: first_idx..=last_idx,
+            left: left.left,
+            middle,
+            right: right.right,
+        })
+    }
+
+    fn plan_left_edge(
+        &self,
+        first_idx: usize,
+        start: PageAlignedVirtualAddress,
+        mergeable: &impl Fn(&Tag) -> bool,
+    ) -> Result<LeftEdge<Tag>, RangeError> {
         let first = self.allocated.get(first_idx).ok_or(RangeError::NotFound)?;
-        let last = self.allocated.get(last_idx).ok_or(RangeError::NotFound)?;
-        let end = base.add_blocks(size_bytes.get() / PAGE_SIZE);
-        let (mut lo, mut hi) = (first_idx, last_idx);
-        let (mut start, mut finish) = (base, end);
-        let (mut reserved_base, mut guard_pages) = (first.reserved_base, first.guard_pages);
-        let mut left = NonZeroUsize::new((base.as_usize() - first.base.as_usize()) / PAGE_SIZE)
-            .map(|pages| AllocatedRange {
-                pages,
-                ..first.clone()
-            });
-        let mut right = NonZeroUsize::new((last.end_va().as_usize() - end.as_usize()) / PAGE_SIZE)
-            .map(|pages| AllocatedRange {
-                reserved_base: end,
-                guard_pages: 0,
-                base: end,
-                pages,
-                tag: last.tag.clone(),
-            });
+        let mut lo = first_idx;
+        let (mut reserved_start, mut new_start) = (first.reserved.start(), start);
+        let mut left = AllocatedRange::from_bounds(
+            first.reserved.start(),
+            first.range.start(),
+            start,
+            first.tag.clone(),
+        );
 
         if left.is_some() {
             if mergeable(&first.tag) {
-                start = first.base;
+                new_start = first.range.start();
                 left = None;
             } else {
-                reserved_base = base;
-                guard_pages = 0;
+                reserved_start = start;
             }
         }
 
         if left.is_none()
-            && guard_pages == 0
+            && reserved_start == new_start
             && let Some(prev) = lo.checked_sub(1).and_then(|idx| self.allocated.get(idx))
-            && prev.end_va().as_usize() == start.as_usize()
+            && prev.range.end() == new_start
             && mergeable(&prev.tag)
         {
             lo -= 1;
-            start = prev.base;
-            reserved_base = prev.reserved_base;
-            guard_pages = prev.guard_pages;
+            new_start = prev.range.start();
+            reserved_start = prev.reserved.start();
         }
 
+        Ok(LeftEdge {
+            lo,
+            reserved_start,
+            start: new_start,
+            left,
+        })
+    }
+
+    fn plan_right_edge(
+        &self,
+        last_idx: usize,
+        end: PageAlignedVirtualAddress,
+        mergeable: &impl Fn(&Tag) -> bool,
+    ) -> Result<RightEdge<Tag>, RangeError> {
+        let last = self.allocated.get(last_idx).ok_or(RangeError::NotFound)?;
+        let mut hi = last_idx;
+        let mut finish = end;
+        let mut right = MemoryRange::from_bounds(end, last.range.end())
+            .map(|part| AllocatedRange::unguarded(part, last.tag.clone()));
+
         if right.is_some() && mergeable(&last.tag) {
-            finish = last.base.add_blocks(last.pages.get());
+            finish = last.range.end();
             right = None;
         }
 
         if right.is_none()
             && let Some(next) = self.allocated.get(hi + 1)
-            && next.guard_pages == 0
-            && next.base.as_usize() == finish.as_usize()
+            && next.is_unguarded()
+            && next.range.start() == finish
             && mergeable(&next.tag)
         {
             hi += 1;
-            finish = next.base.add_blocks(next.pages.get());
+            finish = next.range.end();
         }
 
-        let pages = NonZeroUsize::new((finish.as_usize() - start.as_usize()) / PAGE_SIZE)
-            .ok_or(RangeError::NotFound)?;
-
-        Ok(Replacement {
-            lo,
+        Ok(RightEdge {
             hi,
-            covering: first_idx..=last_idx,
-            left,
-            middle: AllocatedRange {
-                reserved_base,
-                guard_pages,
-                base: start,
-                pages,
-                tag: (),
-            },
+            end: finish,
             right,
         })
     }
@@ -671,29 +608,16 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         Ok(())
     }
 
-    fn plan_within_one(
-        &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
-    ) -> Result<Replacement<Tag>, RangeError> {
-        self.lookup_containing(base, size_bytes)?;
+    fn plan_within_one(&self, range: Range) -> Result<Replacement<Tag>, RangeError> {
+        self.lookup_containing(range)?;
 
-        self.plan_replacement(base, size_bytes, |_| false)
+        self.plan_replacement(range, |_| false)
     }
 
     fn apply(&mut self, replacement: Replacement<Tag>, tag: Tag) -> AllocatedRange<Tag> {
-        let AllocatedRange {
-            reserved_base,
-            guard_pages,
-            base,
-            pages,
-            ..
-        } = replacement.middle;
         let middle = AllocatedRange {
-            reserved_base,
-            guard_pages,
-            base,
-            pages,
+            reserved: replacement.middle.reserved,
+            range: replacement.middle.range,
             tag,
         };
         let replaced = middle.clone();
@@ -710,48 +634,29 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         replaced
     }
 
-    fn free_index_containing(
-        &self,
-        base: PageAlignedVirtualAddress,
-        pages: NonZeroUsize,
-    ) -> Option<usize> {
-        let start = base.as_usize();
-        let end = start.checked_add(pages.get().checked_mul(PAGE_SIZE)?)?;
+    fn free_index_containing(&self, range: Range) -> Option<usize> {
         let idx = self
             .free_ranges
-            .partition_point(|r| r.base.as_usize() <= start)
+            .partition_point(|free| free.start() <= range.start())
             .checked_sub(1)?;
-        let free = self.free_ranges.get(idx)?;
 
-        (end <= free.end_va().as_usize()).then_some(idx)
+        self.free_ranges
+            .get(idx)?
+            .contains_range(&range)
+            .then_some(idx)
     }
 
-    fn cut_free_range(&mut self, idx: usize, base: PageAlignedVirtualAddress, pages: NonZeroUsize) {
+    fn cut_free_range(&mut self, idx: usize, range: Range) {
         let Some(free) = self.free_ranges.get(idx).copied() else {
             return;
         };
-        let end = base.add_blocks(pages.get());
-        let left = NonZeroUsize::new((base.as_usize() - free.base.as_usize()) / PAGE_SIZE);
-        let right = NonZeroUsize::new((free.end_va().as_usize() - end.as_usize()) / PAGE_SIZE)
-            .map(|pages| FreeRange { base: end, pages });
-        match (left, right) {
-            (None, None) => {
-                self.free_ranges.remove(idx);
-            }
-            (Some(left), right) => {
-                if let Some(free) = self.free_ranges.get_mut(idx) {
-                    free.pages = left;
-                }
-                if let Some(right) = right {
-                    self.free_ranges.insert(idx + 1, right);
-                }
-            }
-            (None, Some(right)) => {
-                if let Some(free) = self.free_ranges.get_mut(idx) {
-                    *free = right;
-                }
-            }
-        }
+        let left = MemoryRange::from_bounds(free.start(), range.start());
+        let right = MemoryRange::from_bounds(range.end(), free.end());
+
+        drop(
+            self.free_ranges
+                .splice(idx..=idx, [left, right].into_iter().flatten()),
+        );
     }
 
     fn insert_allocated(&mut self, allocated: AllocatedRange<Tag>) -> AllocatedRange<Tag> {
@@ -759,7 +664,7 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         // Совпадение невозможно: диапазон был свободен.
         let pos = match self
             .allocated
-            .binary_search_by_key(&allocated.base.as_usize(), |r| r.base.as_usize())
+            .binary_search_by_key(&allocated.range.start(), |r| r.range.start())
         {
             Ok(pos) | Err(pos) => pos,
         };
@@ -768,90 +673,84 @@ impl<Tag: Clone> RangeAllocator<Tag> {
         returned
     }
 
-    fn find_exact(
-        &self,
-        base: PageAlignedVirtualAddress,
-        size_bytes: NonZeroUsize,
-    ) -> Result<usize, RangeError> {
-        let requested_pages = pages_of(size_bytes).ok_or(RangeError::UnalignedSize)?;
+    fn find_exact(&self, range: Range) -> Result<usize, RangeError> {
         let idx = self
             .allocated
-            .binary_search_by_key(&base.as_usize(), |r| r.base.as_usize())
+            .binary_search_by_key(&range.start(), |r| r.range.start())
             .map_err(|_| RangeError::NotFound)?;
         let region = self.allocated.get(idx).ok_or(RangeError::NotFound)?;
-        if region.pages != requested_pages {
+        if region.range != range {
             return Err(RangeError::NotFound);
         }
+
         Ok(idx)
     }
 
-    fn insert_free(&mut self, base: PageAlignedVirtualAddress, pages: NonZeroUsize) {
-        let base_usize = base.as_usize();
-        let end_usize = base_usize + pages.get() * PAGE_SIZE;
+    fn insert_free(&mut self, range: Range) {
         let pos = self
             .free_ranges
-            .partition_point(|r| r.base.as_usize() < base_usize);
-
-        let left_index = pos.checked_sub(1);
-        let touches_left = left_index.is_some_and(|i| {
-            self.free_ranges
-                .get(i)
-                .is_some_and(|r| r.end_va().as_usize() == base_usize)
-        });
-        let touches_right = self
+            .partition_point(|free| free.start() < range.start());
+        let (mut lo, mut hi, mut merged) = (pos, pos, range);
+        if let Some(left_idx) = pos.checked_sub(1)
+            && let Some(joined) = self
+                .free_ranges
+                .get(left_idx)
+                .and_then(|left| left.merge(&merged))
+        {
+            (lo, merged) = (left_idx, joined);
+        }
+        if let Some(joined) = self
             .free_ranges
             .get(pos)
-            .is_some_and(|r| r.base.as_usize() == end_usize);
-
-        match (left_index.filter(|_| touches_left), touches_right) {
-            (Some(left_index), true) => {
-                // touches_right истинен только когда get(pos) вернул элемент.
-                let right_pages = self.free_ranges.get(pos).map_or(0, |r| r.pages.get());
-                if let Some(left) = self.free_ranges.get_mut(left_index) {
-                    left.pages = left
-                        .pages
-                        .saturating_add(pages.get())
-                        .saturating_add(right_pages);
-                }
-                self.free_ranges.remove(pos);
-            }
-            (Some(left_index), false) => {
-                if let Some(left) = self.free_ranges.get_mut(left_index) {
-                    left.pages = left.pages.saturating_add(pages.get());
-                }
-            }
-            (None, true) => {
-                if let Some(right) = self.free_ranges.get_mut(pos) {
-                    right.base = base;
-                    right.pages = right.pages.saturating_add(pages.get());
-                }
-            }
-            (None, false) => {
-                self.free_ranges.insert(pos, FreeRange { base, pages });
-            }
+            .and_then(|right| right.merge(&merged))
+        {
+            (hi, merged) = (pos + 1, joined);
         }
+
+        drop(self.free_ranges.splice(lo..hi, [merged]));
     }
+}
+
+fn place_guarded(free: &Range, guard: usize, size_bytes: NonZeroUsize) -> Option<(Range, Range)> {
+    let start = match NonZeroUsize::new(guard) {
+        Some(guard) => MemoryRange::new(free.start(), guard)?.end(),
+        None => free.start(),
+    };
+    let range = MemoryRange::new(start, size_bytes)?;
+    let reserved = MemoryRange::from_bounds(free.start(), range.end())?;
+
+    free.contains_range(&reserved).then_some((reserved, range))
 }
 
 fn adjacent_without_guard<Tag: Clone>(
     left: &AllocatedRange<Tag>,
     right: &AllocatedRange<Tag>,
 ) -> bool {
-    right.guard_pages == 0 && left.end_va().as_usize() == right.base.as_usize()
+    right.is_unguarded() && left.range.end() == right.range.start()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const PAGE_SIZE: usize = crate::PAGE_SIZE.get();
     const REGION_START: usize = 0x4000_0000;
     const REGION_END: usize = 0x8000_0000;
 
-    fn allocator() -> RangeAllocator<u32> {
-        RangeAllocator::new(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_END),
+    fn span(start: usize, end: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+        MemoryRange::from_bounds(
+            PageAlignedVirtualAddress::from_usize(start).unwrap(),
+            PageAlignedVirtualAddress::from_usize(end).unwrap(),
         )
+        .unwrap()
+    }
+
+    fn pages(first: usize, count: usize) -> MemoryRange<PageAlignedVirtualAddress> {
+        MemoryRange::new(page_va(first), nz(count * PAGE_SIZE)).unwrap()
+    }
+
+    fn allocator() -> RangeAllocator<u32> {
+        RangeAllocator::new(span(REGION_START, REGION_END))
     }
 
     fn nz(value: usize) -> NonZeroUsize {
@@ -859,12 +758,8 @@ mod tests {
     }
 
     fn total_pages<Tag: Clone>(a: &RangeAllocator<Tag>) -> usize {
-        let f: usize = a.free_ranges().iter().map(|r| r.pages().get()).sum();
-        let l: usize = a
-            .allocated()
-            .iter()
-            .map(|r| r.pages().get() + r.guard_pages)
-            .sum();
+        let f: usize = a.free_ranges().iter().map(MemoryRange::page_count).sum();
+        let l: usize = a.allocated().iter().map(|r| r.reserved.page_count()).sum();
         f + l
     }
 
@@ -883,11 +778,8 @@ mod tests {
             "default allocator should preallocate a few live-region slots"
         );
 
-        let small: RangeAllocator<u32> = RangeAllocator::with_capacity(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_END),
-            2,
-        );
+        let small: RangeAllocator<u32> =
+            RangeAllocator::with_capacity(span(REGION_START, REGION_END), 2);
         assert!(
             small.allocated.capacity() >= 2,
             "allocator should preallocate the requested small live-region limit"
@@ -895,29 +787,16 @@ mod tests {
     }
 
     #[test]
-    fn new_empty_arena_rejects_allocate() {
-        let mut a: RangeAllocator<u32> = RangeAllocator::new(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_START),
-        );
-        assert!(a.free_ranges().is_empty());
-        assert_eq!(
-            a.allocate(nz(PAGE_SIZE), 0),
-            Err(AllocateError::NotEnoughSpace)
-        );
-    }
-
-    #[test]
     fn allocate_takes_from_single_free_range() {
         let mut a = allocator();
         let r = a.allocate(nz(2 * PAGE_SIZE), 7).unwrap();
-        assert_eq!(r.base().as_usize(), REGION_START);
-        assert_eq!(r.pages().get(), 2);
+        assert_eq!(r.range().start().as_usize(), REGION_START);
+        assert_eq!(r.range().page_count(), 2);
         assert_eq!(*r.tag(), 7);
         assert_eq!(a.allocated().len(), 1);
         assert_eq!(a.free_ranges().len(), 1);
         assert_eq!(
-            a.free_ranges()[0].base().as_usize(),
+            a.free_ranges()[0].start().as_usize(),
             REGION_START + 2 * PAGE_SIZE
         );
     }
@@ -926,9 +805,8 @@ mod tests {
     fn allocate_then_lookup_finds_region() {
         let mut a = allocator();
         let r = a.allocate(nz(PAGE_SIZE), 42).unwrap();
-        let found = a.lookup(r.base(), nz(r.size_bytes())).unwrap();
-        assert_eq!(found.base(), r.base());
-        assert_eq!(found.pages(), r.pages());
+        let found = a.lookup(r.range()).unwrap();
+        assert_eq!(found.range(), r.range());
         assert_eq!(*found.tag(), 42);
     }
 
@@ -943,10 +821,8 @@ mod tests {
 
     #[test]
     fn allocate_returns_not_enough_space_when_arena_full() {
-        let mut a: RangeAllocator<u32> = RangeAllocator::new(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_START + 2 * PAGE_SIZE),
-        );
+        let mut a: RangeAllocator<u32> =
+            RangeAllocator::new(span(REGION_START, REGION_START + 2 * PAGE_SIZE));
         a.allocate(nz(PAGE_SIZE), 0).unwrap();
         a.allocate(nz(PAGE_SIZE), 0).unwrap();
         assert_eq!(
@@ -957,11 +833,8 @@ mod tests {
 
     #[test]
     fn allocate_returns_out_of_slots_when_capacity_reached() {
-        let mut a: RangeAllocator<u32> = RangeAllocator::with_capacity(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_END),
-            2,
-        );
+        let mut a: RangeAllocator<u32> =
+            RangeAllocator::with_capacity(span(REGION_START, REGION_END), 2);
         a.allocate(nz(PAGE_SIZE), 0).unwrap();
         assert_eq!(a.ensure_free_slot(), Ok(()));
         a.allocate(nz(PAGE_SIZE), 0).unwrap();
@@ -981,14 +854,14 @@ mod tests {
         let _rc = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let rd = a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
         let _re = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        a.free(rb.base(), nz(rb.size_bytes())).unwrap();
-        a.free(rd.base(), nz(rd.size_bytes())).unwrap();
+        a.free(rb.range()).unwrap();
+        a.free(rd.range()).unwrap();
         assert_eq!(a.free_ranges().len(), 3);
-        assert_eq!(a.free_ranges()[0].pages().get(), 3);
-        assert_eq!(a.free_ranges()[1].pages().get(), 2);
+        assert_eq!(a.free_ranges()[0].page_count(), 3);
+        assert_eq!(a.free_ranges()[1].page_count(), 2);
 
         let new = a.allocate(nz(2 * PAGE_SIZE), 9).unwrap();
-        assert_eq!(new.base(), rb.base());
+        assert_eq!(new.range().start(), rb.range().start());
     }
 
     #[test]
@@ -996,20 +869,21 @@ mod tests {
         let mut a = allocator();
         let r1 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let r2 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        assert_eq!(r2.base().as_usize(), r1.base().as_usize() + PAGE_SIZE);
+        assert_eq!(
+            r2.range().start().as_usize(),
+            r1.range().start().as_usize() + PAGE_SIZE
+        );
         assert_eq!(a.free_ranges().len(), 1);
         assert_eq!(
-            a.free_ranges()[0].base().as_usize(),
+            a.free_ranges()[0].start().as_usize(),
             REGION_START + 2 * PAGE_SIZE
         );
     }
 
     #[test]
     fn allocate_exact_match_consumes_whole_free_range() {
-        let mut a: RangeAllocator<u32> = RangeAllocator::new(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_START + 2 * PAGE_SIZE),
-        );
+        let mut a: RangeAllocator<u32> =
+            RangeAllocator::new(span(REGION_START, REGION_START + 2 * PAGE_SIZE));
         a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
         assert!(a.free_ranges().is_empty());
     }
@@ -1018,19 +892,20 @@ mod tests {
     fn guard_page_is_not_handed_to_next_allocation() {
         let mut a = allocator();
         let guarded = a.allocate_guarded(nz(2 * PAGE_SIZE), 1, 0).unwrap();
-        assert_eq!(guarded.base().as_usize(), REGION_START + PAGE_SIZE);
-        assert_eq!(guarded.pages().get(), 2);
+        assert_eq!(guarded.range().start().as_usize(), REGION_START + PAGE_SIZE);
+        assert_eq!(guarded.range().page_count(), 2);
 
         let next = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        assert_eq!(next.base().as_usize(), REGION_START + 3 * PAGE_SIZE);
+        assert_eq!(
+            next.range().start().as_usize(),
+            REGION_START + 3 * PAGE_SIZE
+        );
     }
 
     #[test]
     fn guarded_allocation_needs_room_for_guard_pages() {
-        let mut a: RangeAllocator<u32> = RangeAllocator::new(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_START + 2 * PAGE_SIZE),
-        );
+        let mut a: RangeAllocator<u32> =
+            RangeAllocator::new(span(REGION_START, REGION_START + 2 * PAGE_SIZE));
         assert_eq!(
             a.allocate_guarded(nz(2 * PAGE_SIZE), 1, 0),
             Err(AllocateError::NotEnoughSpace)
@@ -1048,47 +923,41 @@ mod tests {
         let guarded = a.allocate_guarded(nz(PAGE_SIZE), 1, 0).unwrap();
         assert_eq!(total_pages(&a), total);
 
-        a.free(guarded.base(), nz(guarded.size_bytes())).unwrap();
+        a.free(guarded.range()).unwrap();
         assert_eq!(total_pages(&a), total);
         assert_eq!(a.free_ranges().len(), 1);
         assert_eq!(
-            a.free_ranges()[0].base().as_usize(),
-            first.end_va().as_usize()
+            a.free_ranges()[0].start().as_usize(),
+            first.range().end().as_usize()
         );
 
-        a.free(first.base(), nz(first.size_bytes())).unwrap();
-        assert_eq!(a.free_ranges()[0].pages().get(), total);
+        a.free(first.range()).unwrap();
+        assert_eq!(a.free_ranges()[0].page_count(), total);
     }
 
     #[test]
     fn free_unknown_base_returns_not_found() {
         let mut a = allocator();
         let bogus = PageAlignedVirtualAddress::from_usize(REGION_START + 16 * PAGE_SIZE).unwrap();
-        assert_eq!(a.free(bogus, nz(PAGE_SIZE)), Err(RangeError::NotFound));
+        assert_eq!(
+            a.free(MemoryRange::new(bogus, nz(PAGE_SIZE)).unwrap()),
+            Err(RangeError::NotFound)
+        );
     }
 
     #[test]
     fn free_known_base_wrong_size_returns_not_found() {
         let mut a = allocator();
         let r = a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
-        assert_eq!(a.free(r.base(), nz(PAGE_SIZE)), Err(RangeError::NotFound));
-    }
-
-    #[test]
-    fn free_unaligned_size_rejected() {
-        let mut a = allocator();
-        let r = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        assert_eq!(
-            a.free(r.base(), nz(PAGE_SIZE + 1)),
-            Err(RangeError::UnalignedSize)
-        );
+        let head = MemoryRange::new(r.range().start(), nz(PAGE_SIZE)).unwrap();
+        assert_eq!(a.free(head), Err(RangeError::NotFound));
     }
 
     #[test]
     fn free_returns_tag_of_removed_region() {
         let mut a = allocator();
         let r = a.allocate(nz(PAGE_SIZE), 123).unwrap();
-        let removed = a.free(r.base(), nz(r.size_bytes())).unwrap();
+        let removed = a.free(r.range()).unwrap();
         assert_eq!(*removed.tag(), 123);
     }
 
@@ -1096,9 +965,9 @@ mod tests {
     fn free_then_allocate_reuses_va() {
         let mut a = allocator();
         let r = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        a.free(r.base(), nz(r.size_bytes())).unwrap();
+        a.free(r.range()).unwrap();
         let again = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        assert_eq!(again.base(), r.base());
+        assert_eq!(again.range().start(), r.range().start());
     }
 
     #[test]
@@ -1107,12 +976,12 @@ mod tests {
         let ra = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let rb = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         // Сначала освобождается B. Получится отдельный free между A и хвостом арены.
-        a.free(rb.base(), nz(rb.size_bytes())).unwrap();
+        a.free(rb.range()).unwrap();
         // free A: должен слиться вправо с диапазоном B (а тот в свою очередь
         // с хвостом арены) - итого один свободный диапазон.
-        a.free(ra.base(), nz(ra.size_bytes())).unwrap();
+        a.free(ra.range()).unwrap();
         assert_eq!(a.free_ranges().len(), 1);
-        assert_eq!(a.free_ranges()[0].base().as_usize(), REGION_START);
+        assert_eq!(a.free_ranges()[0].start().as_usize(), REGION_START);
     }
 
     #[test]
@@ -1122,9 +991,9 @@ mod tests {
         let rb = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         // free A первым -> coalesce справа невозможен (B ещё занят), но слева
         // тоже нет соседа: A на самом краю арены. Получаем отдельный free [A].
-        a.free(ra.base(), nz(ra.size_bytes())).unwrap();
+        a.free(ra.range()).unwrap();
         // free B: соседство справа (хвост арены) и слева (только что освобождённый A).
-        a.free(rb.base(), nz(rb.size_bytes())).unwrap();
+        a.free(rb.range()).unwrap();
         assert_eq!(a.free_ranges().len(), 1);
     }
 
@@ -1134,13 +1003,13 @@ mod tests {
         let ra = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let rb = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let rc = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        a.free(ra.base(), nz(ra.size_bytes())).unwrap();
-        a.free(rc.base(), nz(rc.size_bytes())).unwrap();
-        a.free(rb.base(), nz(rb.size_bytes())).unwrap();
+        a.free(ra.range()).unwrap();
+        a.free(rc.range()).unwrap();
+        a.free(rb.range()).unwrap();
         assert_eq!(a.free_ranges().len(), 1);
-        assert_eq!(a.free_ranges()[0].base().as_usize(), REGION_START);
+        assert_eq!(a.free_ranges()[0].start().as_usize(), REGION_START);
         assert_eq!(
-            a.free_ranges()[0].pages().get(),
+            a.free_ranges()[0].page_count(),
             arena_pages(REGION_START, REGION_END)
         );
     }
@@ -1159,7 +1028,7 @@ mod tests {
         let rb = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let _rc = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let free_count_before = a.free_ranges().len();
-        a.free(rb.base(), nz(rb.size_bytes())).unwrap();
+        a.free(rb.range()).unwrap();
         assert_eq!(a.free_ranges().len(), free_count_before + 1);
     }
 
@@ -1175,18 +1044,18 @@ mod tests {
         assert_eq!(total_pages(&a), total);
         let r3 = a.allocate(nz(4 * PAGE_SIZE), 0).unwrap();
         assert_eq!(total_pages(&a), total);
-        a.free(r2.base(), nz(r2.size_bytes())).unwrap();
+        a.free(r2.range()).unwrap();
         assert_eq!(total_pages(&a), total);
         let r4 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         assert_eq!(total_pages(&a), total);
-        a.free(r1.base(), nz(r1.size_bytes())).unwrap();
+        a.free(r1.range()).unwrap();
         assert_eq!(total_pages(&a), total);
-        a.free(r3.base(), nz(r3.size_bytes())).unwrap();
+        a.free(r3.range()).unwrap();
         assert_eq!(total_pages(&a), total);
-        a.free(r4.base(), nz(r4.size_bytes())).unwrap();
+        a.free(r4.range()).unwrap();
         assert_eq!(total_pages(&a), total);
         assert_eq!(a.free_ranges().len(), 1);
-        assert_eq!(a.free_ranges()[0].pages().get(), total);
+        assert_eq!(a.free_ranges()[0].page_count(), total);
     }
 
     #[test]
@@ -1197,13 +1066,12 @@ mod tests {
         let r3 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let r4 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let r5 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        a.free(r3.base(), nz(r3.size_bytes())).unwrap();
-        a.free(r1.base(), nz(r1.size_bytes())).unwrap();
-        a.free(r5.base(), nz(r5.size_bytes())).unwrap();
+        a.free(r3.range()).unwrap();
+        a.free(r1.range()).unwrap();
+        a.free(r5.range()).unwrap();
         let _ = (r2, r4);
         for w in a.free_ranges().windows(2) {
-            assert!(w[0].base().as_usize() < w[1].base().as_usize());
-            assert!(w[0].end_va().as_usize() < w[1].base().as_usize());
+            assert!(w[0].end() < w[1].start());
         }
     }
 
@@ -1213,11 +1081,11 @@ mod tests {
         let r1 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let r2 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let r3 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        a.free(r2.base(), nz(r2.size_bytes())).unwrap();
+        a.free(r2.range()).unwrap();
         let r4 = a.allocate(nz(PAGE_SIZE), 0).unwrap();
         let _ = (r1, r3, r4);
         for w in a.allocated().windows(2) {
-            assert!(w[0].base().as_usize() < w[1].base().as_usize());
+            assert!(w[0].range().start() < w[1].range().start());
         }
     }
 
@@ -1225,22 +1093,16 @@ mod tests {
     fn tag_mut_updates_existing_region() {
         let mut a = allocator();
         let r = a.allocate(nz(PAGE_SIZE), 1).unwrap();
-        *a.tag_mut(r.base(), nz(r.size_bytes())).unwrap() = 99;
-        assert_eq!(*a.lookup(r.base(), nz(r.size_bytes())).unwrap().tag(), 99);
+        *a.tag_mut(r.range()).unwrap() = 99;
+        assert_eq!(*a.lookup(r.range()).unwrap().tag(), 99);
     }
 
     #[test]
     fn tag_mut_rejects_partial_match() {
         let mut a = allocator();
         let r = a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
-        assert_eq!(
-            a.tag_mut(r.base(), nz(PAGE_SIZE)).err(),
-            Some(RangeError::NotFound)
-        );
-        assert_eq!(
-            a.tag_mut(r.base(), nz(PAGE_SIZE + 1)).err(),
-            Some(RangeError::UnalignedSize)
-        );
+        let head = MemoryRange::new(r.range().start(), nz(PAGE_SIZE)).unwrap();
+        assert_eq!(a.tag_mut(head).err(), Some(RangeError::NotFound));
     }
 
     fn page_va(page: usize) -> PageAlignedVirtualAddress {
@@ -1252,8 +1114,8 @@ mod tests {
             .iter()
             .map(|r| {
                 (
-                    (r.base().as_usize() - REGION_START) / PAGE_SIZE,
-                    r.pages().get(),
+                    (r.range().start().as_usize() - REGION_START) / PAGE_SIZE,
+                    r.range().page_count(),
                     *r.tag(),
                 )
             })
@@ -1261,41 +1123,40 @@ mod tests {
     }
 
     fn small_allocator(capacity: usize) -> RangeAllocator<u32> {
-        RangeAllocator::with_capacity(
-            PageAlignedVirtualAddress::from_usize(REGION_START).unwrap(),
-            VirtualAddress::new(REGION_END),
-            capacity,
-        )
+        RangeAllocator::with_capacity(span(REGION_START, REGION_END), capacity)
     }
 
     #[test]
     fn allocate_at_takes_range_inside_free_range() {
         let mut a = allocator();
-        let r = a.allocate_at(page_va(2), nz(3 * PAGE_SIZE), 5).unwrap();
-        assert_eq!(r.base(), page_va(2));
+        let r = a.allocate_at(pages(2, 3), 5).unwrap();
+        assert_eq!(r.range().start(), page_va(2));
         assert_eq!(layout_as_page_pages_tag(&a), [(2, 3, 5)]);
         assert_eq!(a.free_ranges().len(), 2);
         assert_eq!(total_pages(&a), arena_pages(REGION_START, REGION_END));
-        assert_eq!(a.allocate(nz(2 * PAGE_SIZE), 6).unwrap().base(), page_va(0));
-        assert_eq!(a.allocate(nz(PAGE_SIZE), 7).unwrap().base(), page_va(5));
+        assert_eq!(
+            a.allocate(nz(2 * PAGE_SIZE), 6).unwrap().range().start(),
+            page_va(0)
+        );
+        assert_eq!(
+            a.allocate(nz(PAGE_SIZE), 7).unwrap().range().start(),
+            page_va(5)
+        );
     }
 
     #[test]
     fn allocate_at_rejects_occupied_and_out_of_arena_ranges() {
         let mut a = allocator();
         a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
-        assert_eq!(
-            a.allocate_at(page_va(1), nz(2 * PAGE_SIZE), 1),
-            Err(AllocateError::Occupied)
-        );
+        assert_eq!(a.allocate_at(pages(1, 2), 1), Err(AllocateError::Occupied));
         let last = PageAlignedVirtualAddress::from_usize(REGION_END - PAGE_SIZE).unwrap();
         assert_eq!(
-            a.allocate_at(last, nz(2 * PAGE_SIZE), 1),
+            a.allocate_at(MemoryRange::new(last, nz(2 * PAGE_SIZE)).unwrap(), 1),
             Err(AllocateError::Occupied)
         );
         let below = PageAlignedVirtualAddress::from_usize(REGION_START - PAGE_SIZE).unwrap();
         assert_eq!(
-            a.allocate_at(below, nz(PAGE_SIZE), 1),
+            a.allocate_at(MemoryRange::new(below, nz(PAGE_SIZE)).unwrap(), 1),
             Err(AllocateError::Occupied)
         );
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 2, 0)]);
@@ -1310,11 +1171,11 @@ mod tests {
             (3, 1, &[(0, 3, 1), (3, 1, 2)]),
             (0, 4, &[(0, 4, 2)]),
         ];
-        for (offset, pages, expected) in cases {
+        for (offset, count, expected) in cases {
             let mut a = allocator();
             a.allocate(nz(4 * PAGE_SIZE), 1).unwrap();
-            let r = a.split(page_va(offset), nz(pages * PAGE_SIZE), 2).unwrap();
-            assert_eq!(r.base(), page_va(offset));
+            let r = a.split(pages(offset, count), 2).unwrap();
+            assert_eq!(r.range().start(), page_va(offset));
             assert_eq!(layout_as_page_pages_tag(&a), expected);
             assert_eq!(total_pages(&a), arena_pages(REGION_START, REGION_END));
         }
@@ -1326,16 +1187,13 @@ mod tests {
         a.allocate(nz(4 * PAGE_SIZE), 1).unwrap();
         let free_before = a.free_ranges().to_vec();
         assert_eq!(
-            a.ensure_split_room(page_va(1), nz(PAGE_SIZE)),
+            a.ensure_split_room(pages(1, 1)),
             Err(RangeError::OutOfSlots)
         );
-        assert_eq!(
-            a.split(page_va(1), nz(PAGE_SIZE), 2),
-            Err(RangeError::OutOfSlots)
-        );
+        assert_eq!(a.split(pages(1, 1), 2), Err(RangeError::OutOfSlots));
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 4, 1)]);
         assert_eq!(a.free_ranges(), free_before);
-        a.split(page_va(0), nz(PAGE_SIZE), 2).unwrap();
+        a.split(pages(0, 1), 2).unwrap();
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 1, 2), (1, 3, 1)]);
     }
 
@@ -1345,14 +1203,11 @@ mod tests {
         a.allocate(nz(4 * PAGE_SIZE), 1).unwrap();
         a.allocate(nz(PAGE_SIZE), 2).unwrap();
         let free_before = a.free_ranges().to_vec();
-        assert_eq!(
-            a.free_subrange(page_va(1), nz(PAGE_SIZE)),
-            Err(RangeError::OutOfSlots)
-        );
+        assert_eq!(a.free_subrange(pages(1, 1)), Err(RangeError::OutOfSlots));
         assert_eq!(a.free_ranges(), free_before);
 
-        a.free_subrange(page_va(4), nz(PAGE_SIZE)).unwrap();
-        a.free_subrange(page_va(1), nz(2 * PAGE_SIZE)).unwrap();
+        a.free_subrange(pages(4, 1)).unwrap();
+        a.free_subrange(pages(1, 2)).unwrap();
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 1, 1), (3, 1, 1)]);
         assert_eq!(total_pages(&a), arena_pages(REGION_START, REGION_END));
     }
@@ -1361,24 +1216,21 @@ mod tests {
     fn merge_neighbors_joins_both_sides() {
         let mut a = allocator();
         for page in 0..3 {
-            a.allocate_at(page_va(page), nz(PAGE_SIZE), 0).unwrap();
+            a.allocate_at(pages(page, 1), 0).unwrap();
         }
-        let merged = a
-            .merge_neighbors(page_va(1), nz(PAGE_SIZE), |tag| *tag == 0)
-            .unwrap();
-        assert_eq!(merged.base(), page_va(0));
+        let merged = a.merge_neighbors(pages(1, 1), |tag| *tag == 0).unwrap();
+        assert_eq!(merged.range().start(), page_va(0));
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 3, 0)]);
     }
 
     #[test]
     fn merge_neighbors_skips_rejected_and_guarded_neighbors() {
         let mut a = allocator();
-        a.allocate_at(page_va(0), nz(PAGE_SIZE), 7).unwrap();
-        a.allocate_at(page_va(1), nz(PAGE_SIZE), 0).unwrap();
-        a.allocate_at(page_va(2), nz(PAGE_SIZE), 0).unwrap();
+        a.allocate_at(pages(0, 1), 7).unwrap();
+        a.allocate_at(pages(1, 1), 0).unwrap();
+        a.allocate_at(pages(2, 1), 0).unwrap();
         a.allocate_guarded(nz(PAGE_SIZE), 1, 0).unwrap();
-        a.merge_neighbors(page_va(1), nz(PAGE_SIZE), |tag| *tag == 0)
-            .unwrap();
+        a.merge_neighbors(pages(1, 1), |tag| *tag == 0).unwrap();
         assert_eq!(
             layout_as_page_pages_tag(&a),
             [(0, 1, 7), (1, 2, 0), (4, 1, 0)]
@@ -1389,9 +1241,8 @@ mod tests {
 
     fn allocator_with_layout(layout: &[(usize, usize, u32)]) -> RangeAllocator<u32> {
         let mut a = allocator();
-        for &(page, pages, tag) in layout {
-            a.allocate_at(page_va(page), nz(pages * PAGE_SIZE), tag)
-                .unwrap();
+        for &(page, count, tag) in layout {
+            a.allocate_at(pages(page, count), tag).unwrap();
         }
         a
     }
@@ -1409,12 +1260,12 @@ mod tests {
             ),
             (0, 10, &[(0, 10, 9)]),
         ];
-        for (page, pages, expected) in cases {
+        for (page, count, expected) in cases {
             let mut a = allocator_with_layout(&[(0, 4, 1), (4, 2, 2), (6, 4, 3)]);
             let r = a
-                .replace(page_va(page), nz(pages * PAGE_SIZE), 9, |_| false, PREPARED)
+                .replace(pages(page, count), 9, |_| false, PREPARED)
                 .unwrap();
-            assert_eq!(r.base(), page_va(page));
+            assert_eq!(r.range().start(), page_va(page));
             assert_eq!(layout_as_page_pages_tag(&a), expected);
             assert_eq!(total_pages(&a), arena_pages(REGION_START, REGION_END));
         }
@@ -1424,13 +1275,13 @@ mod tests {
     fn replace_merges_mergeable_remainders_and_neighbors() {
         let mut a = allocator_with_layout(&[(0, 2, 0), (2, 2, 1), (4, 2, 0), (6, 1, 0)]);
         let r = a
-            .replace(page_va(1), nz(4 * PAGE_SIZE), 0, |tag| *tag == 0, PREPARED)
+            .replace(pages(1, 4), 0, |tag| *tag == 0, PREPARED)
             .unwrap();
-        assert_eq!(r.base(), page_va(0));
+        assert_eq!(r.range().start(), page_va(0));
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 7, 0)]);
 
         let mut a = allocator_with_layout(&[(0, 1, 0), (1, 2, 1), (3, 1, 0)]);
-        a.replace(page_va(1), nz(2 * PAGE_SIZE), 0, |tag| *tag == 0, PREPARED)
+        a.replace(pages(1, 2), 0, |tag| *tag == 0, PREPARED)
             .unwrap();
         assert_eq!(layout_as_page_pages_tag(&a), [(0, 4, 0)]);
     }
@@ -1439,65 +1290,50 @@ mod tests {
     fn replace_keeps_guard_pages_of_first_range() {
         let mut a = allocator();
         let guarded = a.allocate_guarded(nz(2 * PAGE_SIZE), 1, 1).unwrap();
-        a.replace(guarded.base(), nz(PAGE_SIZE), 2, |_| false, PREPARED)
-            .unwrap();
+        let head = MemoryRange::new(guarded.range().start(), nz(PAGE_SIZE)).unwrap();
+        a.replace(head, 2, |_| false, PREPARED).unwrap();
         assert_eq!(layout_as_page_pages_tag(&a), [(1, 1, 2), (2, 1, 1)]);
         assert_eq!(total_pages(&a), arena_pages(REGION_START, REGION_END));
-        a.free(guarded.base(), nz(PAGE_SIZE)).unwrap();
-        assert_eq!(a.free_ranges().first().unwrap().base(), page_va(0));
+        a.free(head).unwrap();
+        assert_eq!(a.free_ranges().first().unwrap().start(), page_va(0));
     }
 
     #[test]
     fn covering_rejects_free_and_guard_pages() {
         let mut a = allocator_with_layout(&[(0, 1, 1), (1, 2, 2), (4, 1, 3)]);
-        assert_eq!(a.covering(page_va(0), nz(3 * PAGE_SIZE)).unwrap().len(), 2);
-        for (page, pages) in [(2, 2), (3, 1), (2, 3)] {
-            assert_eq!(
-                a.covering(page_va(page), nz(pages * PAGE_SIZE)),
-                Err(RangeError::NotFound)
-            );
+        assert_eq!(a.covering(pages(0, 3)).unwrap().len(), 2);
+        for (page, count) in [(2, 2), (3, 1), (2, 3)] {
+            assert_eq!(a.covering(pages(page, count)), Err(RangeError::NotFound));
         }
         let guarded = a.allocate_guarded(nz(PAGE_SIZE), 1, 4).unwrap();
-        assert_eq!(guarded.base(), page_va(6));
+        assert_eq!(guarded.range().start(), page_va(6));
+        assert_eq!(a.covering(pages(4, 3)), Err(RangeError::NotFound));
         assert_eq!(
-            a.covering(page_va(4), nz(3 * PAGE_SIZE)),
+            a.replace(pages(4, 3), 9, |_| false, PREPARED),
             Err(RangeError::NotFound)
         );
-        assert_eq!(
-            a.replace(page_va(4), nz(3 * PAGE_SIZE), 9, |_| false, PREPARED),
-            Err(RangeError::NotFound)
-        );
-        assert_eq!(
-            a.covering(page_va(0), nz(PAGE_SIZE + 1)),
-            Err(RangeError::UnalignedSize)
-        );
-        let within: Vec<_> = a
-            .within(page_va(1), nz(4 * PAGE_SIZE))
-            .iter()
-            .map(|r| *r.tag())
-            .collect();
+        let within: Vec<_> = a.within(pages(1, 4)).iter().map(|r| *r.tag()).collect();
         assert_eq!(within, [2, 3]);
     }
 
     #[test]
     fn replace_counts_room_after_merging_and_prepares_before_change() {
         let mut a = small_allocator(3);
-        a.allocate_at(page_va(0), nz(PAGE_SIZE), 7).unwrap();
-        a.allocate_at(page_va(1), nz(2 * PAGE_SIZE), 1).unwrap();
-        a.allocate_at(page_va(3), nz(PAGE_SIZE), 0).unwrap();
+        a.allocate_at(pages(0, 1), 7).unwrap();
+        a.allocate_at(pages(1, 2), 1).unwrap();
+        a.allocate_at(pages(3, 1), 0).unwrap();
         let free_before = a.free_ranges().to_vec();
         assert_eq!(
-            a.ensure_replace_room(page_va(2), nz(PAGE_SIZE), |_| false),
+            a.ensure_replace_room(pages(2, 1), |_| false),
             Err(RangeError::OutOfSlots)
         );
         assert_eq!(
-            a.replace(page_va(2), nz(PAGE_SIZE), 0, |_| false, PREPARED),
+            a.replace(pages(2, 1), 0, |_| false, PREPARED),
             Err(RangeError::OutOfSlots)
         );
         assert_eq!(
             a.replace(
-                page_va(2),
-                nz(PAGE_SIZE),
+                pages(2, 1),
                 0,
                 |tag| *tag == 0,
                 |_| { Err(RangeError::NotFound) }
@@ -1510,21 +1346,11 @@ mod tests {
         );
         assert_eq!(a.free_ranges(), free_before);
 
-        a.replace(page_va(2), nz(PAGE_SIZE), 0, |tag| *tag == 0, PREPARED)
+        a.replace(pages(2, 1), 0, |tag| *tag == 0, PREPARED)
             .unwrap();
         assert_eq!(
             layout_as_page_pages_tag(&a),
             [(0, 1, 7), (1, 1, 1), (2, 2, 0)]
-        );
-    }
-
-    #[test]
-    fn lookup_unaligned_size_rejected() {
-        let mut a = allocator();
-        let r = a.allocate(nz(PAGE_SIZE), 0).unwrap();
-        assert_eq!(
-            a.lookup(r.base(), nz(PAGE_SIZE + 1)),
-            Err(RangeError::UnalignedSize)
         );
     }
 
@@ -1534,11 +1360,9 @@ mod tests {
         a.allocate(nz(PAGE_SIZE), 1).unwrap();
         let r = a.allocate(nz(4 * PAGE_SIZE), 2).unwrap();
         a.allocate(nz(PAGE_SIZE), 3).unwrap();
-        for (first_page, pages) in [(0, 1), (1, 2), (3, 1), (0, 4)] {
-            let found = a
-                .lookup_containing(r.base().add_blocks(first_page), nz(pages * PAGE_SIZE))
-                .unwrap();
-            assert_eq!(found.base(), r.base());
+        for (first_page, count) in [(0, 1), (1, 2), (3, 1), (0, 4)] {
+            let found = a.lookup_containing(pages(1 + first_page, count)).unwrap();
+            assert_eq!(found.range().start(), r.range().start());
             assert_eq!(*found.tag(), 2);
         }
     }
@@ -1548,24 +1372,10 @@ mod tests {
         let mut a = allocator();
         let guarded = a.allocate_guarded(nz(PAGE_SIZE), 1, 0).unwrap();
         let r = a.allocate(nz(2 * PAGE_SIZE), 0).unwrap();
-        let free = r.base().add_blocks(2);
-        assert_eq!(
-            a.lookup_containing(r.base().add_blocks(1), nz(2 * PAGE_SIZE)),
-            Err(RangeError::NotFound)
-        );
-        assert_eq!(
-            a.lookup_containing(free, nz(PAGE_SIZE)),
-            Err(RangeError::NotFound)
-        );
-        let guard_page = PageAlignedVirtualAddress::from_usize(REGION_START).unwrap();
-        assert_eq!(guarded.base(), guard_page.add_blocks(1));
-        assert_eq!(
-            a.lookup_containing(guard_page, nz(PAGE_SIZE)),
-            Err(RangeError::NotFound)
-        );
-        assert_eq!(
-            a.lookup_containing(r.base(), nz(PAGE_SIZE + 1)),
-            Err(RangeError::UnalignedSize)
-        );
+        assert_eq!(r.range(), pages(2, 2));
+        assert_eq!(a.lookup_containing(pages(3, 2)), Err(RangeError::NotFound));
+        assert_eq!(a.lookup_containing(pages(4, 1)), Err(RangeError::NotFound));
+        assert_eq!(guarded.range(), pages(1, 1));
+        assert_eq!(a.lookup_containing(pages(0, 1)), Err(RangeError::NotFound));
     }
 }

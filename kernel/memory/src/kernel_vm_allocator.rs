@@ -7,7 +7,9 @@
 
 #![allow(unsafe_code)]
 
-use core::{alloc::Layout, mem::size_of, ptr::NonNull};
+use core::{alloc::Layout, mem::size_of, num::NonZeroUsize, ptr::NonNull};
+
+use io::MemoryRange;
 
 use crate::{
     MemFlags, PAGE_SIZE, align::align_up, memory_mapper::MemoryMapper,
@@ -74,31 +76,22 @@ impl FreeBlock {
     }
 }
 
-/// VA-окно `[base, base + max_size)` под heap. Должно лежать целиком
-/// в kernel-VA и не пересекаться с другими kernel-маппингами.
-#[derive(Copy, Clone, Debug)]
-pub struct HeapArena {
-    pub base: PageAlignedVirtualAddress,
-    pub max_size: usize,
-}
-
-impl HeapArena {
-    pub const fn new(base: PageAlignedVirtualAddress, max_size: usize) -> Self {
-        Self { base, max_size }
-    }
-}
-
 pub struct HeapAllocator {
     kernel_mapper: &'static (dyn MemoryMapper + Send + Sync),
-    arena: HeapArena,
+    arena: MemoryRange<PageAlignedVirtualAddress>,
     arena_top: PageAlignedVirtualAddress,
     free_list_head: Option<NonNull<FreeBlock>>,
     current_size: usize,
 }
 
 impl HeapAllocator {
-    pub fn new(kernel_mapper: &'static (dyn MemoryMapper + Send + Sync), arena: HeapArena) -> Self {
-        let arena_top = arena.base;
+    /// Куча в VA-окне `arena`. Окно лежит целиком в kernel-VA и не пересекается с другими
+    /// kernel-маппингами.
+    pub fn new(
+        kernel_mapper: &'static (dyn MemoryMapper + Send + Sync),
+        arena: MemoryRange<PageAlignedVirtualAddress>,
+    ) -> Self {
+        let arena_top = arena.start();
         HeapAllocator {
             kernel_mapper,
             arena,
@@ -112,36 +105,23 @@ impl HeapAllocator {
         let pages_needed = align_up(min_size, PAGE_SIZE.get()) / PAGE_SIZE;
         let bytes = pages_needed * PAGE_SIZE.get();
 
-        let arena_end = self
-            .arena
-            .base
-            .as_usize()
-            .checked_add(self.arena.max_size)
+        let block_range = NonZeroUsize::new(bytes)
+            .and_then(|size| MemoryRange::new(self.arena_top, size))
+            .filter(|block| self.arena.contains_range(block))
             .ok_or(AllocationError::OutOfMemory)?;
-        let new_top = self
-            .arena_top
-            .as_usize()
-            .checked_add(bytes)
-            .ok_or(AllocationError::OutOfMemory)?;
-        if new_top > arena_end {
-            return Err(AllocationError::OutOfMemory);
-        }
-
-        let block_va = self.arena_top;
-        let block_ptr = block_va.as_usize() as *mut FreeBlock;
+        let block_ptr = block_range.start().as_usize() as *mut FreeBlock;
         // Нулевой адрес в kernel-VA не замаплен, и блок на нём не адресуем.
         let block = NonNull::new(block_ptr).ok_or(AllocationError::OutOfMemory)?;
 
         self.kernel_mapper
-            .map(block_va, pages_needed, &[], MemFlags::kernel_rw())
+            .map(block_range, &[], MemFlags::kernel_rw())
             .map_err(|_| AllocationError::OutOfMemory)?;
 
-        self.arena_top = block_va.add_blocks(pages_needed);
-        debug_assert_eq!(self.arena_top.as_usize(), new_top);
+        self.arena_top = block_range.end();
         self.current_size += bytes;
 
         let block_size = bytes - size_of::<FreeBlock>();
-        // SAFETY: `[block_va, block_va + bytes)` только что замаплен подряд
+        // SAFETY: `block_range` только что замаплен подряд
         // как kernel-RW и обнулён mapper-ом; страница выровнена сильнее
         // `FreeBlock`.
         unsafe { block_ptr.write(FreeBlock::from_size(block_size)) };
@@ -319,7 +299,7 @@ impl HeapAllocator {
     /// вне арены игнорируются.
     pub fn deallocate(&mut self, ptr: NonNull<u8>) {
         let addr = ptr.as_ptr() as usize;
-        let arena_start = self.arena.base.as_usize();
+        let arena_start = self.arena.start().as_usize();
         if addr < arena_start || addr >= self.arena_top.as_usize() {
             return;
         }
@@ -360,7 +340,7 @@ impl HeapAllocator {
     }
 
     /// VA-окно арены. Каждый блок heap лежит внутри него.
-    pub const fn arena(&self) -> HeapArena {
+    pub fn arena(&self) -> MemoryRange<PageAlignedVirtualAddress> {
         self.arena
     }
 }

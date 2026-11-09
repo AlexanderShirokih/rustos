@@ -1,11 +1,12 @@
-use core::ops::Range;
+use core::num::NonZeroU64;
 
 use elf::{
     ElfError, ElfFile, ElfKind, PF_R, PF_W, PF_X, PROGRAM_HEADER_SIZE, PT_GNU_STACK, PT_INTERP,
     PT_LOAD, PT_PHDR, ProgramHeader, ProgramTableExtent,
 };
+use io::{MemoryRange, PageAddress};
+use syscall::PageAlignedU64;
 
-const PAGE_SIZE: u64 = 4096;
 #[allow(clippy::cast_possible_truncation)]
 const PROGRAM_ENTRY_SIZE: u16 = PROGRAM_HEADER_SIZE as u16;
 
@@ -34,10 +35,10 @@ pub enum Access {
 }
 
 /// Сегмент `PT_LOAD` из страниц адресов и байтов файла, которые лежат в них с адреса
-/// `bytes_va`. Остальная память страниц нулевая. У сегмента без памяти диапазон страниц пуст.
+/// `bytes_va`. Остальная память страниц нулевая. Сегмент без памяти не занимает страниц.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadSegment<'a> {
-    pub pages: Range<u64>,
+    pub pages: Option<MemoryRange<PageAlignedU64>>,
     pub bytes_va: u64,
     pub bytes: &'a [u8],
     pub access: Access,
@@ -57,13 +58,13 @@ pub struct ProgramTable {
 pub struct LinuxProgram<'a> {
     elf: ElfFile<'a>,
     placement: Placement,
-    span: Range<u64>,
+    span: MemoryRange<PageAlignedU64>,
     program_table: Option<ProgramTable>,
 }
 
 struct HeaderScan<'a> {
     elf: ElfFile<'a>,
-    span: Option<Range<u64>>,
+    span: Option<MemoryRange<PageAlignedU64>>,
     align: u64,
     header_va: Option<u64>,
     loaded_table_va: Option<u64>,
@@ -91,8 +92,8 @@ impl<'a> LinuxProgram<'a> {
     }
 
     /// Страницы от первого до последнего сегмента с памятью.
-    pub fn span(&self) -> Range<u64> {
-        self.span.clone()
+    pub fn span(&self) -> MemoryRange<PageAlignedU64> {
+        self.span
     }
 
     pub fn entry(&self) -> u64 {
@@ -118,7 +119,7 @@ impl<'a> HeaderScan<'a> {
         Self {
             elf,
             span: None,
-            align: PAGE_SIZE,
+            align: PageAlignedU64::PAGE.get(),
             header_va: None,
             loaded_table_va: None,
         }
@@ -144,8 +145,7 @@ impl<'a> HeaderScan<'a> {
         }
         self.align = self.align.max(header.align);
 
-        let pages = load_segment(&self.elf, header)?.pages;
-        if !pages.is_empty() {
+        if let Some(pages) = load_segment(&self.elf, header)?.pages {
             self.span = Some(extend_span(self.span.take(), pages)?);
         }
 
@@ -206,17 +206,10 @@ fn load_segment<'a>(
     if header.file_size > header.mem_size {
         return Err(LinuxProgramError::Layout(ERROR_SEGMENT_FILE_SIZE));
     }
-    let start = header.va_base - header.va_base % PAGE_SIZE;
     // Сегмент без памяти не занимает страниц.
-    let end = if header.mem_size == 0 {
-        start
-    } else {
-        header
-            .va_base
-            .checked_add(header.mem_size)
-            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
-            .ok_or(LinuxProgramError::Layout(ERROR_SEGMENT_END))?
-    };
+    let pages = NonZeroU64::new(header.mem_size)
+        .map(|size| segment_pages(header.va_base, size))
+        .transpose()?;
     let bytes =
         elf.bytes(header.offset, header.file_size)
             .ok_or(LinuxProgramError::OutOfBounds {
@@ -225,21 +218,34 @@ fn load_segment<'a>(
             })?;
 
     Ok(LoadSegment {
-        pages: start..end,
+        pages,
         bytes_va: header.va_base,
         bytes,
         access,
     })
 }
 
+fn segment_pages(
+    va_base: u64,
+    size: NonZeroU64,
+) -> Result<MemoryRange<PageAlignedU64>, LinuxProgramError> {
+    MemoryRange::new(va_base, size)
+        .as_ref()
+        .and_then(MemoryRange::enclosing)
+        .ok_or(LinuxProgramError::Layout(ERROR_SEGMENT_END))
+}
+
 fn extend_span(
-    span: Option<Range<u64>>,
-    pages: Range<u64>,
-) -> Result<Range<u64>, LinuxProgramError> {
+    span: Option<MemoryRange<PageAlignedU64>>,
+    pages: MemoryRange<PageAlignedU64>,
+) -> Result<MemoryRange<PageAlignedU64>, LinuxProgramError> {
     match span {
         None => Ok(pages),
         // Копия байтов даёт странице одни права, поэтому сегменты не делят страниц.
-        Some(span) if pages.start >= span.end => Ok(span.start..pages.end),
+        Some(span) if pages.start() >= span.end() => {
+            MemoryRange::from_bounds(span.start(), pages.end())
+                .ok_or(LinuxProgramError::Layout(ERROR_SEGMENT_ORDER))
+        }
         Some(_) => Err(LinuxProgramError::Layout(ERROR_SEGMENT_ORDER)),
     }
 }

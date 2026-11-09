@@ -1,49 +1,8 @@
-use io::Vec;
+use io::{Address, MemoryRange, Vec};
 
 extern crate alloc;
 
 use alloc::vec::Vec as AllocVec;
-
-/// Полуоткрытый интервал [start, end).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Interval<T> {
-    /// Начало интервала (включительно).
-    pub start: T,
-
-    /// Конец интервала (исключительно).
-    pub end: T,
-}
-
-impl<T: Ord + Copy> Interval<T> {
-    #[inline]
-    pub fn new(start: T, end: T) -> Option<Self> {
-        if start < end {
-            Some(Self { start, end })
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn overlaps_or_touches(&self, other: &Self) -> bool {
-        !(self.end < other.start || other.end < self.start)
-    }
-
-    #[inline]
-    fn overlaps(&self, other: &Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-
-    #[inline]
-    fn merge_with(&mut self, other: &Self) {
-        if other.start < self.start {
-            self.start = other.start;
-        }
-        if other.end > self.end {
-            self.end = other.end;
-        }
-    }
-}
 
 trait IntervalStorage<T>: Sized {
     type Iter<'a>: Iterator<Item = &'a T>
@@ -95,29 +54,29 @@ impl<T> IntervalStorage<T> for AllocVec<T> {
     }
 }
 
-/// Множество непересекающихся полуоткрытых интервалов.
+/// Множество непересекающихся диапазонов адресов.
 ///
 /// Интервалы хранятся отсортированными. При добавлении смежные
 /// и пересекающиеся интервалы автоматически объединяются.
 ///
 /// `N` - максимальное количество интервалов.
-#[derive(Clone, PartialEq, Eq)]
-pub struct StaticIntervalSet<T, const N: usize> {
-    ranges: Vec<Interval<T>, N>,
+#[derive(Clone)]
+pub struct StaticIntervalSet<A: Address, const N: usize> {
+    ranges: Vec<MemoryRange<A>, N>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct IntervalSet<T> {
-    ranges: AllocVec<Interval<T>>,
+#[derive(Clone)]
+pub struct IntervalSet<A: Address> {
+    ranges: AllocVec<MemoryRange<A>>,
 }
 
-impl<T, const N: usize> StaticIntervalSet<T, N> {
+impl<A: Address, const N: usize> StaticIntervalSet<A, N> {
     pub const fn new() -> Self {
         Self { ranges: Vec::new() }
     }
 }
 
-impl<T> IntervalSet<T> {
+impl<A: Address> IntervalSet<A> {
     pub fn new() -> Self {
         Self {
             ranges: AllocVec::new(),
@@ -125,19 +84,19 @@ impl<T> IntervalSet<T> {
     }
 }
 
-impl<T, const N: usize> Default for StaticIntervalSet<T, N> {
+impl<A: Address, const N: usize> Default for StaticIntervalSet<A, N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> Default for IntervalSet<T> {
+impl<A: Address> Default for IntervalSet<A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Ord + Copy, const N: usize> StaticIntervalSet<T, N> {
+impl<A: Address, const N: usize> StaticIntervalSet<A, N> {
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
@@ -146,30 +105,30 @@ impl<T: Ord + Copy, const N: usize> StaticIntervalSet<T, N> {
         self.ranges.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> Option<&Interval<T>> {
+    pub fn get(&self, index: usize) -> Option<&MemoryRange<A>> {
         self.ranges.get(index)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Interval<T>> {
+    pub fn iter(&self) -> impl Iterator<Item = &MemoryRange<A>> {
         self.ranges.iter()
     }
 
-    /// Добавляет интервал [start, end).
+    /// Добавляет диапазон `range`.
     ///
     /// Возвращает `None` при нехватке ёмкости.
-    pub fn add(&mut self, start: T, end: T) -> Option<()> {
-        add_impl(&mut self.ranges, start, end)
+    pub fn add(&mut self, range: MemoryRange<A>) -> Option<()> {
+        add_impl(&mut self.ranges, range)
     }
 
-    /// Удаляет интервал [start, end).
+    /// Удаляет диапазон `range`.
     ///
     /// Возвращает `None` при нехватке ёмкости (разрез может увеличить число интервалов).
-    pub fn remove(&mut self, start: T, end: T) -> Option<()> {
-        remove_impl(&mut self.ranges, start, end)
+    pub fn remove(&mut self, range: MemoryRange<A>) -> Option<()> {
+        remove_impl(&mut self.ranges, range)
     }
 }
 
-impl<T: Ord + Copy> IntervalSet<T> {
+impl<A: Address> IntervalSet<A> {
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
@@ -178,34 +137,31 @@ impl<T: Ord + Copy> IntervalSet<T> {
         self.ranges.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> Option<&Interval<T>> {
+    pub fn get(&self, index: usize) -> Option<&MemoryRange<A>> {
         self.ranges.get(index)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Interval<T>> {
+    pub fn iter(&self) -> impl Iterator<Item = &MemoryRange<A>> {
         self.ranges.iter()
     }
 
-    /// Добавляет интервал [start, end).
-    pub fn add(&mut self, start: T, end: T) -> Option<()> {
-        add_impl(&mut self.ranges, start, end)
+    /// Добавляет диапазон `range`.
+    pub fn add(&mut self, range: MemoryRange<A>) -> Option<()> {
+        add_impl(&mut self.ranges, range)
     }
 
-    /// Удаляет интервал [start, end).
-    pub fn remove(&mut self, start: T, end: T) -> Option<()> {
-        remove_impl(&mut self.ranges, start, end)
+    /// Удаляет диапазон `range`.
+    pub fn remove(&mut self, range: MemoryRange<A>) -> Option<()> {
+        remove_impl(&mut self.ranges, range)
     }
 }
 
-fn add_impl<T, S>(ranges: &mut S, start: T, end: T) -> Option<()>
+fn add_impl<A, S>(ranges: &mut S, range: MemoryRange<A>) -> Option<()>
 where
-    T: Ord + Copy,
-    S: IntervalStorage<Interval<T>>,
+    A: Address,
+    S: IntervalStorage<MemoryRange<A>>,
 {
-    let Some(mut incoming) = Interval::new(start, end) else {
-        return Some(());
-    };
-
+    let mut incoming = range;
     let mut out = S::new();
     let mut pending = true;
 
@@ -214,12 +170,12 @@ where
     // строго правым.
     for item in ranges.iter().copied() {
         if pending {
-            if item.overlaps_or_touches(&incoming) {
-                incoming.merge_with(&item);
+            if let Some(merged) = incoming.merge(&item) {
+                incoming = merged;
                 continue;
             }
             // Первый интервал строго правее incoming - его место здесь.
-            if incoming.end < item.start {
+            if incoming.end() < item.start() {
                 out.push(incoming)?;
                 pending = false;
             }
@@ -235,15 +191,11 @@ where
     Some(())
 }
 
-fn remove_impl<T, S>(ranges: &mut S, start: T, end: T) -> Option<()>
+fn remove_impl<A, S>(ranges: &mut S, cut: MemoryRange<A>) -> Option<()>
 where
-    T: Ord + Copy,
-    S: IntervalStorage<Interval<T>>,
+    A: Address,
+    S: IntervalStorage<MemoryRange<A>>,
 {
-    let Some(cut) = Interval::new(start, end) else {
-        return Some(());
-    };
-
     let mut out = S::new();
 
     for r in ranges.iter().copied() {
@@ -252,17 +204,11 @@ where
             continue;
         }
 
-        // Левый остаток: [r.start, cut.start)
-        if r.start < cut.start
-            && let Some(left) = Interval::new(r.start, cut.start)
-        {
+        if let Some(left) = MemoryRange::from_bounds(r.start(), cut.start()) {
             out.push(left)?;
         }
 
-        // Правый остаток: [cut.end, r.end)
-        if cut.end < r.end
-            && let Some(right) = Interval::new(cut.end, r.end)
-        {
+        if let Some(right) = MemoryRange::from_bounds(cut.end(), r.end()) {
             out.push(right)?;
         }
     }
@@ -271,8 +217,8 @@ where
     Some(())
 }
 
-impl<A> FromIterator<Interval<A>> for IntervalSet<A> {
-    fn from_iter<T: IntoIterator<Item = Interval<A>>>(iter: T) -> Self {
+impl<A: Address> FromIterator<MemoryRange<A>> for IntervalSet<A> {
+    fn from_iter<T: IntoIterator<Item = MemoryRange<A>>>(iter: T) -> Self {
         Self {
             ranges: AllocVec::from_iter(iter),
         }
@@ -283,16 +229,17 @@ impl<A> FromIterator<Interval<A>> for IntervalSet<A> {
 mod tests {
     use super::*;
 
+    fn range(start: usize, end: usize) -> MemoryRange<usize> {
+        MemoryRange::from_bounds(start, end).unwrap()
+    }
+
     #[test]
     fn example_add_remove() {
-        let mut s = StaticIntervalSet::<i32, 16>::new();
-        s.add(1, 10).unwrap();
-        s.remove(3, 7).unwrap();
+        let mut s = StaticIntervalSet::<usize, 16>::new();
+        s.add(range(1, 10)).unwrap();
+        s.remove(range(3, 7)).unwrap();
 
-        let expected = [
-            Interval { start: 1, end: 3 },
-            Interval { start: 7, end: 10 },
-        ];
+        let expected = [range(1, 3), range(7, 10)];
         assert_eq!(s.len(), 2);
         assert_eq!(*s.get(0).unwrap(), expected[0]);
         assert_eq!(*s.get(1).unwrap(), expected[1]);
@@ -300,25 +247,22 @@ mod tests {
 
     #[test]
     fn add_merges_adjacent() {
-        let mut s = StaticIntervalSet::<i32, 16>::new();
-        s.add(1, 3).unwrap();
-        s.add(3, 7).unwrap();
-        s.add(7, 10).unwrap();
+        let mut s = StaticIntervalSet::<usize, 16>::new();
+        s.add(range(1, 3)).unwrap();
+        s.add(range(3, 7)).unwrap();
+        s.add(range(7, 10)).unwrap();
 
         assert_eq!(s.len(), 1);
-        assert_eq!(*s.get(0).unwrap(), Interval { start: 1, end: 10 });
+        assert_eq!(*s.get(0).unwrap(), range(1, 10));
     }
 
     #[test]
     fn remove_middle_splits() {
-        let mut s = StaticIntervalSet::<i32, 16>::new();
-        s.add(0, 10).unwrap();
-        s.remove(4, 6).unwrap();
+        let mut s = StaticIntervalSet::<usize, 16>::new();
+        s.add(range(0, 10)).unwrap();
+        s.remove(range(4, 6)).unwrap();
 
-        let expected = [
-            Interval { start: 0, end: 4 },
-            Interval { start: 6, end: 10 },
-        ];
+        let expected = [range(0, 4), range(6, 10)];
         assert_eq!(s.len(), 2);
         assert_eq!(*s.get(0).unwrap(), expected[0]);
         assert_eq!(*s.get(1).unwrap(), expected[1]);
@@ -326,30 +270,21 @@ mod tests {
 
     #[test]
     fn remove_full_clears() {
-        let mut s = StaticIntervalSet::<i32, 16>::new();
-        s.add(0, 10).unwrap();
-        s.remove(0, 10).unwrap();
+        let mut s = StaticIntervalSet::<usize, 16>::new();
+        s.add(range(0, 10)).unwrap();
+        s.remove(range(0, 10)).unwrap();
         assert!(s.is_empty());
     }
 
     #[test]
     fn reservations_subtract_overlapping_and_out_of_set() {
         let mut s = StaticIntervalSet::<usize, 16>::new();
-        s.add(0x1000, 0x9000).unwrap();
-        s.remove(0x2000, 0x4000).unwrap();
-        s.remove(0x9000, 0xA000).unwrap();
-        s.remove(0x2_0000, 0x2_1000).unwrap();
+        s.add(range(0x1000, 0x9000)).unwrap();
+        s.remove(range(0x2000, 0x4000)).unwrap();
+        s.remove(range(0x9000, 0xA000)).unwrap();
+        s.remove(range(0x2_0000, 0x2_1000)).unwrap();
 
-        let expected = [
-            Interval {
-                start: 0x1000,
-                end: 0x2000,
-            },
-            Interval {
-                start: 0x4000,
-                end: 0x9000,
-            },
-        ];
+        let expected = [range(0x1000, 0x2000), range(0x4000, 0x9000)];
         assert_eq!(s.len(), 2);
         assert_eq!(*s.get(0).unwrap(), expected[0]);
         assert_eq!(*s.get(1).unwrap(), expected[1]);
@@ -357,23 +292,20 @@ mod tests {
 
     #[test]
     fn capacity_overflow() {
-        let mut s = StaticIntervalSet::<i32, 2>::new();
-        assert!(s.add(0, 10).is_some());
-        assert!(s.add(20, 30).is_some());
+        let mut s = StaticIntervalSet::<usize, 2>::new();
+        assert!(s.add(range(0, 10)).is_some());
+        assert!(s.add(range(20, 30)).is_some());
         // Третий интервал не поместится
-        assert!(s.add(40, 50).is_none());
+        assert!(s.add(range(40, 50)).is_none());
     }
 
     #[test]
     fn dyn_add_remove() {
-        let mut s = IntervalSet::<i32>::new();
-        s.add(5, 12).unwrap();
-        s.remove(7, 9).unwrap();
+        let mut s = IntervalSet::<usize>::new();
+        s.add(range(5, 12)).unwrap();
+        s.remove(range(7, 9)).unwrap();
 
-        let expected = [
-            Interval { start: 5, end: 7 },
-            Interval { start: 9, end: 12 },
-        ];
+        let expected = [range(5, 7), range(9, 12)];
         assert_eq!(s.len(), 2);
         assert_eq!(*s.get(0).unwrap(), expected[0]);
         assert_eq!(*s.get(1).unwrap(), expected[1]);
@@ -381,12 +313,12 @@ mod tests {
 
     #[test]
     fn dyn_merges_adjacent() {
-        let mut s = IntervalSet::<i32>::new();
-        s.add(1, 3).unwrap();
-        s.add(3, 8).unwrap();
-        s.add(8, 9).unwrap();
+        let mut s = IntervalSet::<usize>::new();
+        s.add(range(1, 3)).unwrap();
+        s.add(range(3, 8)).unwrap();
+        s.add(range(8, 9)).unwrap();
 
         assert_eq!(s.len(), 1);
-        assert_eq!(*s.get(0).unwrap(), Interval { start: 1, end: 9 });
+        assert_eq!(*s.get(0).unwrap(), range(1, 9));
     }
 }

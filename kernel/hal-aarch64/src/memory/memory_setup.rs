@@ -12,11 +12,8 @@ use hal_aarch64_paging::{
     page_table::PageTable,
     preset::Heap,
 };
-use io::Vec as StaticVec;
-use kbase::{
-    LockCell, MutexCell, NoLockCell,
-    interval_set::{Interval, StaticIntervalSet},
-};
+use io::{MemoryRange, Vec as StaticVec};
+use kbase::{LockCell, MutexCell, NoLockCell, interval_set::StaticIntervalSet};
 use memory::{
     FrameBitmap,
     bump_allocator::BumpAllocator,
@@ -25,25 +22,21 @@ use memory::{
         FrameAllocator, FrameCount, FrameError, MAX_REGIONS, PhysicalFrameAllocator,
         ReserveFrameError,
     },
-    kernel_vm_allocator::{HeapAllocator, HeapArena},
-    memory_mapper::{AddressSpaceFactory, MemoryMapper},
-    memory_range::MemoryRange,
+    kernel_vm_allocator::HeapAllocator,
+    memory_mapper::{AddressSpaceFactory, MemoryMapper, MemoryMappingError},
     physical_address::{PageAlignedAddress, PhysicalAddress},
     virtual_address::PageAlignedVirtualAddress,
 };
 use spin::Once;
 
-use crate::{
-    consts::{KHEAP_BASE, KHEAP_MAX_SIZE, LINEAR_MAP_SIZE},
-    memory::{
-        address_space_factory::FrameAllocatorImpl,
-        asid,
-        global_allocator::GLOBAL_ALLOCATOR,
-        layout::{MAX_MEMORY_REGIONS, MemoryLayout, MemoryRegion, RegionTag, TooManyMemoryRegions},
-        memory_mapper::{Aarch64MemoryMapper, AddressSpaceKind, FrameTableAlloc},
-        mmu::{Mmu, NormalDualSpaceConfig},
-        regs::{common::EL1, dcache::DataCache, id_aa64mmfr0::IdAa64Mmfr0},
-    },
+use crate::memory::{
+    address_space_factory::FrameAllocatorImpl,
+    asid,
+    global_allocator::GLOBAL_ALLOCATOR,
+    layout::{MAX_MEMORY_REGIONS, MemoryLayout, MemoryRegion, RegionTag, TooManyMemoryRegions},
+    memory_mapper::{Aarch64MemoryMapper, AddressSpaceKind, FrameTableAlloc},
+    mmu::{Mmu, NormalDualSpaceConfig},
+    regs::{common::EL1, dcache::DataCache, id_aa64mmfr0::IdAa64Mmfr0},
 };
 
 pub(crate) type BootFrameAllocator = PhysicalFrameAllocator<NoLockCell<FrameBitmap>>;
@@ -106,8 +99,8 @@ struct PreMmuFrames {
 pub(crate) struct Prepared {
     roots: PageTableRoots,
     frames: PreMmuFrames,
-    all_regions: StaticVec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS>,
-    bump: Interval<PageAlignedAddress>,
+    all_regions: StaticVec<MemoryRegion, MAX_MEMORY_REGIONS>,
+    bump: MemoryRange<PageAlignedAddress>,
 }
 
 pub(crate) struct Enabled {
@@ -115,6 +108,15 @@ pub(crate) struct Enabled {
     pub roots: PageTableRoots,
     /// Аллокатор фреймов (физический адрес, был Box::leak в bump-памяти).
     pub frame_allocator: &'static BootFrameAllocator,
+}
+
+pub(crate) struct KernelWindows {
+    /// Линейная карта физической памяти.
+    pub linear: MemoryRange<PageAlignedVirtualAddress>,
+    /// Куча ядра.
+    pub heap: MemoryRange<PageAlignedVirtualAddress>,
+    /// Отображения MMIO ядра.
+    pub mmio: MemoryRange<PageAlignedVirtualAddress>,
 }
 
 pub(crate) struct MemorySetup<Stage> {
@@ -134,20 +136,21 @@ impl PreMmuFrames {
         let start = first.page_address();
         let end = first.add(count).page_address();
 
-        if self
-            .issued
-            .with_lock(|issued| issued.add(start, end))
-            .is_none()
-        {
+        let issued = MemoryRange::from_bounds(start, end).and_then(|range| {
+            self.issued
+                .with_lock(|issued| issued.add(range))
+                .map(|()| range)
+        });
+        let Some(range) = issued else {
             for index in 0..count {
                 let _ = self.allocator.deallocate_frame(first.add(index));
             }
             return None;
-        }
+        };
 
         // SAFETY: MMU выключен, и ядро в только что выданные фреймы не писало.
         unsafe {
-            DataCache::<EL1>::invalidate_range_to_coherency(start.as_usize(), end.as_usize());
+            DataCache::<EL1>::invalidate_range_to_coherency(&range);
         }
 
         Some(first)
@@ -157,11 +160,9 @@ impl PreMmuFrames {
 impl FrameAllocator for PreMmuFrames {
     fn reserve_frames_exact(
         &self,
-        from_inclusive: Frame,
-        to_exclusive: Frame,
+        range: MemoryRange<PageAlignedAddress>,
     ) -> Result<Frame, ReserveFrameError> {
-        self.allocator
-            .reserve_frames_exact(from_inclusive, to_exclusive)
+        self.allocator.reserve_frames_exact(range)
     }
 
     fn allocate_frame(&self) -> Option<Frame> {
@@ -217,15 +218,15 @@ impl MemorySetup<Early> {
 
     fn get_largest_region(
         free_regions: &StaticIntervalSet<PageAlignedAddress, MAX_MEMORY_REGIONS>,
-    ) -> Result<&Interval<PageAlignedAddress>, ()> {
+    ) -> Result<&MemoryRange<PageAlignedAddress>, ()> {
         free_regions
             .iter()
-            .max_by_key(|interval| interval.end.as_usize() - interval.start.as_usize())
+            .max_by_key(|range| range.size())
             .ok_or(())
     }
 
-    fn create_bump_allocator(interval: Interval<PageAlignedAddress>) -> BumpAllocator {
-        BumpAllocator::new(interval.start, interval.end)
+    fn create_bump_allocator(range: MemoryRange<PageAlignedAddress>) -> BumpAllocator {
+        BumpAllocator::new(range)
     }
 }
 
@@ -236,26 +237,14 @@ impl MemorySetup<Installed> {
             free_regions,
         } = self.state;
 
-        let free_heap_regions_iter = free_regions
-            .iter()
-            .map(|interval| MemoryRange::new(interval.start, interval.end));
+        let free_heap_regions_iter = free_regions.iter().copied();
 
         let frame_allocator = Box::leak(Box::new(
             PhysicalFrameAllocator::new(free_heap_regions_iter)
                 .map_err(MemorySetupError::FrameAllocatorInit)?,
         ));
 
-        // Резервирование памяти, использованной bump аллокатором.
-        GLOBAL_ALLOCATOR.set_freeze();
-
-        // SAFETY: bump инициализирован и заморожен, конкурентный доступ отсутствует
-        let bump_used = unsafe { GLOBAL_ALLOCATOR.with_bump(|bump| bump.used()) };
-        let bump_start = PageAlignedAddress::aligned_down(bump_used.start());
-        let bump_end = PageAlignedAddress::aligned_up(bump_used.end());
-
-        frame_allocator
-            .reserve_frames_exact(bump_start.into(), bump_end.into())
-            .map_err(|_| MemorySetupError::OutOfMemory)?;
+        let bump = Self::reserve_bump(frame_allocator)?;
 
         let frames = PreMmuFrames::new(frame_allocator);
 
@@ -270,42 +259,7 @@ impl MemorySetup<Installed> {
             .map(|frame| frame.page_address())
             .ok_or(MemorySetupError::OutOfMemory)?;
 
-        let bump_range = MemoryRegion::new(
-            RegionTag::Other,
-            bump_used.start().as_usize(),
-            bump_used.end().as_usize(),
-            Heap::flags(),
-        );
-
-        let mut mapping_heap_regions = free_regions.clone();
-        mapping_heap_regions
-            .remove(bump_start, bump_end)
-            .ok_or(MemorySetupError::OutOfMemory)?;
-
-        let heap_regions = mapping_heap_regions.iter().map(|interval| {
-            MemoryRegion::new(
-                RegionTag::Heap,
-                interval.start.as_usize(),
-                interval.end.as_usize(),
-                Heap::flags(),
-            )
-        });
-
-        let mut all_regions: StaticVec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS> =
-            StaticVec::new();
-        for region in heap_regions {
-            all_regions
-                .push(region)
-                .ok_or(MemorySetupError::OutOfMemory)?;
-        }
-
-        layout
-            .push_mapped_non_heap_regions(&mut all_regions)
-            .map_err(|TooManyMemoryRegions| MemorySetupError::OutOfMemory)?;
-
-        all_regions
-            .push(bump_range)
-            .ok_or(MemorySetupError::OutOfMemory)?;
+        let all_regions = Self::mapped_regions(&layout, free_regions, bump)?;
 
         let roots = PageTableRoots {
             lower_pa: lower_root_pa,
@@ -319,12 +273,62 @@ impl MemorySetup<Installed> {
                 roots,
                 frames,
                 all_regions,
-                bump: Interval {
-                    start: bump_start,
-                    end: bump_end,
-                },
+                bump,
             },
         })
+    }
+
+    fn reserve_bump(
+        frame_allocator: &BootFrameAllocator,
+    ) -> Result<MemoryRange<PageAlignedAddress>, MemorySetupError> {
+        GLOBAL_ALLOCATOR.set_freeze();
+
+        // SAFETY: bump инициализирован и заморожен, конкурентный доступ отсутствует
+        let bump_used = unsafe { GLOBAL_ALLOCATOR.with_bump(|bump| bump.used()) }
+            .ok_or(MemorySetupError::OutOfMemory)?;
+        let bump = MemoryRange::<PageAlignedAddress>::enclosing(&bump_used)
+            .ok_or(MemorySetupError::OutOfMemory)?;
+
+        frame_allocator
+            .reserve_frames_exact(bump)
+            .map_err(|_| MemorySetupError::OutOfMemory)?;
+
+        Ok(bump)
+    }
+
+    fn mapped_regions(
+        layout: &MemoryLayout,
+        mut free_regions: StaticIntervalSet<PageAlignedAddress, MAX_MEMORY_REGIONS>,
+        bump: MemoryRange<PageAlignedAddress>,
+    ) -> Result<StaticVec<MemoryRegion, MAX_MEMORY_REGIONS>, MemorySetupError> {
+        free_regions
+            .remove(bump)
+            .ok_or(MemorySetupError::OutOfMemory)?;
+
+        let mut all_regions: StaticVec<MemoryRegion, MAX_MEMORY_REGIONS> = StaticVec::new();
+        for range in free_regions.iter() {
+            all_regions
+                .push(MemoryRegion {
+                    tag: RegionTag::Heap,
+                    range: *range,
+                    flags: Heap::flags(),
+                })
+                .ok_or(MemorySetupError::OutOfMemory)?;
+        }
+
+        layout
+            .push_mapped_non_heap_regions(&mut all_regions)
+            .map_err(|TooManyMemoryRegions| MemorySetupError::OutOfMemory)?;
+
+        all_regions
+            .push(MemoryRegion {
+                tag: RegionTag::Other,
+                range: bump,
+                flags: Heap::flags(),
+            })
+            .ok_or(MemorySetupError::OutOfMemory)?;
+
+        Ok(all_regions)
     }
 }
 
@@ -362,23 +366,17 @@ impl MemorySetup<Prepared> {
         })
     }
 
-    fn drop_stale_cache_lines(frames: &PreMmuFrames, bump: Interval<PageAlignedAddress>) {
+    fn drop_stale_cache_lines(frames: &PreMmuFrames, bump: MemoryRange<PageAlignedAddress>) {
         // SAFETY: MMU ещё выключен. Строки арены сброшены до первой записи.
         unsafe {
-            DataCache::<EL1>::invalidate_range_to_coherency(
-                bump.start.as_usize(),
-                bump.end.as_usize(),
-            );
+            DataCache::<EL1>::invalidate_range_to_coherency(&bump);
         }
 
         frames.issued.with_lock(|issued| {
-            for interval in issued.iter() {
+            for range in issued.iter() {
                 // SAFETY: MMU ещё выключен. Строки фреймов сброшены при выдаче.
                 unsafe {
-                    DataCache::<EL1>::invalidate_range_to_coherency(
-                        interval.start.as_usize(),
-                        interval.end.as_usize(),
-                    );
+                    DataCache::<EL1>::invalidate_range_to_coherency(range);
                 }
             }
         });
@@ -387,7 +385,7 @@ impl MemorySetup<Prepared> {
     fn linear_map_impl<FA: FrameAllocator>(
         frame_allocator: &FA,
         roots: &PageTableRoots,
-        all_regions: &StaticVec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS>,
+        all_regions: &StaticVec<MemoryRegion, MAX_MEMORY_REGIONS>,
         higher_half_base: PageAlignedVirtualAddress,
     ) -> Result<(), MemorySetupError> {
         let lower_half_mapper = NoLockAarch64MemoryMapper::new_with_offset(
@@ -418,15 +416,21 @@ impl MemorySetup<Prepared> {
 
     fn map_higher_half_impl<FA: FrameAllocator>(
         mapper: &NoLockAarch64MemoryMapper<'_, FA>,
-        all_regions: &StaticVec<MemoryRegion<PageAlignedAddress>, MAX_MEMORY_REGIONS>,
+        all_regions: &StaticVec<MemoryRegion, MAX_MEMORY_REGIONS>,
         higher_half_base: PageAlignedVirtualAddress,
     ) -> Result<(), MemorySetupError> {
         let higher_half_base_usize = higher_half_base.as_usize();
 
         for region in all_regions {
-            let va = region.virtual_start(higher_half_base_usize);
+            let va = MemoryRange::new(
+                region.virtual_start(higher_half_base_usize),
+                region.range.size(),
+            )
+            .ok_or(MemorySetupError::MappingFailed(
+                MemoryMappingError::VirtualMappingError,
+            ))?;
             mapper
-                .map_exact_impl(va, region.start, region.size(), region.flags)
+                .map_exact_impl(va, region.range.start(), region.flags)
                 .map_err(MemorySetupError::MappingFailed)?;
         }
 
@@ -435,12 +439,19 @@ impl MemorySetup<Prepared> {
 
     fn map_identity_impl<FA: FrameAllocator>(
         mapper: &NoLockAarch64MemoryMapper<FA>,
-        identity_regions: impl Iterator<Item = MemoryRegion<PageAlignedAddress>>,
+        identity_regions: impl Iterator<Item = MemoryRegion>,
     ) -> Result<(), MemorySetupError> {
         for region in identity_regions {
-            let bootstrap_va = PageAlignedVirtualAddress::identity(region.start);
+            let start = region.range.start();
+            let bootstrap_va = MemoryRange::new(
+                PageAlignedVirtualAddress::identity(start),
+                region.range.size(),
+            )
+            .ok_or(MemorySetupError::MappingFailed(
+                MemoryMappingError::VirtualMappingError,
+            ))?;
             mapper
-                .map_exact_impl(bootstrap_va, region.start, region.size(), region.flags)
+                .map_exact_impl(bootstrap_va, start, region.flags)
                 .map_err(MemorySetupError::MappingFailed)?;
         }
 
@@ -453,6 +464,7 @@ impl MemorySetup<Enabled> {
         higher_root_pa: PageAlignedAddress,
         frame_allocator_phys: PhysicalAddress,
         higher_half_base: PageAlignedVirtualAddress,
+        windows: &KernelWindows,
     ) -> Result<MemoryManagerResult, LinearMapError> {
         let fa_virt = Self::adopt_frame_allocator(frame_allocator_phys, higher_half_base);
 
@@ -475,13 +487,12 @@ impl MemorySetup<Enabled> {
         });
 
         // Инициализация кучи и MMIO ещё не началась, поэтому их окна пусты.
-        let linear_map: &'static LinearMap = LINEAR_MAP.try_call_once(|| {
-            kernel_mapper.capture_linear_map(higher_half_base, LINEAR_MAP_SIZE)
-        })?;
+        let linear_map: &'static LinearMap =
+            LINEAR_MAP.try_call_once(|| kernel_mapper.capture_linear_map(windows.linear))?;
 
         let allocator = HeapAllocator::new(
             kernel_mapper as &'static (dyn MemoryMapper + Send + Sync),
-            HeapArena::new(KHEAP_BASE, KHEAP_MAX_SIZE),
+            windows.heap,
         );
         GLOBAL_ALLOCATOR.set_heap(allocator);
 
