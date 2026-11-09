@@ -9,6 +9,8 @@ use io::{MemoryRange, Vec};
 use crate::devicetree::{DeviceTree, Node, NodeIter, Property};
 
 const RANGES_FIELD_MAX_CELLS: usize = 2;
+const RESERVED_MEMORY: &str = "reserved-memory";
+const MEMORY_REGION: &str = "memory-region";
 
 /// Предельная длина пути от корня до узла в узлах, считая корень и сам узел.
 pub const BUS_PATH_MAX_NODES: usize = 16;
@@ -127,7 +129,7 @@ pub struct DeviceWindows<'a, F> {
 #[derive(Debug, Copy, Clone)]
 pub struct DeviceWindow {
     pub window: MemoryRange<usize>,
-    /// Предикат `excluded` из [`device_windows`] вернул `true` для узла окна либо его предка.
+    /// Окно исключено по предикату `excluded` из [`device_windows`].
     pub excluded: bool,
 }
 
@@ -354,7 +356,27 @@ pub fn is_window_admissible(dt: &DeviceTree<'_>, window: MemoryRange<usize>) -> 
             .any(|reserved| reserved.range.contains_range(&window))
 }
 
-impl<'a, F> DeviceWindows<'a, F> {
+impl<'a, F> DeviceWindows<'a, F>
+where
+    F: FnMut(&Node<'a>) -> bool,
+{
+    fn excludes(&mut self, level: usize, node: &Node<'a>) -> bool {
+        let bus_excluded = self.path_excluded.get(level).copied().unwrap_or_default();
+        let reservation = level == 1
+            && self
+                .path
+                .get(level)
+                .is_some_and(|bus| bus.name() == RESERVED_MEMORY);
+        let excluded = &mut self.excluded;
+
+        bus_excluded
+            || excluded(node)
+            || (reservation
+                && has_region_source(node, |source| {
+                    excluded(&source.node()) || source.ancestors().iter().any(&mut *excluded)
+                }))
+    }
+
     fn next_window(&mut self, device: &Node<'a>) -> Option<MemoryRange<usize>> {
         let path = self.path.get(..self.depth)?;
         if !gives_windows(path, device) {
@@ -425,8 +447,7 @@ where
             let children = self.children.get_mut(level)?.as_mut()?;
             match children.next() {
                 Some(node) => {
-                    let bus_excluded = self.path_excluded.get(level).copied().unwrap_or_default();
-                    self.device_excluded = bus_excluded || (self.excluded)(&node);
+                    self.device_excluded = self.excludes(level, &node);
                     self.device = Some(node);
                     self.reg_index = 0;
                 }
@@ -516,17 +537,71 @@ impl<'a> Iterator for StringList<'a> {
 
 /// Проверяет, даёт ли узел `node` окна устройства. `path` перечисляет узлы от корня дерева до
 /// родителя `node`.
-///
-/// Узел даёт окна, если у него есть `compatible` и он лежит вне `/reserved-memory`. Корень
-/// дерева окон не даёт.
 pub fn gives_windows(path: &[Node<'_>], node: &Node<'_>) -> bool {
-    let top = match path {
-        [] => return false,
-        [_root] => node,
-        [_root, top, ..] => top,
+    match path {
+        [] => false,
+        [_root, top] if top.name() == RESERVED_MEMORY => {
+            is_static_region(path, node) && has_region_source(node, |_| true)
+        }
+        [_root] => node.name() != RESERVED_MEMORY && node.prop("compatible").is_some(),
+        [_root, top, ..] => top.name() != RESERVED_MEMORY && node.prop("compatible").is_some(),
+    }
+}
+
+fn is_static_region(path: &[Node<'_>], node: &Node<'_>) -> bool {
+    node.is_available()
+        && path.iter().all(NodeExt::is_available)
+        && node.prop("reg").is_some_and(|reg| !reg.value().is_empty())
+        && node.prop("no-map").is_some()
+        && node.prop("reusable").is_none()
+}
+
+fn has_region_source<'a>(target: &Node<'a>, mut accept: impl FnMut(&NodePath<'a>) -> bool) -> bool {
+    let mut walk = target.tree();
+    let Some((_, root)) = walk.next() else {
+        return false;
     };
 
-    top.name() != "reserved-memory" && node.prop("compatible").is_some()
+    let mut source = NodePath {
+        node: root,
+        ancestors: [root; BUS_PATH_MAX_NODES - 1],
+        len: 0,
+    };
+    let mut usable = [root.is_available(); BUS_PATH_MAX_NODES];
+
+    for (depth, node) in walk {
+        let Some(parent_usable) = depth.checked_sub(1).and_then(|parent| usable.get(parent)) else {
+            continue;
+        };
+        let node_usable = *parent_usable
+            && node.is_available()
+            && !(depth == 1 && node.name() == RESERVED_MEMORY);
+        let Some(slot) = usable.get_mut(depth) else {
+            continue;
+        };
+        *slot = node_usable;
+
+        source.node = node;
+        source.len = depth;
+        if node_usable && refers_to(&node, target) && accept(&source) {
+            return true;
+        }
+
+        if let Some(ancestor) = source.ancestors.get_mut(depth) {
+            *ancestor = node;
+        }
+    }
+
+    false
+}
+
+fn refers_to(source: &Node<'_>, target: &Node<'_>) -> bool {
+    source
+        .references(MEMORY_REGION)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|found| found.node().key() == target.key())
 }
 
 /// Перечисляет окна `reg` узлов, которые дают окна по [`gives_windows`], в адресном

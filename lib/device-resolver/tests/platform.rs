@@ -320,6 +320,14 @@ const WINDOWLESS_TREE: &[fdt_test::Token<'static>] = &fdt_test::tree! {
             reg = <0xb00_0000 0x1000>;
             no-map;
         };
+        modem@c000000 {
+            phandle = <1>;
+            reg = <0xc00_0000 0x2000>;
+            no-map;
+        };
+    };
+    modem {
+        memory-region = <1>;
     };
 };
 
@@ -340,10 +348,19 @@ fn a_node_without_compatible_has_no_mmio() {
 }
 
 #[test]
-fn a_reserved_memory_child_has_no_mmio() {
+fn an_unreferenced_reserved_memory_child_has_no_mmio() {
     let pool = id("/reserved-memory/pool@b000000");
 
     let mmio = with_windowless(|platform| platform.mmio(&pool, 0));
 
     assert_eq!(mmio, Err(ResolveError::NoMmio));
+}
+
+#[test]
+fn a_referenced_reserved_memory_child_yields_its_window() {
+    let region = id("/reserved-memory/modem@c000000");
+
+    let mmio = with_windowless(|platform| platform.mmio(&region, 0));
+
+    assert_eq!(mmio, Ok(window(0xc00_0000, 0x2000)));
 }

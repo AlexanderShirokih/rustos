@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::cast_possible_truncation)]
 
@@ -7,7 +8,7 @@ use fdt::{
     devicetree::{DeviceTree, DtError, Node},
     devicetreeext::{
         BUS_PATH_MAX_NODES, NodeExt, PropExt, available_path, device_windows, find_ram_regions,
-        is_window_admissible, node_path, reserved_memory_ranges, translate_window,
+        gives_windows, is_window_admissible, node_path, reserved_memory_ranges, translate_window,
     },
 };
 use fdt_test::Token;
@@ -1614,4 +1615,267 @@ fn a_short_record_a_node_without_the_count_and_a_dangling_reference_end_the_spec
         specifiers("dangling-gpios"),
         [Some(("gpio@2000".into(), vec![0, 0, 0, 4])), None]
     );
+}
+
+const REGION_TREE: &[Token<'static>] = &fdt_test::tree! {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    reserved-memory {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+        smem@1000 {
+            phandle = <1>;
+            no-map;
+            reg = <0x1000 0x1000>;
+        };
+        zap@2000 {
+            phandle = <2>;
+            no-map;
+            reg = <0x2000 0x1000>;
+        };
+        pool@3000 {
+            phandle = <3>;
+            compatible = "shared-dma-pool";
+            no-map;
+            reg = <0x3000 0x1000>;
+        };
+        dynamic {
+            phandle = <4>;
+            no-map;
+            size = <0x1000>;
+            alloc-ranges = <0x0 0x10_0000>;
+        };
+        mapped@5000 {
+            phandle = <5>;
+            reg = <0x5000 0x1000>;
+        };
+        reusable@6000 {
+            phandle = <6>;
+            no-map;
+            reusable;
+            reg = <0x6000 0x1000>;
+        };
+        disabled@7000 {
+            phandle = <7>;
+            status = "disabled";
+            no-map;
+            reg = <0x7000 0x1000>;
+        };
+        orphan@8000 {
+            phandle = <8>;
+            no-map;
+            reg = <0x8000 0x1000>;
+        };
+        sibling@9000 {
+            no-map;
+            reg = <0x9000 0x1000>;
+            memory-region = <10>;
+        };
+        inner@a000 {
+            phandle = <10>;
+            no-map;
+            reg = <0xa000 0x1000>;
+        };
+        nested@b000 {
+            #address-cells = <1>;
+            #size-cells = <1>;
+            ranges;
+            deep@b000 {
+                phandle = <11>;
+                no-map;
+                reg = <0xb000 0x1000>;
+            };
+        };
+        after@c000 {
+            phandle = <12>;
+            no-map;
+            reg = <0xc000 0x1000>;
+        };
+        claimed@d000 {
+            phandle = <13>;
+            no-map;
+            reg = <0xd000 0x1000>;
+        };
+        shared@e000 {
+            phandle = <14>;
+            no-map;
+            reg = <0xe000 0x1000>;
+        };
+        nested-source@f000 {
+            phandle = <15>;
+            no-map;
+            reg = <0xf000 0x1000>;
+        };
+    };
+    smem {
+        memory-region = <1 14>;
+    };
+    gpu {
+        zap-shader {
+            memory-region = <2>;
+        };
+    };
+    dma {
+        memory-region = <3 4 5 6 7>;
+    };
+    off {
+        status = "disabled";
+        memory-region = <8>;
+        child {
+            memory-region = <8>;
+        };
+    };
+    broken {
+        memory-region = <99 11 12>;
+    };
+    user {
+        memory-region = <13>;
+    };
+    kernel {
+        memory-region = <14>;
+        child {
+            memory-region = <15>;
+        };
+    };
+};
+
+const DISABLED_RESERVATIONS_TREE: &[Token<'static>] = &fdt_test::tree! {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    reserved-memory {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+        status = "disabled";
+        smem@1000 {
+            phandle = <1>;
+            no-map;
+            reg = <0x1000 0x1000>;
+        };
+    };
+    smem {
+        memory-region = <1>;
+    };
+};
+
+fn node_gives_windows(tree: &[Token<'_>], path: &str) -> bool {
+    let dtb = fdt_test::build(tree);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+    let found = node_path(&dt, path).unwrap();
+
+    gives_windows(found.ancestors(), &found.node())
+}
+
+#[test]
+fn a_referenced_static_region_without_compatible_gives_windows() {
+    assert!(node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/smem@1000"
+    ));
+}
+
+#[test]
+fn a_reference_from_a_child_behind_a_node_without_ranges_gives_windows() {
+    assert!(node_gives_windows(REGION_TREE, "/reserved-memory/zap@2000"));
+}
+
+#[test]
+fn a_referenced_static_shared_dma_pool_gives_windows() {
+    assert!(node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/pool@3000"
+    ));
+}
+
+#[test]
+fn a_dynamic_mapped_reusable_or_disabled_region_gives_no_windows() {
+    for region in ["dynamic", "mapped@5000", "reusable@6000", "disabled@7000"] {
+        let path = format!("/reserved-memory/{region}");
+
+        assert!(!node_gives_windows(REGION_TREE, &path), "{path}");
+    }
+}
+
+#[test]
+fn a_region_referenced_only_from_a_disabled_subtree_gives_no_windows() {
+    assert!(!node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/orphan@8000"
+    ));
+}
+
+#[test]
+fn a_region_under_a_disabled_reserved_memory_gives_no_windows() {
+    assert!(!node_gives_windows(
+        DISABLED_RESERVATIONS_TREE,
+        "/reserved-memory/smem@1000"
+    ));
+}
+
+#[test]
+fn references_from_reserved_memory_give_no_windows() {
+    assert!(!node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/sibling@9000"
+    ));
+    assert!(!node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/inner@a000"
+    ));
+}
+
+#[test]
+fn a_broken_record_leaves_the_next_reference_in_force() {
+    assert!(!node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/nested@b000/deep@b000"
+    ));
+    assert!(node_gives_windows(
+        REGION_TREE,
+        "/reserved-memory/after@c000"
+    ));
+}
+
+#[test]
+fn a_referenced_region_takes_the_exclusion_of_the_source_its_ancestor_and_itself() {
+    let dtb = fdt_test::build(REGION_TREE);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+
+    let windows: Vec<_> = device_windows(dt.root().unwrap(), |node| {
+        matches!(node.name(), "kernel" | "claimed@d000")
+    })
+    .map(|window| (window.window.start(), window.excluded))
+    .collect();
+
+    assert_eq!(
+        windows,
+        [
+            (0x1000, false),
+            (0x2000, false),
+            (0x3000, false),
+            (0xc000, false),
+            (0xd000, true),
+            (0xe000, true),
+            (0xf000, true),
+        ]
+    );
+}
+
+const INTERRUPT_CELLS_TREE: &[Token<'static>] = &fdt_test::tree! {
+    gic {
+        #interrupt-cells = <3>;
+    };
+    plain {
+    };
+};
+
+#[test]
+fn interrupt_cells_come_from_the_own_property_of_the_node() {
+    let dtb = fdt_test::build(INTERRUPT_CELLS_TREE);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+    let cells = |path| node_path(&dt, path).unwrap().node().interrupt_cells();
+
+    assert_eq!(cells("/gic"), Some(3));
+    assert_eq!(cells("/plain"), None);
 }

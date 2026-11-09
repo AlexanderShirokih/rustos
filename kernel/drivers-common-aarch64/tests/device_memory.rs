@@ -40,6 +40,22 @@ const MACHINE_TREE: &[Token<'static>] = &fdt_test::tree! {
             reg = <0x1000 0x100>;
         };
     };
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <1>;
+        ranges;
+        shared@e000000 {
+            phandle = <1>;
+            no-map;
+            reg = <0x0 0xe00_0000 0x1000>;
+        };
+    };
+    claimed-modem {
+        memory-region = <1>;
+    };
+    modem {
+        memory-region = <1>;
+    };
 };
 
 fn admit(start: usize, end: usize) -> Result<(), RangeRefusal> {
@@ -80,6 +96,11 @@ fn the_pages_next_to_a_claimed_node_page_are_admitted() {
 #[test]
 fn the_page_of_a_claimed_node_descendant_is_closed() {
     assert_eq!(admit(0xd00_1000, 0xd00_2000), Err(RangeRefusal::Closed));
+}
+
+#[test]
+fn a_region_referenced_by_a_claimed_node_and_a_free_node_is_closed() {
+    assert_eq!(admit(0xe00_0000, 0xe00_1000), Err(RangeRefusal::Closed));
 }
 
 #[test]
