@@ -6,11 +6,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+ext4 = { workspace = true }
 filesystem-abi = { workspace = true }
 userland = { workspace = true }
 userland-image = { workspace = true }
 
 [dev-dependencies]
+ext4-test = { workspace = true }
+ipc-test = { workspace = true }
 userland-image = { workspace = true, features = ["alloc"] }
 
 [lints]

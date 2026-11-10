@@ -1,8 +1,11 @@
 //! Таблица регионов, на которых лежат байты файловых бекендов.
 
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 
-use filesystem::{ByteStore, ClientId, ContentHolders, StoreId, Window, insert_store};
+use filesystem::{
+    ByteStore, ClientId, ContentHolder, ContentHolders, StoreId, Window, insert_store,
+};
 use filesystem_abi::{AccessMode, Content, FileSystemError, NodeDescriptor};
 use kernel_objects::{MappedPages, Mapping, MemoryRegion, ReadOnlyMapping, RegionKind, Resource};
 use runtime::{MemoryAccess, UserMemFlags};
@@ -22,8 +25,8 @@ struct Stored {
 }
 
 pub(crate) struct StoreTable {
-    stores: Vec<Option<Stored>>,
-    generation: u64,
+    stores: RefCell<Vec<Option<Stored>>>,
+    generation: Cell<u64>,
     resource: Resource,
     holders: ContentHolders<MemoryRegion>,
 }
@@ -41,8 +44,8 @@ impl StoreTable {
 
         let generation = u64::from(!stores.is_empty());
         Self {
-            stores,
-            generation,
+            stores: RefCell::new(stores),
+            generation: Cell::new(generation),
             resource,
             holders: ContentHolders::new(),
         }
@@ -52,10 +55,7 @@ impl StoreTable {
         &self.resource
     }
 
-    pub(crate) fn import(
-        &mut self,
-        region: MemoryRegion,
-    ) -> Result<(StoreId, u64), FileSystemError> {
+    pub(crate) fn import(&self, region: MemoryRegion) -> Result<(StoreId, u64), FileSystemError> {
         let info = region.inspect().map_err(no_space)?;
         let size = info.range.size().get();
         if info.kind != RegionKind::Virtual
@@ -79,27 +79,28 @@ impl StoreTable {
         mode: AccessMode,
         allow_duplicate: bool,
     ) -> Result<MemoryRegion, FileSystemError> {
-        let store = self.store(window.store)?;
-        let region = match store {
-            Store::Initial(image) => image.region(),
-            Store::Mutable(region) => region,
-        };
+        self.with_store(window.store, |store| {
+            let region = match store {
+                Store::Initial(image) => image.region(),
+                Store::Mutable(region) => region,
+            };
 
-        let info = region.inspect().map_err(no_space)?;
-        let size = window.size.div_ceil(USERLAND_PAGE_SIZE) * USERLAND_PAGE_SIZE;
-        if matches!(store, Store::Initial(_)) {
-            return region
-                .slice(window.offset, size, access_for(mode, info.access))
-                .map_err(no_space);
-        }
-        if window.offset != 0 || size != info.range.size().get() {
-            return Err(FileSystemError::NotSupported);
-        }
+            let info = region.inspect().map_err(no_space)?;
+            let size = window.size.div_ceil(USERLAND_PAGE_SIZE) * USERLAND_PAGE_SIZE;
+            if matches!(store, Store::Initial(_)) {
+                return region
+                    .slice(window.offset, size, access_for(mode, info.access))
+                    .map_err(no_space);
+            }
+            if window.offset != 0 || size != info.range.size().get() {
+                return Err(FileSystemError::NotSupported);
+            }
 
-        // Клиент получает производную без DUPLICATE; корень остаётся у сервера и отзывает её.
-        region
-            .duplicate(window_rights(mode.writable(), allow_duplicate), None)
-            .map_err(no_space)
+            // Клиент получает производную без DUPLICATE; корень остаётся у сервера и отзывает её.
+            region
+                .duplicate(window_rights(mode.writable(), allow_duplicate), None)
+                .map_err(no_space)
+        })
     }
 
     pub(crate) fn copy_from(
@@ -135,7 +136,7 @@ impl StoreTable {
         len: usize,
     ) -> Result<(), FileSystemError> {
         let offset = window_offset(source, offset)?;
-        if let Store::Initial(image) = self.store(source.store)? {
+        if let Some(image) = self.image(source.store)? {
             return target
                 .copy_in_at(0, image_bytes(image, offset, len)?)
                 .map_err(no_space);
@@ -146,70 +147,82 @@ impl StoreTable {
         })
     }
 
-    fn insert(&mut self, bytes: Store) -> Result<StoreId, FileSystemError> {
-        self.generation = self
+    fn insert(&self, bytes: Store) -> Result<StoreId, FileSystemError> {
+        let generation = self
             .generation
+            .get()
             .checked_add(1)
             .ok_or(FileSystemError::NoSpace)?;
-        insert_store(
-            &mut self.stores,
-            Stored {
-                generation: self.generation,
-                bytes,
-            },
-        )
+        self.generation.set(generation);
+        insert_store(&mut self.stores.borrow_mut(), Stored { generation, bytes })
+    }
+
+    pub(crate) fn holder(
+        &self,
+        client: ClientId,
+        fd: NodeDescriptor,
+    ) -> ContentHolder<MemoryRegion> {
+        self.holders.holder(client, fd)
     }
 
     pub(crate) fn content(
-        &mut self,
+        &self,
         store: StoreId,
-        client: ClientId,
-        fd: NodeDescriptor,
+        holder: &ContentHolder<MemoryRegion>,
     ) -> Result<Content<MemoryRegion>, FileSystemError> {
-        let stored = self
-            .stores
-            .get(store.raw() as usize)
-            .and_then(Option::as_ref)
-            .ok_or(FileSystemError::NotFound)?;
-        // Хранилище образа содержимым не выдаётся.
-        let Store::Mutable(root) = &stored.bytes else {
-            return Err(FileSystemError::NotSupported);
+        let (region, generation) = {
+            let table = self.stores.borrow();
+            let stored = table
+                .get(store.raw() as usize)
+                .and_then(Option::as_ref)
+                .ok_or(FileSystemError::NotFound)?;
+            // Хранилище образа содержимым не выдаётся.
+            let Store::Mutable(root) = &stored.bytes else {
+                return Err(FileSystemError::NotSupported);
+            };
+            let region = root
+                .duplicate(window_rights(false, false), None)
+                .map_err(no_space)?;
+            (region, stored.generation)
         };
-        let region = root
-            .duplicate(window_rights(false, false), None)
-            .map_err(no_space)?;
-        let generation = stored.generation;
-        self.holders.hold(store, client, fd)?;
+        holder.hold(store)?;
 
         Ok(Content { region, generation })
     }
 
-    pub(crate) fn acknowledge(&mut self, client: ClientId) {
+    pub(crate) fn acknowledge(&self, client: ClientId) {
         self.holders.acknowledge(client);
-    }
-
-    pub(crate) fn forget(&mut self, client: ClientId, fd: NodeDescriptor) {
-        self.holders.forget(client, fd);
-    }
-
-    pub(crate) fn depart(&mut self, client: ClientId) {
-        self.holders.depart(client);
     }
 
     pub(crate) fn generation(&self, id: StoreId) -> Result<u64, FileSystemError> {
         self.stores
+            .borrow()
             .get(id.raw() as usize)
             .and_then(Option::as_ref)
             .map(|store| store.generation)
             .ok_or(FileSystemError::NotFound)
     }
 
-    fn store(&self, id: StoreId) -> Result<&Store, FileSystemError> {
-        self.stores
+    fn with_store<T>(
+        &self,
+        id: StoreId,
+        access: impl FnOnce(&Store) -> Result<T, FileSystemError>,
+    ) -> Result<T, FileSystemError> {
+        let stores = self.stores.borrow();
+        let store = stores
             .get(id.raw() as usize)
             .and_then(Option::as_ref)
-            .map(|store| &store.bytes)
-            .ok_or(FileSystemError::NotFound)
+            .ok_or(FileSystemError::NotFound)?;
+        access(&store.bytes)
+    }
+
+    fn image(&self, id: StoreId) -> Result<Option<&'static ReadOnlyMapping>, FileSystemError> {
+        self.with_store(id, |store| {
+            Ok(match store {
+                Store::Initial(image) => Some(*image),
+                Store::Mutable(_) => None,
+            })
+        })
     }
 
     fn with_mapping<T>(
@@ -218,7 +231,7 @@ impl StoreTable {
         flags: UserMemFlags,
         access: impl FnOnce(&MappedPages) -> Result<T, FileSystemError>,
     ) -> Result<T, FileSystemError> {
-        match self.store(id)? {
+        self.with_store(id, |store| match store {
             Store::Mutable(region) => {
                 let mapping =
                     Mapping::full(region, flags).map_err(|refused| no_space(refused.error))?;
@@ -228,12 +241,12 @@ impl StoreTable {
             Store::Initial(_) => Err(no_space(kernel_objects::Error::Syscall(
                 SyscallError::AccessDenied,
             ))),
-        }
+        })
     }
 }
 
 impl ByteStore for StoreTable {
-    fn allocate(&mut self, size: usize) -> Result<StoreId, FileSystemError> {
+    fn allocate(&self, size: usize) -> Result<StoreId, FileSystemError> {
         let size = u64::try_from(size).map_err(|_| FileSystemError::NoSpace)?;
         if size == 0 || !size.is_multiple_of(USERLAND_PAGE_SIZE) {
             return Err(FileSystemError::NoSpace);
@@ -247,7 +260,7 @@ impl ByteStore for StoreTable {
     }
 
     fn read(&self, store: StoreId, offset: usize, out: &mut [u8]) -> Result<(), FileSystemError> {
-        if let Store::Initial(image) = self.store(store)? {
+        if let Some(image) = self.image(store)? {
             out.copy_from_slice(image_bytes(image, offset, out.len())?);
             return Ok(());
         }
@@ -257,14 +270,14 @@ impl ByteStore for StoreTable {
         })
     }
 
-    fn write(&mut self, store: StoreId, offset: usize, data: &[u8]) -> Result<(), FileSystemError> {
+    fn write(&self, store: StoreId, offset: usize, data: &[u8]) -> Result<(), FileSystemError> {
         self.with_mapping(store, UserMemFlags::ReadWrite, |mapping| {
             mapping.copy_in_at(offset, data).map_err(no_space)
         })
     }
 
     fn copy(
-        &mut self,
+        &self,
         source: StoreId,
         source_offset: usize,
         target: StoreId,
@@ -275,7 +288,7 @@ impl ByteStore for StoreTable {
             return Err(FileSystemError::NoSpace);
         }
 
-        if let Store::Initial(image) = self.store(source)? {
+        if let Some(image) = self.image(source)? {
             let bytes = image_bytes(image, source_offset, len)?;
             return self.with_mapping(target, UserMemFlags::ReadWrite, |target| {
                 target.copy_in_at(target_offset, bytes).map_err(no_space)
@@ -291,15 +304,16 @@ impl ByteStore for StoreTable {
         })
     }
 
-    fn zero(&mut self, store: StoreId, offset: usize, len: usize) -> Result<(), FileSystemError> {
+    fn zero(&self, store: StoreId, offset: usize, len: usize) -> Result<(), FileSystemError> {
         self.with_mapping(store, UserMemFlags::ReadWrite, |mapping| {
             mapping.zero_at(offset, len).map_err(no_space)
         })
     }
 
-    fn release(&mut self, store: StoreId) {
+    fn release(&self, store: StoreId) {
         let released = self
             .stores
+            .borrow_mut()
             .get_mut(store.raw() as usize)
             .and_then(Option::take);
         if let Some(Stored {

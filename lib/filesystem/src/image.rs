@@ -83,6 +83,28 @@ impl ImageFileSystem {
         Ok(Self { entries })
     }
 
+    fn resolve(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
+        if path.is_root() {
+            return Ok(ROOT);
+        }
+        let depth = path.components().count();
+        if let Ok(index) = self.search(path) {
+            return Ok(node_id(index, depth));
+        }
+        // Между путём каталога и его содержимым лежат имена, начинающиеся с
+        // байта меньше разделителя ("/boot.old" перед "/boot/init"). Границу
+        // задаёт путь каталога вместе с разделителем.
+        let index = self
+            .entries
+            .partition_point(|record| precedes_content(record.path.as_str(), path.as_str()));
+        match self.entries.get(index) {
+            Some(record) if entry_under(record.path.as_str(), path.as_str()).is_some() => {
+                Ok(node_id(index, depth))
+            }
+            _ => Err(self.missing(path)),
+        }
+    }
+
     fn locate(&self, node: NodeId) -> Result<Located<'_>, FileSystemError> {
         let index = (node.raw() >> DEPTH_BITS) as usize;
         let depth = (node.raw() & DEPTH_MASK) as usize;
@@ -150,7 +172,7 @@ impl ImageFileSystem {
 
     fn parent_directory(&self, path: Path<'_>) -> Result<(), FileSystemError> {
         let (parent, _) = path.split_last().ok_or(FileSystemError::InvalidPath)?;
-        if self.locate(self.lookup(parent)?)?.is_file() {
+        if self.locate(self.resolve(parent)?)?.is_file() {
             return Err(FileSystemError::NotADirectory);
         }
         Ok(())
@@ -158,14 +180,14 @@ impl ImageFileSystem {
 
     fn locate_path(&self, path: Path<'_>) -> Result<Located<'_>, FileSystemError> {
         self.parent_directory(path)?;
-        self.locate(self.lookup(path)?)
+        self.locate(self.resolve(path)?)
     }
 
     fn refuse_new_name(&self, path: Path<'_>) -> FileSystemError {
         if let Err(error) = self.parent_directory(path) {
             return error;
         }
-        if self.lookup(path).is_ok() {
+        if self.resolve(path).is_ok() {
             return FileSystemError::AlreadyExists;
         }
         FileSystemError::ReadOnly
@@ -180,7 +202,7 @@ impl ImageFileSystem {
         }
         // Занятое имя перенос замещает, каталог - нет. Свободное имя упирается
         // в режим монтирования.
-        match self.lookup(to).and_then(|node| self.locate(node)) {
+        match self.resolve(to).and_then(|node| self.locate(node)) {
             Ok(node) if !node.is_file() => FileSystemError::IsADirectory,
             _ => FileSystemError::ReadOnly,
         }
@@ -220,40 +242,23 @@ impl<'a> Located<'a> {
     }
 }
 
+#[allow(clippy::unused_async_trait_impl)]
 impl FileSystemBackend for ImageFileSystem {
     fn is_mutable(&self) -> bool {
         false
     }
 
-    fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
-        if path.is_root() {
-            return Ok(ROOT);
-        }
-        let depth = path.components().count();
-        if let Ok(index) = self.search(path) {
-            return Ok(node_id(index, depth));
-        }
-        // Между путём каталога и его содержимым лежат имена, начинающиеся с
-        // байта меньше разделителя ("/boot.old" перед "/boot/init"). Границу
-        // задаёт путь каталога вместе с разделителем.
-        let index = self
-            .entries
-            .partition_point(|record| precedes_content(record.path.as_str(), path.as_str()));
-        match self.entries.get(index) {
-            Some(record) if entry_under(record.path.as_str(), path.as_str()).is_some() => {
-                Ok(node_id(index, depth))
-            }
-            _ => Err(self.missing(path)),
-        }
+    async fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
+        self.resolve(path)
     }
 
-    fn create(&mut self, path: Path<'_>, _kind: NodeKind) -> Result<NodeId, FileSystemError> {
+    async fn create(&self, path: Path<'_>, _kind: NodeKind) -> Result<NodeId, FileSystemError> {
         Err(self.refuse_new_name(path))
     }
 
-    fn unlink(
-        &mut self,
-        _stores: &mut dyn ByteStore,
+    async fn unlink(
+        &self,
+        _stores: &dyn ByteStore,
         path: Path<'_>,
         expected: NodeKind,
     ) -> Result<(), FileSystemError> {
@@ -264,25 +269,25 @@ impl FileSystemBackend for ImageFileSystem {
         Err(FileSystemError::ReadOnly)
     }
 
-    fn rename(
-        &mut self,
-        _stores: &mut dyn ByteStore,
+    async fn rename(
+        &self,
+        _stores: &dyn ByteStore,
         from: Path<'_>,
         to: Path<'_>,
     ) -> Result<(), FileSystemError> {
         Err(self.refuse_rename(from, to))
     }
 
-    fn retain(&mut self, node: NodeId) -> Result<(), FileSystemError> {
+    async fn retain(&self, node: NodeId) -> Result<(), FileSystemError> {
         self.locate(node)?;
         Ok(())
     }
 
-    fn release(&mut self, _stores: &mut dyn ByteStore, _node: NodeId) {
+    async fn release(&self, _stores: &dyn ByteStore, _node: NodeId) {
         // Узлы дерева выведены из таблицы образа. Держателей она не считает.
     }
 
-    fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError> {
+    async fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError> {
         let node = self.locate(node)?;
         if node.is_file() {
             return Ok(NodeMetadata {
@@ -296,7 +301,7 @@ impl FileSystemBackend for ImageFileSystem {
         })
     }
 
-    fn read_window(&self, node: NodeId) -> Result<Window, FileSystemError> {
+    async fn read_window(&self, node: NodeId) -> Result<Window, FileSystemError> {
         let node = self.locate(node)?;
         let size = node.data()?.len() as u64;
         Ok(Window {
@@ -306,9 +311,9 @@ impl FileSystemBackend for ImageFileSystem {
         })
     }
 
-    fn prepare_write(
-        &mut self,
-        _stores: &mut dyn ByteStore,
+    async fn prepare_write(
+        &self,
+        _stores: &dyn ByteStore,
         node: NodeId,
         _offset: u64,
         _len: usize,
@@ -316,20 +321,20 @@ impl FileSystemBackend for ImageFileSystem {
         Err(self.refuse_change(node))
     }
 
-    fn commit_write(&mut self, node: NodeId, _end: u64) -> Result<(), FileSystemError> {
+    async fn commit_write(&self, node: NodeId, _end: u64) -> Result<(), FileSystemError> {
         Err(self.refuse_change(node))
     }
 
-    fn set_size(
-        &mut self,
-        _stores: &mut dyn ByteStore,
+    async fn set_size(
+        &self,
+        _stores: &dyn ByteStore,
         node: NodeId,
         _size: u64,
     ) -> Result<(), FileSystemError> {
         Err(self.refuse_change(node))
     }
 
-    fn list(
+    async fn list(
         &self,
         node: NodeId,
         from: DirCursor,
@@ -384,12 +389,12 @@ impl FileSystemBackend for ImageFileSystem {
         })
     }
 
-    fn pin(&mut self, node: NodeId) -> Result<(), FileSystemError> {
+    async fn pin(&self, node: NodeId) -> Result<(), FileSystemError> {
         self.locate(node)?;
         Ok(())
     }
 
-    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
+    async fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
         self.locate(node)?;
         // Байты образа неизменяемы, и выданная capability их не меняет.
         Ok(false)
@@ -436,7 +441,6 @@ mod tests {
     use super::{ImageFileSystem as Backend, ImageFileSystemError};
     use crate::{
         HeapByteStore,
-        backend::FileSystemBackend,
         node::{NodeId, Window},
         store::host::WithStore,
     };
@@ -448,9 +452,9 @@ mod tests {
     impl ImageFileSystem {
         fn new(image: &'static [u8]) -> Result<Self, ImageFileSystemError> {
             let backend = Backend::new(image)?;
-            let mut stores = HeapByteStore::new();
-            let mount = crate::ByteStore::allocate(&mut stores, image.len()).expect("mount region");
-            crate::ByteStore::write(&mut stores, mount, 0, image).expect("mount bytes");
+            let stores = HeapByteStore::new();
+            let mount = crate::ByteStore::allocate(&stores, image.len()).expect("mount region");
+            crate::ByteStore::write(&stores, mount, 0, image).expect("mount bytes");
             Ok(Self { backend, stores })
         }
     }
@@ -737,7 +741,7 @@ mod tests {
 
     #[test]
     fn file_and_directory_operations_do_not_mix() {
-        let mut fs = image();
+        let fs = image();
         let boot = node(&fs, "/boot");
         let sample = node(&fs, "/data/sample");
         assert_eq!(
@@ -753,7 +757,7 @@ mod tests {
 
     #[test]
     fn backing_points_at_the_bytes_of_the_entry() {
-        let mut fs = image();
+        let fs = image();
         let Window { offset, size, .. } = fs.backing(node(&fs, "/data/sample")).expect("backing");
         assert_eq!(size, SAMPLE.len() as u64);
         let at = offset as usize;
@@ -762,7 +766,7 @@ mod tests {
 
     #[test]
     fn empty_record_is_a_file_without_a_backing_window() {
-        let mut fs = image_from(&[
+        let fs = image_from(&[
             ImageRecord {
                 path: "/boot/init",
                 data: b"init",
@@ -797,7 +801,7 @@ mod tests {
 
     #[test]
     fn mutating_operations_are_refused() {
-        let mut fs = image();
+        let fs = image();
         let sample = node(&fs, "/data/sample");
         assert_eq!(
             fs.create(path("/data/fresh"), NodeKind::File),
@@ -820,7 +824,7 @@ mod tests {
 
     #[test]
     fn changing_a_path_that_does_not_resolve_reports_the_path() {
-        let mut fs = image();
+        let fs = image();
         assert_eq!(
             fs.unlink(path("/data/absent"), NodeKind::File),
             Err(FileSystemError::NotFound)
@@ -859,7 +863,7 @@ mod tests {
 
     #[test]
     fn unlink_of_a_kind_that_does_not_match_reports_the_kind() {
-        let mut fs = image();
+        let fs = image();
         assert_eq!(
             fs.unlink(path("/boot"), NodeKind::File),
             Err(FileSystemError::IsADirectory)
@@ -884,7 +888,7 @@ mod tests {
 
     #[test]
     fn changing_the_name_of_the_root_is_rejected() {
-        let mut fs = image();
+        let fs = image();
         assert_eq!(
             fs.create(Path::ROOT, NodeKind::Directory),
             Err(FileSystemError::InvalidPath)
@@ -905,7 +909,7 @@ mod tests {
 
     #[test]
     fn changing_a_directory_reports_its_kind() {
-        let mut fs = image();
+        let fs = image();
         let boot = node(&fs, "/boot");
         // Вид узла - более конкретная причина отказа, чем режим монтирования.
         assert_eq!(
@@ -918,7 +922,7 @@ mod tests {
 
     #[test]
     fn changing_an_unknown_node_is_not_found() {
-        let mut fs = image();
+        let fs = image();
         let absent = NodeId::from_raw(u32::MAX);
         assert_eq!(fs.write_at(absent, 0, b"x"), Err(FileSystemError::NotFound));
         assert_eq!(fs.append(absent, b"x"), Err(FileSystemError::NotFound));

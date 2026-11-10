@@ -1,15 +1,12 @@
 //! Экспорт `FileSystem` и приём кадров файловых сессий всех томов процесса.
 
-use alloc::{
-    boxed::Box,
-    rc::{Rc, Weak},
-};
-use core::convert::Infallible;
+use alloc::rc::{Rc, Weak};
+use core::{convert::Infallible, future::Future};
 
 use component_abi::Attributes;
 use component_startup::{AsyncStartup, SessionError, SessionPort, serve_component};
 use executor::{Executor, PortChannel};
-use filesystem::FileSystemBackend;
+use filesystem::{FileSystemBackend, NodeId};
 use filesystem_abi::{FileSystemError, file_system};
 use ipc::wire::IpcError;
 use kernel_objects::{MemoryRegion, Port, ReadOnlyMapping, Resource};
@@ -22,25 +19,52 @@ use crate::{
     error::{Error, Result, no_space},
     service::FileSystemState,
     session,
+    store::StoreTable,
     volume::{Volume, Volumes},
 };
 
 static IMAGE: Once<ReadOnlyMapping> = Once::new();
 
-pub(crate) struct Shared {
-    pub(crate) volumes: Mutex<Volumes>,
+pub(crate) struct Shared<B> {
+    pub(crate) volumes: Mutex<Volumes<B>>,
     pub(crate) service: Rc<SessionPort>,
     pub(crate) executor: Weak<Executor>,
 }
 
-impl Shared {
+impl<B: FileSystemBackend + 'static> Shared<B> {
     pub(crate) fn with_state<T>(
         &self,
         volume: usize,
-        operation: impl FnOnce(&mut FileSystemState) -> core::result::Result<T, FileSystemError>,
+        operation: impl FnOnce(&mut FileSystemState<B>) -> core::result::Result<T, FileSystemError>,
     ) -> core::result::Result<T, FileSystemError> {
         let mut volumes = self.volumes.lock();
         operation(volumes.state(volume).ok_or(FileSystemError::NoSession)?)
+    }
+
+    pub(crate) fn parts(
+        &self,
+        volume: usize,
+    ) -> core::result::Result<(Rc<B>, Rc<StoreTable>), FileSystemError> {
+        self.with_state(volume, |state| {
+            Ok((state.backend.clone(), state.stores.clone()))
+        })
+    }
+
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        if let Some(executor) = self.executor.upgrade() {
+            drop(executor.spawn_now(task));
+        }
+    }
+
+    pub(crate) fn release(&self, volume: usize, nodes: impl IntoIterator<Item = NodeId> + 'static) {
+        let Ok((backend, stores)) = self.parts(volume) else {
+            return;
+        };
+        self.spawn(async move {
+            for node in nodes {
+                backend.release(&*stores, node).await;
+            }
+        });
     }
 }
 
@@ -52,7 +76,7 @@ pub fn serve<B>(
     found: impl FnOnce(Option<&'static [u8]>) -> Result<B>,
 ) -> Result<Infallible>
 where
-    B: FileSystemBackend + Send + 'static,
+    B: FileSystemBackend + 'static,
 {
     let image = match backing {
         Some(backing) => {
@@ -63,7 +87,7 @@ where
     };
 
     let backend = found(image.map(ReadOnlyMapping::as_bytes))?;
-    let state = FileSystemState::new(Box::new(backend), image, Resource::self_resource()?);
+    let state = FileSystemState::new(backend, image, Resource::self_resource()?);
     let mut volumes = Volumes::default();
     let volume = volumes.insert(Volume::new(Attributes::empty(), state))?;
 
@@ -78,10 +102,10 @@ where
 /// получает этот отказ, и том не создаётся. Тома делят бюджет процесса.
 pub fn serve_volumes<B>(
     start: Handle<kind::Port>,
-    mut volume: impl FnMut(Attributes<'_>) -> core::result::Result<B, SessionError> + Send + 'static,
+    mut volume: impl FnMut(Attributes<'_>) -> core::result::Result<B, SessionError> + 'static,
 ) -> Result<Infallible>
 where
-    B: FileSystemBackend + Send + 'static,
+    B: FileSystemBackend + 'static,
 {
     run(start, Volumes::default(), move |shared, attributes| {
         let found = shared.volumes.lock().find(attributes);
@@ -91,7 +115,7 @@ where
             let backend = volume(attributes)?;
             Resource::self_resource()
                 .map_err(no_space)
-                .map(|resource| FileSystemState::new(Box::new(backend), None, resource))
+                .map(|resource| FileSystemState::new(backend, None, resource))
                 .and_then(|state| shared.volumes.lock().insert(Volume::new(attributes, state)))
                 .map_err(|_| SessionError::NoSpace)?
         };
@@ -99,10 +123,11 @@ where
     })
 }
 
-fn run(
+fn run<B: FileSystemBackend + 'static>(
     start: Handle<kind::Port>,
-    volumes: Volumes,
-    mut open: impl FnMut(&Shared, Attributes<'_>) -> core::result::Result<Port, SessionError> + 'static,
+    volumes: Volumes<B>,
+    mut open: impl FnMut(&Shared<B>, Attributes<'_>) -> core::result::Result<Port, SessionError>
+    + 'static,
 ) -> Result<Infallible> {
     let executor = Rc::new(Executor::new()?);
     let shared = Rc::new(Shared {
@@ -136,8 +161,11 @@ fn run(
         },
         async move |attributes| open(&export, attributes),
         move |badge| {
-            let exchange = gone.volumes.lock().remove_session(badge);
-            drop(exchange);
+            let departed = gone.volumes.lock().remove_session(badge);
+            if let Some((volume, departed)) = departed {
+                drop(departed.exchange);
+                gone.release(volume, departed.nodes);
+            }
         },
     );
     log_fmt(format_args!(

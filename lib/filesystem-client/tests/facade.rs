@@ -816,7 +816,7 @@ impl file_system::Service<MockResources> for SessionDispatch {
             .open(frame, path, mode, flags)
     }
 
-    fn take_content(
+    async fn take_content(
         &self,
         _frame: &MockResources,
         fd: NodeDescriptor,
@@ -837,15 +837,24 @@ impl file_system::Service<MockResources> for SessionDispatch {
         self.0.lock().expect("server").set_size(frame, fd, size)
     }
 
-    fn stat(&self, frame: &MockResources, fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError> {
+    async fn stat(
+        &self,
+        frame: &MockResources,
+        fd: NodeDescriptor,
+    ) -> Result<NodeInfo, FileSystemError> {
         self.0.lock().expect("server").stat(frame, fd)
     }
 
-    fn rename(&self, frame: &MockResources, from: &str, to: &str) -> Result<u32, FileSystemError> {
+    async fn rename(
+        &self,
+        frame: &MockResources,
+        from: &str,
+        to: &str,
+    ) -> Result<u32, FileSystemError> {
         self.0.lock().expect("server").rename(frame, from, to)
     }
 
-    fn unlink(
+    async fn unlink(
         &self,
         frame: &MockResources,
         path: &str,
@@ -854,7 +863,7 @@ impl file_system::Service<MockResources> for SessionDispatch {
         self.0.lock().expect("server").unlink(frame, path, expected)
     }
 
-    fn create_backed(
+    async fn create_backed(
         &self,
         _frame: &MockResources,
         _path: &str,
@@ -875,7 +884,7 @@ impl file_system::Service<MockResources> for SessionDispatch {
         ));
     }
 
-    fn open_root(
+    async fn open_root(
         &self,
         frame: &MockResources,
         path: &str,

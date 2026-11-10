@@ -25,7 +25,7 @@ use crate::{
 
 const MOUNT_BADGE: u64 = 0x0600_0000;
 
-const ERRORS: [FileSystemError; 17] = [
+const ERRORS: [FileSystemError; 18] = [
     FileSystemError::NotFound,
     FileSystemError::NotADirectory,
     FileSystemError::IsADirectory,
@@ -43,6 +43,7 @@ const ERRORS: [FileSystemError; 17] = [
     FileSystemError::NotSupported,
     FileSystemError::Unresponsive,
     FileSystemError::WrongMode,
+    FileSystemError::Io,
 ];
 
 struct Failing<'a> {
@@ -111,7 +112,7 @@ impl file_system::Service<Delivery> for Failing<'_> {
         Err::<Opened<IssuedHandle<kind::MemoryRegion>>, _>(error_of(frame))
     }
 
-    fn take_content(
+    async fn take_content(
         &self,
         frame: &Delivery,
         _fd: NodeDescriptor,
@@ -132,15 +133,24 @@ impl file_system::Service<Delivery> for Failing<'_> {
         Err(error_of(frame))
     }
 
-    fn stat(&self, frame: &Delivery, _fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError> {
+    async fn stat(
+        &self,
+        frame: &Delivery,
+        _fd: NodeDescriptor,
+    ) -> Result<NodeInfo, FileSystemError> {
         Err(error_of(frame))
     }
 
-    fn rename(&self, frame: &Delivery, _from: &str, _to: &str) -> Result<u32, FileSystemError> {
+    async fn rename(
+        &self,
+        frame: &Delivery,
+        _from: &str,
+        _to: &str,
+    ) -> Result<u32, FileSystemError> {
         Err(error_of(frame))
     }
 
-    fn unlink(
+    async fn unlink(
         &self,
         frame: &Delivery,
         _path: &str,
@@ -149,7 +159,7 @@ impl file_system::Service<Delivery> for Failing<'_> {
         Err(error_of(frame))
     }
 
-    fn create_backed(
+    async fn create_backed(
         &self,
         frame: &Delivery,
         _path: &str,
@@ -168,7 +178,7 @@ impl file_system::Service<Delivery> for Failing<'_> {
         let _ = reply.send(Err::<IssuedHandle<kind::MemoryRegion>, _>(error_of(frame)));
     }
 
-    fn open_root(
+    async fn open_root(
         &self,
         frame: &Delivery,
         path: &str,

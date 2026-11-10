@@ -22,49 +22,55 @@ pub struct OpenNode {
     pub mode: AccessMode,
 }
 
-struct DescriptorSlot {
+struct DescriptorSlot<D> {
     generation: u16,
-    node: Option<OpenNode>,
+    occupant: Option<Occupant<D>>,
 }
 
-impl DescriptorSlot {
+struct Occupant<D> {
+    node: OpenNode,
+    attachment: D,
+}
+
+impl<D> DescriptorSlot<D> {
     const fn fresh() -> Self {
         Self {
             generation: 0,
-            node: None,
+            occupant: None,
         }
     }
 
     fn is_vacant(&self) -> bool {
         // Исчерпанное поколение выводит слот из оборота. Иначе дескриптор повторит значение
         // жившего когда-то.
-        self.node.is_none() && self.generation < u16::MAX
+        self.occupant.is_none() && self.generation < u16::MAX
     }
 
-    fn occupy(&mut self, slot: u32, open_node: OpenNode) -> NodeDescriptor {
+    fn occupy(&mut self, slot: u32, open_node: OpenNode, attachment: D) -> NodeDescriptor {
         let issued = NonZeroU16::MIN.saturating_add(self.generation);
         self.generation = issued.get();
-        self.node = Some(open_node);
+        self.occupant = Some(Occupant {
+            node: open_node,
+            attachment,
+        });
         NodeDescriptor::pack(issued, slot)
     }
 
-    fn get(&self, fd: NodeDescriptor) -> Option<OpenNode> {
-        (self.generation == fd.generation())
-            .then_some(self.node)
-            .flatten()
+    fn issued(&self, fd: NodeDescriptor) -> bool {
+        self.generation == fd.generation()
     }
 }
 
 /// Открытые узлы одного клиента вместе с прикреплением `A`, которое
-/// сервер держит при сессии.
-pub struct Session<A> {
+/// сервер держит при сессии, и прикреплением `D` каждого открытого дескриптора.
+pub struct Session<A, D> {
     attachment: A,
-    open_nodes: Vec<DescriptorSlot>,
+    open_nodes: Vec<DescriptorSlot<D>>,
 }
 
 /// Сессии по ключу клиента.
-pub struct SessionTable<A> {
-    sessions: BTreeMap<ClientId, Session<A>>,
+pub struct SessionTable<A, D> {
+    sessions: BTreeMap<ClientId, Session<A, D>>,
 }
 
 impl ClientId {
@@ -77,7 +83,7 @@ impl ClientId {
     }
 }
 
-impl<A> Session<A> {
+impl<A, D> Session<A, D> {
     pub fn attachment(&self) -> &A {
         &self.attachment
     }
@@ -86,59 +92,78 @@ impl<A> Session<A> {
         &mut self.attachment
     }
 
-    /// Открывает дескриптор, занимая свободный слот. Сверх потолка -
-    /// `TooManyOpenFiles`. Значение дескриптора содержит поколение слота. Отставший
-    /// вызов по закрытому дескриптору не попадает в новый узел этого слота.
-    pub fn open(&mut self, open_node: OpenNode) -> Result<NodeDescriptor, FileSystemError> {
-        if let Some(slot) = self.open_nodes.iter().position(DescriptorSlot::is_vacant) {
-            let index = u32::try_from(slot).map_err(|_| FileSystemError::TooManyOpenFiles)?;
-            let descriptor = self
-                .open_nodes
-                .get_mut(slot)
-                .ok_or(FileSystemError::TooManyOpenFiles)?;
-            return Ok(descriptor.occupy(index, open_node));
-        }
-        if self.open_nodes.len() >= NODE_SLOT_COUNT {
-            return Err(FileSystemError::TooManyOpenFiles);
-        }
-        self.open_nodes.push(DescriptorSlot::fresh());
-        let slot = self.open_nodes.len() - 1;
-        let index = u32::try_from(slot).map_err(|_| FileSystemError::TooManyOpenFiles)?;
-        let descriptor = self
-            .open_nodes
-            .get_mut(slot)
-            .ok_or(FileSystemError::TooManyOpenFiles)?;
-        Ok(descriptor.occupy(index, open_node))
-    }
-
     /// Узел, открытый под дескриптором `fd`. Дескриптор вне сессии либо с ушедшим
     /// поколением - `BadDescriptor`.
     pub fn get(&self, fd: NodeDescriptor) -> Result<OpenNode, FileSystemError> {
         self.open_nodes
             .get(fd.slot() as usize)
-            .and_then(|slot| slot.get(fd))
+            .filter(|slot| slot.issued(fd))
+            .and_then(|slot| slot.occupant.as_ref())
+            .map(|occupant| occupant.node)
+            .ok_or(FileSystemError::BadDescriptor)
+    }
+
+    /// Прикрепление открытого дескриптора `fd`. Оно уничтожается при закрытии дескриптора и
+    /// при снятии сессии.
+    /// Дескриптор вне сессии либо с ушедшим поколением - `BadDescriptor`.
+    pub fn descriptor_mut(&mut self, fd: NodeDescriptor) -> Result<&mut D, FileSystemError> {
+        self.issued_mut(fd)?
+            .occupant
+            .as_mut()
+            .map(|occupant| &mut occupant.attachment)
             .ok_or(FileSystemError::BadDescriptor)
     }
 
     /// Забирает у сессии её открытые узлы. Держателей с этих узлов снимает вызывающий.
     pub fn into_open_nodes(self) -> impl Iterator<Item = OpenNode> {
-        self.open_nodes.into_iter().filter_map(|slot| slot.node)
+        self.open_nodes
+            .into_iter()
+            .filter_map(|slot| slot.occupant.map(|occupant| occupant.node))
     }
 
     /// Закрывает узел, освобождая его слот под выдачу со свежим поколением.
     pub fn close(&mut self, fd: NodeDescriptor) -> Result<OpenNode, FileSystemError> {
-        let slot = self
-            .open_nodes
+        self.issued_mut(fd)?
+            .occupant
+            .take()
+            .map(|occupant| occupant.node)
+            .ok_or(FileSystemError::BadDescriptor)
+    }
+
+    fn issued_mut(
+        &mut self,
+        fd: NodeDescriptor,
+    ) -> Result<&mut DescriptorSlot<D>, FileSystemError> {
+        self.open_nodes
             .get_mut(fd.slot() as usize)
-            .ok_or(FileSystemError::BadDescriptor)?;
-        if slot.generation != fd.generation() {
-            return Err(FileSystemError::BadDescriptor);
-        }
-        slot.node.take().ok_or(FileSystemError::BadDescriptor)
+            .filter(|slot| slot.issued(fd))
+            .ok_or(FileSystemError::BadDescriptor)
     }
 }
 
-impl<A: Default> Default for Session<A> {
+impl<A, D: Default> Session<A, D> {
+    /// Открывает дескриптор, занимая свободный слот. Сверх потолка -
+    /// `TooManyOpenFiles`. Значение дескриптора содержит поколение слота. Отставший
+    /// вызов по закрытому дескриптору не попадает в новый узел этого слота.
+    pub fn open(&mut self, open_node: OpenNode) -> Result<NodeDescriptor, FileSystemError> {
+        let slot = match self.open_nodes.iter().position(DescriptorSlot::is_vacant) {
+            Some(slot) => slot,
+            None if self.open_nodes.len() < NODE_SLOT_COUNT => {
+                self.open_nodes.push(DescriptorSlot::fresh());
+                self.open_nodes.len() - 1
+            }
+            None => return Err(FileSystemError::TooManyOpenFiles),
+        };
+        let index = u32::try_from(slot).map_err(|_| FileSystemError::TooManyOpenFiles)?;
+        let descriptor = self
+            .open_nodes
+            .get_mut(slot)
+            .ok_or(FileSystemError::TooManyOpenFiles)?;
+        Ok(descriptor.occupy(index, open_node, D::default()))
+    }
+}
+
+impl<A: Default, D> Default for Session<A, D> {
     fn default() -> Self {
         Self {
             attachment: A::default(),
@@ -147,40 +172,40 @@ impl<A: Default> Default for Session<A> {
     }
 }
 
-impl<A> SessionTable<A> {
+impl<A, D> SessionTable<A, D> {
     pub const fn new() -> Self {
         Self {
             sessions: BTreeMap::new(),
         }
     }
 
-    pub fn get(&self, client: ClientId) -> Option<&Session<A>> {
+    pub fn get(&self, client: ClientId) -> Option<&Session<A, D>> {
         self.sessions.get(&client)
     }
 
     /// Снимает сессию с таблицы и отдаёт её вызывающему вместе с открытыми узлами и
     /// прикреплением. Держателей узлов снимает вызывающий, обойдя
     /// [`Session::into_open_nodes`]. Незнакомый ключ - `None`.
-    pub fn remove(&mut self, client: ClientId) -> Option<Session<A>> {
+    pub fn remove(&mut self, client: ClientId) -> Option<Session<A, D>> {
         self.sessions.remove(&client)
     }
 
     /// Сессия клиента. Незнакомый ключ - `NoSession`.
-    pub fn get_mut(&mut self, client: ClientId) -> Result<&mut Session<A>, FileSystemError> {
+    pub fn get_mut(&mut self, client: ClientId) -> Result<&mut Session<A, D>, FileSystemError> {
         self.sessions
             .get_mut(&client)
             .ok_or(FileSystemError::NoSession)
     }
 }
 
-impl<A: Default> SessionTable<A> {
+impl<A: Default, D> SessionTable<A, D> {
     /// Создаёт сессию клиента с прикреплением по умолчанию. Занятый ключ -
     /// `AlreadyExists`.
     ///
     /// Единственный способ создать сессию. Кадр сессии не создаёт. Явность отделяет
     /// отставший кадр ушедшего клиента от живой сессии и от убранной, чьё событие
     /// об уходе уже прочитано.
-    pub fn open(&mut self, client: ClientId) -> Result<&mut Session<A>, FileSystemError> {
+    pub fn open(&mut self, client: ClientId) -> Result<&mut Session<A, D>, FileSystemError> {
         match self.sessions.entry(client) {
             Entry::Occupied(_) => Err(FileSystemError::AlreadyExists),
             Entry::Vacant(slot) => Ok(slot.insert(Session::default())),
@@ -188,7 +213,7 @@ impl<A: Default> SessionTable<A> {
     }
 }
 
-impl<A> Default for SessionTable<A> {
+impl<A, D> Default for SessionTable<A, D> {
     fn default() -> Self {
         Self::new()
     }
@@ -196,6 +221,8 @@ impl<A> Default for SessionTable<A> {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use filesystem_abi::{AccessMode, FileSystemError, NodeDescriptor};
 
     use super::{ClientId, NODE_SLOT_COUNT, OpenNode, Session, SessionTable};
@@ -211,11 +238,11 @@ mod tests {
         }
     }
 
-    fn table() -> SessionTable<()> {
+    fn table() -> SessionTable<(), ()> {
         SessionTable::new()
     }
 
-    fn session(sessions: &mut SessionTable<()>, client: ClientId) -> &mut Session<()> {
+    fn session(sessions: &mut SessionTable<(), ()>, client: ClientId) -> &mut Session<(), ()> {
         sessions.get_mut(client).expect("established session")
     }
 
@@ -356,12 +383,35 @@ mod tests {
 
     #[test]
     fn attachment_is_owned_by_the_session() {
-        let mut sessions: SessionTable<u32> = SessionTable::new();
+        let mut sessions: SessionTable<u32, ()> = SessionTable::new();
         *sessions.open(ALICE).expect("open").attachment_mut() = 42;
         assert_eq!(*sessions.open(BOB).expect("open").attachment(), 0);
         assert_eq!(
             *sessions.get_mut(ALICE).expect("established").attachment(),
             42
         );
+    }
+
+    #[test]
+    fn a_descriptor_attachment_lives_until_its_descriptor_closes() {
+        let probe = Rc::new(());
+        let mut sessions: SessionTable<(), Option<Rc<()>>> = SessionTable::new();
+        let session = sessions.open(ALICE).expect("open");
+        let closed = session.open(open_node(7)).expect("open");
+        let kept = session.open(open_node(8)).expect("open");
+        *session.descriptor_mut(closed).expect("open") = Some(Rc::clone(&probe));
+        *session.descriptor_mut(kept).expect("open") = Some(Rc::clone(&probe));
+
+        session.close(closed).expect("close");
+        assert_eq!(Rc::strong_count(&probe), 2);
+        assert_eq!(
+            session.descriptor_mut(closed).err(),
+            Some(FileSystemError::BadDescriptor)
+        );
+        let reopened = session.open(open_node(9)).expect("open");
+        assert!(session.descriptor_mut(reopened).expect("open").is_none());
+
+        drop(sessions.remove(ALICE));
+        assert_eq!(Rc::strong_count(&probe), 1);
     }
 }

@@ -1,5 +1,5 @@
-//! Образы ext4, которые создаёт `cargo xtask test`, источник блоков над образом в памяти и
-//! смещения полей образа для правки его копии.
+//! Открытие тестового тома, поиск и чтение его файлов и смещения полей образа для правки его
+//! копии.
 
 #![allow(
     dead_code,
@@ -10,14 +10,15 @@
 )]
 
 use core::{
-    cell::Cell,
     future::Future,
-    pin::{Pin, pin},
+    pin::pin,
     task::{Context, Poll, Waker},
 };
-use std::{env, fs, path::PathBuf, rc::Rc};
+use std::path::PathBuf;
 
-use ext4::{BlockSource, DeviceError, Inode, Volume};
+use ext4::{Inode, Volume};
+use ext4_test::fixtures;
+pub(crate) use ext4_test::{MemorySource, image};
 
 pub(crate) const ROOT: u32 = 2;
 pub(crate) const SUPERBLOCK: usize = 1024;
@@ -51,82 +52,6 @@ pub(crate) const FIRST_INDEX_CHILD: usize = 12 + 4;
 pub(crate) const FIRST_EXTENT_LEN: usize = 12 + 4;
 pub(crate) const FIRST_EXTENT_START: usize = 12 + 8;
 
-pub(crate) struct MemorySource {
-    bytes: Vec<u8>,
-    block_size: u32,
-    reads: Rc<Cell<usize>>,
-    yielding: bool,
-}
-
-impl MemorySource {
-    pub(crate) fn new(bytes: Vec<u8>, block_size: u32) -> Self {
-        Self {
-            bytes,
-            block_size,
-            reads: Rc::default(),
-            yielding: false,
-        }
-    }
-
-    pub(crate) fn reads(&self) -> Rc<Cell<usize>> {
-        Rc::clone(&self.reads)
-    }
-
-    pub(crate) fn yielding(self) -> Self {
-        Self {
-            yielding: true,
-            ..self
-        }
-    }
-}
-
-#[derive(Default)]
-struct YieldOnce {
-    yielded: bool,
-}
-
-impl Future for YieldOnce {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.yielded {
-            return Poll::Ready(());
-        }
-
-        self.yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    }
-}
-
-#[allow(clippy::unused_async_trait_impl)]
-impl BlockSource for MemorySource {
-    fn block_size(&self) -> u32 {
-        self.block_size
-    }
-
-    async fn read(&self, lba: u64, out: &mut [u8]) -> Result<(), DeviceError> {
-        self.reads.set(self.reads.get() + 1);
-        if self.yielding {
-            YieldOnce::default().await;
-        }
-
-        let start = usize::try_from(lba)
-            .ok()
-            .and_then(|lba| lba.checked_mul(self.block_size as usize))
-            .ok_or(DeviceError)?;
-        let bytes = start
-            .checked_add(out.len())
-            .and_then(|end| self.bytes.get(start..end))
-            .ok_or(DeviceError)?;
-
-        out.copy_from_slice(bytes);
-
-        Ok(())
-    }
-}
-
 pub(crate) fn complete<F: Future>(future: F) -> F::Output {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
@@ -134,25 +59,8 @@ pub(crate) fn complete<F: Future>(future: F) -> F::Output {
     }
 }
 
-pub(crate) fn fixtures() -> PathBuf {
-    PathBuf::from(
-        env::var_os("MOLECULAR_EXT4_FIXTURES")
-            .expect("MOLECULAR_EXT4_FIXTURES is not set: run the tests with `cargo xtask test`"),
-    )
-}
-
 pub(crate) fn source_tree() -> PathBuf {
     fixtures().join("tree")
-}
-
-pub(crate) fn image(name: &str) -> Vec<u8> {
-    let path = fixtures().join(name);
-    fs::read(&path).unwrap_or_else(|error| {
-        panic!(
-            "{}: {error}; the ext4 test images come from `cargo xtask test`",
-            path.display()
-        )
-    })
 }
 
 pub(crate) fn open(image: Vec<u8>) -> Volume<MemorySource> {

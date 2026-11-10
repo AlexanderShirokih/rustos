@@ -86,7 +86,7 @@ ipc::protocol! {
 
         /// Отдаёт метаданные узла, закреплённого за дескриптором. Дескриптор без права чтения -
         /// `WrongMode`.
-        call fn stat(fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError>;
+        call async fn stat(fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError>;
 
         /// Переносит узел из `from` под имя `to` внутри монтирования. Занятое имя `to` перенос
         /// замещает, и замещённый узел остаётся без имени. Совпадение `from` с `to` дерево не
@@ -95,7 +95,7 @@ ipc::protocol! {
         /// Отсутствие `from` - `NotFound`, каталог под именем `to` - `IsADirectory`, перенос
         /// каталога внутрь собственного поддерева - `InvalidPath`, путь корня сессии -
         /// `InvalidPath`, неизменяемое дерево - `ReadOnly`.
-        call fn rename(
+        call async fn rename(
             from: &str,
             to: &str,
         ) -> Result<u32, FileSystemError>;
@@ -107,7 +107,7 @@ ipc::protocol! {
         ///
         /// Открытые дескрипторы снятого узла остаются рабочими, и узел освобождается с закрытием
         /// последнего из них.
-        call fn unlink(
+        call async fn unlink(
             path: &str,
             expected: NodeKind,
         ) -> Result<u32, FileSystemError>;
@@ -119,7 +119,7 @@ ipc::protocol! {
         /// Регион с длиной не кратной странице либо без прав RW - `NotSupported`, `size` сверх
         /// ёмкости региона - `NoSpace`, занятое имя - `AlreadyExists`, неизменяемое дерево -
         /// `ReadOnly`.
-        call fn create_backed(
+        call async fn create_backed(
             path: &str,
             own region: ipc::wire::Cap<syscall::kind::MemoryRegion>,
             size: u64,
@@ -141,7 +141,7 @@ ipc::protocol! {
         /// Отсутствие узла - `NotFound`, путь за `PATH_MAX` вместе с окном - `InvalidPath`.
         ///
         /// Дескрипторы и обмен данными у производной сессии свои.
-        call fn open_root(
+        call async fn open_root(
             path: &str,
         ) -> own Result<ipc::wire::Session<crate::file_system::Protocol>, FileSystemError>;
 
@@ -149,7 +149,7 @@ ipc::protocol! {
         /// открытия. Дескриптор без права чтения - `WrongMode`, каталог - `IsADirectory`, файл без
         /// хранилища, закреплённый узел и файл образа - `NotSupported`, незнакомый дескриптор -
         /// `BadDescriptor`, нехватка ресурса сервера на выдачу - `NoSpace`.
-        call fn take_content(
+        call async fn take_content(
             fd: NodeDescriptor,
         ) -> own Result<crate::Content, FileSystemError>;
     }
@@ -337,7 +337,7 @@ mod tests {
             Ok(DONE)
         }
 
-        fn stat(
+        async fn stat(
             &self,
             _frame: &MockResources,
             fd: NodeDescriptor,
@@ -346,7 +346,7 @@ mod tests {
             Ok(NODE_INFO)
         }
 
-        fn rename(
+        async fn rename(
             &self,
             _frame: &MockResources,
             from: &str,
@@ -359,7 +359,7 @@ mod tests {
             Ok(DONE)
         }
 
-        fn unlink(
+        async fn unlink(
             &self,
             _frame: &MockResources,
             path: &str,
@@ -372,7 +372,7 @@ mod tests {
             Ok(DONE)
         }
 
-        fn create_backed(
+        async fn create_backed(
             &self,
             _frame: &MockResources,
             path: &str,
@@ -397,7 +397,7 @@ mod tests {
             let _ = reply.send(Ok::<_, FileSystemError>(BACKING_CAP));
         }
 
-        fn open_root(
+        async fn open_root(
             &self,
             _frame: &MockResources,
             path: &str,
@@ -411,7 +411,7 @@ mod tests {
             Ok(SCOPED_SESSION)
         }
 
-        fn take_content(
+        async fn take_content(
             &self,
             _frame: &MockResources,
             fd: NodeDescriptor,

@@ -15,6 +15,7 @@ fdt = { path = "../lib/fdt" }
 filesystem = { path = "../lib/filesystem" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
 ipc = { path = "../lib/ipc" }
+ipc-test = { path = "../lib/ipc-test" }
 libfuzzer-sys = "0.4"
 linux-elf = { path = "../lib/linux-elf" }
 syscall = { path = "../lib/syscall" }

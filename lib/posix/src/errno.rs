@@ -81,6 +81,7 @@ impl From<FileSystemError> for Errno {
             FileSystemError::Unresponsive => Self::TimedOut,
             FileSystemError::WrongMode => Self::BadDescriptor,
             FileSystemError::BadDescriptor
+            | FileSystemError::Io
             | FileSystemError::NoSession
             | FileSystemError::NoBuffer
             | FileSystemError::BufferTooSmall => Self::Io,

@@ -9,6 +9,6 @@ use core::{
 pub fn complete<F: IntoFuture>(future: F) -> F::Output {
     match pin!(future.into_future()).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
-        Poll::Pending => panic!("a mock channel operation did not complete at once"),
+        Poll::Pending => panic!("a host model operation did not complete at once"),
     }
 }

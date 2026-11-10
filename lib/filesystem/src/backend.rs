@@ -36,6 +36,11 @@ pub struct NodeMetadata {
 /// Узел существует, пока за ним закреплено имя либо остался хотя бы один держатель. Снятие
 /// имени оставляет в системе узел с держателями, и последний [`release`](Self::release) его
 /// освобождает.
+///
+/// Операции берут бекенд по общей ссылке, и реализация меняет своё состояние через внутреннюю
+/// изменяемость. Пока одна операция ждёт, вызывающий может начать другую. Изменения одного узла
+/// упорядочивает вызывающий.
+#[allow(async_fn_in_trait)]
 pub trait FileSystemBackend {
     /// Допускает ли файловая система изменения. Реализация отвечает одним значением всё время
     /// своей работы. Режим дескриптора проверяется на открытии, и запись в неизменяемое дерево
@@ -45,13 +50,13 @@ pub trait FileSystemBackend {
     /// Возвращает узел по пути. Корень дерева существует всегда. Если дерево не содержит такого
     /// имени, возвращает `NotFound`. Если компонент пути оказался файлом, возвращает
     /// `NotADirectory`.
-    fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError>;
+    async fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError>;
 
     /// Создаёт узел вида `kind` под именем последнего компонента пути и возвращает его. Имя
     /// закрепляется за узлом той же операцией, и держателей у созданного узла ноль. Если имя
     /// занято, возвращает `AlreadyExists`. Если каталог над именем отсутствует, возвращает
     /// `NotFound`. Если файловая система неизменяема, возвращает `ReadOnly`.
-    fn create(&mut self, path: Path<'_>, kind: NodeKind) -> Result<NodeId, FileSystemError>;
+    async fn create(&self, path: Path<'_>, kind: NodeKind) -> Result<NodeId, FileSystemError>;
 
     /// Снимает имя с узла вида `expected`. Вид сравнивается там же, где снимается имя. Узел с
     /// держателями остаётся в системе, и открытые по нему [`NodeId`] действительны до последнего
@@ -62,9 +67,9 @@ pub trait FileSystemBackend {
     /// `IsADirectory` при ожидании файла и `NotADirectory` при ожидании каталога. Если это
     /// каталог с записями, возвращает `NotEmpty`. Если файловая система неизменяема,
     /// возвращает `ReadOnly`.
-    fn unlink(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn unlink(
+        &self,
+        stores: &dyn ByteStore,
         path: Path<'_>,
         expected: NodeKind,
     ) -> Result<(), FileSystemError>;
@@ -75,9 +80,9 @@ pub trait FileSystemBackend {
     /// Если узел `from` отсутствует, возвращает `NotFound`. Если имя `to` занято каталогом,
     /// возвращает `IsADirectory`. Если каталог переносится внутрь собственного поддерева,
     /// возвращает `InvalidPath`. Если файловая система неизменяема, возвращает `ReadOnly`.
-    fn rename(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn rename(
+        &self,
+        stores: &dyn ByteStore,
         from: Path<'_>,
         to: Path<'_>,
     ) -> Result<(), FileSystemError>;
@@ -85,40 +90,40 @@ pub trait FileSystemBackend {
     /// Ставит на узел держателя. Каждому вызову отвечает свой [`release`](Self::release). Если
     /// узел в системе отсутствует, возвращает `NotFound`. Если счётчик держателей исчерпан,
     /// возвращает `TooManyOpenFiles`.
-    fn retain(&mut self, node: NodeId) -> Result<(), FileSystemError>;
+    async fn retain(&self, node: NodeId) -> Result<(), FileSystemError>;
 
     /// Снимает с узла держателя. Узел без имени и без держателей реализация освобождает вместе с
     /// его хранилищем в `stores`. Вызов по узлу вне системы проходит без последствий.
-    fn release(&mut self, stores: &mut dyn ByteStore, node: NodeId);
+    async fn release(&self, stores: &dyn ByteStore, node: NodeId);
 
     /// Возвращает вид узла и его размер: длину файла в байтах либо число записей каталога. Если
     /// узел в системе отсутствует, возвращает `NotFound`.
-    fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError>;
+    async fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError>;
 
     /// Возвращает регион содержимого файла. Действующую длину задаёт metadata.
     /// пустой файл без региона даёт NotSupported, каталог - IsADirectory.
-    fn read_window(&self, node: NodeId) -> Result<Window, FileSystemError>;
+    async fn read_window(&self, node: NodeId) -> Result<Window, FileSystemError>;
 
     /// Резервирует диапазон записи, не публикуя новую длину файла. Рост сохраняет прежние
     /// байты, промежуток до offset заполнен нулями. Вызывающий исключает конкурирующие
     /// изменения узла до commit_write либо отказа от окна.
-    fn prepare_write(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn prepare_write(
+        &self,
+        stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
         len: usize,
     ) -> Result<Window, FileSystemError>;
 
     /// Публикует конец перенесённого префикса. Запись внутри длины её не уменьшает.
-    fn commit_write(&mut self, node: NodeId, end: u64) -> Result<(), FileSystemError>;
+    async fn commit_write(&self, node: NodeId, end: u64) -> Result<(), FileSystemError>;
 
     /// Задаёт длину файла. Байты за `size` отбрасываются, недостающие дописываются нулями. Если
     /// `size` больше предела, установленного файловой системой, возвращает `NoSpace`. Если узел
     /// оказался каталогом, возвращает `IsADirectory`.
-    fn set_size(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn set_size(
+        &self,
+        stores: &dyn ByteStore,
         node: NodeId,
         size: u64,
     ) -> Result<(), FileSystemError>;
@@ -130,7 +135,7 @@ pub trait FileSystemBackend {
     /// нетронутым. Такой итог без признака исчерпания значит, что очередная запись длиннее всего
     /// буфера, и позиция продолжения указывает на неё. Если узел оказался файлом, возвращает
     /// `NotADirectory`.
-    fn list(
+    async fn list(
         &self,
         node: NodeId,
         from: DirCursor,
@@ -140,12 +145,12 @@ pub trait FileSystemBackend {
     /// Закрепляет ёмкость узла за его хранилищем после выдачи клиенту capability этого
     /// хранилища. Закреплённый узел за пределы ёмкости не растёт, и запись за неё возвращает
     /// `NoSpace`. Если узел хранилища не занимает, возвращает `NotSupported`.
-    fn pin(&mut self, node: NodeId) -> Result<(), FileSystemError>;
+    async fn pin(&self, node: NodeId) -> Result<(), FileSystemError>;
 
     /// Сообщает, может ли держатель выданной capability хранилища менять байты узла. Такой узел
     /// закреплён [`pin`](Self::pin) либо создан [`create_backed`](Self::create_backed). Если
     /// узел в системе отсутствует, возвращает `NotFound`.
-    fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError>;
+    async fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError>;
 
     /// Создаёт файл под `path` поверх хранилища `store`, не копируя его байты. Владение
     /// хранилищем переходит файловой системе, и она освобождает его вместе с узлом. `size`
@@ -153,8 +158,8 @@ pub trait FileSystemBackend {
     ///
     /// Если `size` больше `capacity`, возвращает `NoSpace`. Если имя занято, возвращает
     /// `AlreadyExists`. Реализация без такой формы файла возвращает `NotSupported`.
-    fn create_backed(
-        &mut self,
+    async fn create_backed(
+        &self,
         _path: Path<'_>,
         _store: StoreId,
         _size: u64,
@@ -165,14 +170,14 @@ pub trait FileSystemBackend {
 
     /// Копирует доступную часть файла со смещения `offset` в `out`. Каталог даёт
     /// `IsADirectory`, чтение за концом файла возвращает ноль.
-    fn read_at(
+    async fn read_at(
         &self,
         stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, FileSystemError> {
-        let metadata = self.metadata(node)?;
+        let metadata = self.metadata(node).await?;
         if metadata.kind.is_directory() {
             return Err(FileSystemError::IsADirectory);
         }
@@ -186,7 +191,7 @@ pub trait FileSystemBackend {
             return Ok(0);
         }
 
-        let window = self.read_window(node)?;
+        let window = self.read_window(node).await?;
         stores.read(
             window.store,
             store_offset(window, offset)?,
@@ -199,45 +204,37 @@ pub trait FileSystemBackend {
     /// Копирует `data` в подготовленное окно и публикует конец записи после переноса байт.
     /// Пустой `data` длину узла не меняет. Вызывающий исключает конкурирующие изменения узла
     /// на время операции.
-    fn write_at(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn write_at(
+        &self,
+        stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
         data: &[u8],
     ) -> Result<usize, FileSystemError> {
         if data.is_empty() {
-            if !self.is_mutable() {
-                return Err(FileSystemError::ReadOnly);
-            }
-
-            if self.metadata(node)?.kind.is_directory() {
-                return Err(FileSystemError::IsADirectory);
-            }
-
-            return Ok(0);
+            return writable_file(self, node).await.map(|()| 0);
         }
 
-        let window = self.prepare_write(stores, node, offset, data.len())?;
+        let window = self.prepare_write(stores, node, offset, data.len()).await?;
         let len = u64::try_from(data.len()).map_err(|_| FileSystemError::NoSpace)?;
         let end = offset.checked_add(len).ok_or(FileSystemError::NoSpace)?;
         let offset = usize::try_from(offset).map_err(|_| FileSystemError::NoSpace)?;
 
         stores.write(window.store, store_offset(window, offset)?, data)?;
-        self.commit_write(node, end)?;
+        self.commit_write(node, end).await?;
         Ok(data.len())
     }
 
     /// Копирует `data` в конец файла и возвращает смещение записи. Вызывающий исключает
     /// конкурирующие изменения узла на время операции.
-    fn append(
-        &mut self,
-        stores: &mut dyn ByteStore,
+    async fn append(
+        &self,
+        stores: &dyn ByteStore,
         node: NodeId,
         data: &[u8],
     ) -> Result<u64, FileSystemError> {
-        let offset = self.metadata(node)?.size;
-        self.write_at(stores, node, offset, data)?;
+        let offset = self.metadata(node).await?.size;
+        self.write_at(stores, node, offset, data).await?;
         Ok(offset)
     }
 }
@@ -247,6 +244,21 @@ pub(crate) const fn kind_mismatch(expected: NodeKind) -> FileSystemError {
         NodeKind::File => FileSystemError::IsADirectory,
         NodeKind::Directory => FileSystemError::NotADirectory,
     }
+}
+
+async fn writable_file<B: FileSystemBackend + ?Sized>(
+    backend: &B,
+    node: NodeId,
+) -> Result<(), FileSystemError> {
+    if !backend.is_mutable() {
+        return Err(FileSystemError::ReadOnly);
+    }
+
+    if backend.metadata(node).await?.kind.is_directory() {
+        return Err(FileSystemError::IsADirectory);
+    }
+
+    Ok(())
 }
 
 fn store_offset(window: Window, offset: usize) -> Result<usize, FileSystemError> {

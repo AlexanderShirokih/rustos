@@ -5,20 +5,19 @@ use alloc::vec::Vec;
 use component_abi::{AttributeSet, Attributes};
 use filesystem_abi::FileSystemError;
 
-use crate::{io::Exchange, service::FileSystemState};
+use crate::service::{Departed, FileSystemState};
 
-pub(crate) struct Volume {
+pub(crate) struct Volume<B> {
     attributes: AttributeSet,
-    state: FileSystemState,
+    state: FileSystemState<B>,
 }
 
-#[derive(Default)]
-pub(crate) struct Volumes {
-    volumes: Vec<Volume>,
+pub(crate) struct Volumes<B> {
+    volumes: Vec<Volume<B>>,
 }
 
-impl Volume {
-    pub(crate) fn new(attributes: Attributes<'_>, state: FileSystemState) -> Self {
+impl<B> Volume<B> {
+    pub(crate) fn new(attributes: Attributes<'_>, state: FileSystemState<B>) -> Self {
         Self {
             attributes: AttributeSet::new(attributes),
             state,
@@ -26,14 +25,22 @@ impl Volume {
     }
 }
 
-impl Volumes {
+impl<B> Default for Volumes<B> {
+    fn default() -> Self {
+        Self {
+            volumes: Vec::new(),
+        }
+    }
+}
+
+impl<B> Volumes<B> {
     pub(crate) fn find(&self, attributes: Attributes<'_>) -> Option<usize> {
         self.volumes
             .iter()
             .position(|volume| volume.attributes.as_attributes().same_set(attributes))
     }
 
-    pub(crate) fn insert(&mut self, volume: Volume) -> Result<usize, FileSystemError> {
+    pub(crate) fn insert(&mut self, volume: Volume<B>) -> Result<usize, FileSystemError> {
         // Том того же набора, добавленный между поиском и вставкой, остаётся, а новый
         // отбрасывается.
         if let Some(index) = self.find(volume.attributes.as_attributes()) {
@@ -54,13 +61,14 @@ impl Volumes {
             .unwrap_or_default()
     }
 
-    pub(crate) fn state(&mut self, volume: usize) -> Option<&mut FileSystemState> {
+    pub(crate) fn state(&mut self, volume: usize) -> Option<&mut FileSystemState<B>> {
         self.volumes.get_mut(volume).map(|volume| &mut volume.state)
     }
 
-    pub(crate) fn remove_session(&mut self, badge: u64) -> Option<Exchange> {
+    pub(crate) fn remove_session(&mut self, badge: u64) -> Option<(usize, Departed)> {
         self.volumes
             .iter_mut()
-            .find_map(|volume| volume.state.remove_session(badge))
+            .enumerate()
+            .find_map(|(index, volume)| Some((index, volume.state.remove_session(badge)?)))
     }
 }

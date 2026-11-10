@@ -5,15 +5,11 @@
 //! обходится один раз. Общий бюджет байт, которые проходят обход каталогов и чтение, и предел
 //! глубины ограничивают работу над одним входом.
 
-use core::{
-    future::Future,
-    ops::ControlFlow,
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
+use core::ops::ControlFlow;
 use std::collections::BTreeSet;
 
 use ext4::{BlockSource, DeviceError, Kind, Volume};
+use ipc_test::complete;
 use libfuzzer_sys::fuzz_target;
 
 const SOURCE_BLOCK_SIZE: u32 = 512;
@@ -44,14 +40,6 @@ impl BlockSource for InputSource<'_> {
         out.copy_from_slice(bytes);
 
         Ok(())
-    }
-}
-
-#[allow(clippy::panic)]
-fn complete<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("a volume operation over the input did not complete at once"),
     }
 }
 

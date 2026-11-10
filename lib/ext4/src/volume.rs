@@ -40,6 +40,11 @@ impl<S: BlockSource> Volume<S> {
         })
     }
 
+    /// Число inode тома, оно же наибольший номер inode. Нумерация начинается с 1.
+    pub fn inodes(&self) -> u32 {
+        self.geometry.inodes
+    }
+
     /// Читает inode с номером `number`. Номер вне диапазона от 1 до числа inode тома даёт
     /// [`Ext4Error::Corrupted`].
     pub async fn inode(&self, number: u32) -> Result<Inode, Ext4Error> {

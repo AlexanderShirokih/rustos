@@ -116,6 +116,16 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 [[package]]
 name = "ext4"
 version = "0.1.0"
+dependencies = [
+ "ext4-test",
+]
+
+[[package]]
+name = "ext4-test"
+version = "0.1.0"
+dependencies = [
+ "ext4",
+]
 
 [[package]]
 name = "fdt"
@@ -133,7 +143,10 @@ version = "0.1.0"
 name = "filesystem"
 version = "0.1.0"
 dependencies = [
+ "ext4",
+ "ext4-test",
  "filesystem-abi",
+ "ipc-test",
  "userland",
  "userland-image",
 ]

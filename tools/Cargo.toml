@@ -6,6 +6,7 @@ members = [
     "../xtask",
     "../lib/userland-build",
     "../lib/ipc-test",
+    "../lib/ext4-test",
 ]
 
 [workspace.metadata.molecular]
@@ -39,6 +40,7 @@ style-tool = { path = "style" }
 # Крейты корневого workspace
 bootstrap-abi = { path = "../lib/bootstrap-abi" }
 component-abi = { path = "../lib/component-abi" }
+ext4 = { path = "../lib/ext4" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
 ipc = { path = "../lib/ipc" }
 syscall = { path = "../lib/syscall" }

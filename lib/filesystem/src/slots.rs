@@ -131,6 +131,11 @@ impl SlotIndex {
         seq
     }
 
+    /// Текущий `seq` узла. Узел вне индекса - `None`.
+    pub fn seq(&self, node: NodeId) -> Option<u64> {
+        self.nodes.get(&node).map(|entry| entry.seq)
+    }
+
     /// Читатели узла.
     pub fn readers(&self, node: NodeId) -> &[Reader] {
         self.nodes

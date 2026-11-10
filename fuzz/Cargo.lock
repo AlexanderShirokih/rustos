@@ -53,6 +53,7 @@ dependencies = [
 name = "filesystem"
 version = "0.1.0"
 dependencies = [
+ "ext4",
  "filesystem-abi",
  "userland",
  "userland-image",
@@ -93,6 +94,14 @@ name = "ipc"
 version = "0.1.0"
 dependencies = [
  "io",
+ "syscall",
+]
+
+[[package]]
+name = "ipc-test"
+version = "0.1.0"
+dependencies = [
+ "ipc",
  "syscall",
 ]
 
@@ -141,6 +150,7 @@ dependencies = [
  "filesystem",
  "filesystem-abi",
  "ipc",
+ "ipc-test",
  "libfuzzer-sys",
  "linux-elf",
  "syscall",

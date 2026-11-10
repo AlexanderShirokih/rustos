@@ -17,7 +17,7 @@ const IMAGE_DIRECTORY: &str = "/boot/testrunner";
 
 const LISTINGS: usize = 128;
 
-const FILE_SYSTEM_ERRORS: [(FileSystemError, ErrorKind); 17] = [
+const FILE_SYSTEM_ERRORS: [(FileSystemError, ErrorKind); 18] = [
     (FileSystemError::NotFound, ErrorKind::NotFound),
     (FileSystemError::NotADirectory, ErrorKind::NotADirectory),
     (FileSystemError::IsADirectory, ErrorKind::IsADirectory),
@@ -38,6 +38,7 @@ const FILE_SYSTEM_ERRORS: [(FileSystemError, ErrorKind); 17] = [
     (FileSystemError::NotSupported, ErrorKind::Unsupported),
     (FileSystemError::Unresponsive, ErrorKind::TimedOut),
     (FileSystemError::WrongMode, ErrorKind::PermissionDenied),
+    (FileSystemError::Io, ErrorKind::Uncategorized),
 ];
 
 fn kind_of<T>(result: io::Result<T>) -> Option<ErrorKind> {

@@ -37,6 +37,7 @@ use crate::{
         encoded, image, pause, request, view,
     },
     filesystem::{IMAGE_FILE, LEAK_ROUNDS, open},
+    filesystem_io::IoClient,
     journal_fixture_protocol::{
         END_LINE, END_SOURCE, GAP_MARK, KERNEL_MARK, READY_LINE, REPORT_SEPARATOR, TIME_MARK,
         WATCHED_SOURCE,
@@ -55,6 +56,7 @@ const HELD: &str = "held";
 const STARVED: &str = "starved";
 const FILES: &str = "files";
 const CRASH_FILES: &str = "crash-files";
+const HELD_FILES: &str = "held-files";
 const RAM_FILES: &str = "ram-files";
 const ROOT_VIEW: &str = "root";
 const RTC_REQUIREMENT: &str = "rtc";
@@ -72,6 +74,9 @@ const FEATURED_REQUIREMENT: &str = "featured";
 const HELD_PATH: &str = "/held";
 const WRITTEN_PATH: &str = "/written";
 const RENAMED_PATH: &str = "/renamed";
+const RELEASE_PATH: &str = "/release";
+const HELD_BODY_LEN: usize = 20 * 1024;
+const OTHER_BODY: &[u8] = b"read while another node waits";
 const IMAGE_MOUNT: &str = "/boot";
 const NESTED_SPARE_MOUNT: &str = "/boot/spare";
 const AREA_SCOPE: &str = "/boot/scope-consumer-fixture";
@@ -203,6 +208,12 @@ const CRASH_FS: ComponentSpec<'static> = ComponentSpec {
     executable: "/crash-filesystem",
     name: "crash-filesystem",
     restarts: 1,
+    ..RAM_FS
+};
+
+const HELD_FS: ComponentSpec<'static> = ComponentSpec {
+    executable: "/held-filesystem",
+    name: "held-filesystem",
     ..RAM_FS
 };
 
@@ -640,6 +651,15 @@ fn answered(request: JoinHandle) -> u32 {
         .join(Timeout::POLL)
         .expect("request thread is joined");
     code
+}
+
+fn held_body() -> Vec<u8> {
+    b"held"
+        .iter()
+        .copied()
+        .cycle()
+        .take(HELD_BODY_LEN)
+        .collect()
 }
 
 fn budget_scenario() -> (Composition, Importer) {
@@ -1581,6 +1601,73 @@ fn a_component_that_faults_is_restarted() {
 
     test_harness::check!(matches!(renamed, Err(CallError::Ipc(_))));
     test_harness::check_eq!(rewritten, Err(CallError::Remote(FileSystemError::NotFound)));
+    finish(composition);
+}
+
+#[test_harness::test]
+fn a_read_waiting_on_the_backend_leaves_other_nodes_of_the_volume_served() {
+    let composition = scenario(&[HELD_FS]);
+    let importer = composition.importer(&[crate::composition::Import {
+        declaration: RequirementDeclaration::session(HELD_FILES, file_system::Protocol::ID),
+        namespace_root: None,
+    }]);
+    let bytes = query(&[pair("fs", "held")]);
+    let attributes = Attributes::decode(&bytes).expect("query decodes");
+    let volume = || {
+        session::<file_system::Protocol>(
+            importer.handle(),
+            HELD_FILES,
+            attributes,
+            COMPONENT_REPLY_TIMEOUT,
+        )
+        .expect("held volume session")
+    };
+    let writer = IoClient::new(volume().client());
+    for (path, body) in [
+        (HELD_PATH, held_body()),
+        (WRITTEN_PATH, OTHER_BODY.to_vec()),
+    ] {
+        let opened = writer
+            .open(path, AccessMode::ReadWrite, OpenFlags::CREATE)
+            .wait()
+            .expect("file created");
+        let written = writer
+            .write(opened.fd, 0, &body)
+            .map(|written| written.count);
+        test_harness::check_eq!(written, Ok(u32::try_from(body.len()).expect("body length")));
+    }
+
+    let held = volume();
+    let reader = spawn_owned(move || {
+        let client = IoClient::new(held.client());
+        let opened = client
+            .open(HELD_PATH, AccessMode::Read, OpenFlags::NONE)
+            .wait()
+            .expect("held file opens");
+        let mut body = alloc::vec![0; HELD_BODY_LEN];
+        let read = client.read(opened.fd, 0, &mut body);
+        u32::from(read == Ok(HELD_BODY_LEN as u32) && body == held_body())
+    })
+    .expect("reader thread starts");
+    await_component_lines(HELD_FS.name, 1);
+
+    let opened = writer
+        .open(WRITTEN_PATH, AccessMode::Read, OpenFlags::NONE)
+        .wait()
+        .expect("other file opens");
+    let mut other = [0; OTHER_BODY.len()];
+    let read = writer.read(opened.fd, 0, &mut other);
+    let waiting = reader.wait(Timeout::POLL).is_err();
+    let released = writer
+        .open(RELEASE_PATH, AccessMode::Read, OpenFlags::NONE)
+        .wait()
+        .err();
+
+    test_harness::check_eq!(read, Ok(OTHER_BODY.len() as u32));
+    test_harness::check_eq!(&other, OTHER_BODY);
+    test_harness::check!(waiting);
+    test_harness::check_eq!(released, Some(CallError::Remote(FileSystemError::NotFound)));
+    test_harness::check_eq!(answered(reader), 1);
     finish(composition);
 }
 

@@ -158,6 +158,7 @@ static const struct refusal refusals[] = {
     { "NotSupported", ENOTSUP },
     { "Unresponsive", ETIMEDOUT },
     { "WrongMode", EBADF },
+    { "Io", EIO },
 };
 
 /* Результат и размеры идут через volatile: компилятор не сворачивает вызовы библиотеки. */

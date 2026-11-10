@@ -1,5 +1,5 @@
-//! Модель файловой системы: трейт бекенда, референсный ramfs, дерево поверх userland-образа и
-//! таблица сессий. Модель независима от системных вызовов и IPC.
+//! Модель файловой системы: трейт бекенда, референсный ramfs, дерево поверх userland-образа,
+//! дерево тома ext4 и таблица сессий. Модель независима от системных вызовов и IPC.
 //!
 //! Модель обслуживает одно монтирование. Корень её дерева имён есть корень монтирования, и
 //! пути отсчитываются от него. Ни префикс этого монтирования, ни соседние монтирования модели
@@ -18,6 +18,7 @@ extern crate std;
 
 mod backend;
 mod content;
+mod ext4fs;
 mod image;
 mod node;
 mod ram;
@@ -26,7 +27,8 @@ mod slots;
 mod store;
 
 pub use backend::{DirBatch, FileSystemBackend, NodeMetadata};
-pub use content::ContentHolders;
+pub use content::{ContentHolder, ContentHolders};
+pub use ext4fs::Ext4FileSystem;
 pub use image::{ImageFileSystem, ImageFileSystemError};
 pub use node::{NodeId, Window};
 pub use ram::RamFileSystem;

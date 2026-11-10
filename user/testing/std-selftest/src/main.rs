@@ -10,6 +10,7 @@
     can_vector,
     fs_set_times,
     io_error_too_many_open_files,
+    io_error_uncategorized,
     molecular_ext,
     set_permissions_nofollow
 )]

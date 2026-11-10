@@ -50,10 +50,12 @@ members = [
     "lib/virtio",
     "lib/virtio-mmio-abi",
 ]
-# `lib/ipc-test` и `lib/syscall-user` лежат внутри каталога корня, но принадлежат другим workspace.
+# `lib/ext4-test`, `lib/ipc-test` и `lib/syscall-user` лежат внутри каталога корня, но принадлежат
+# другим workspace.
 exclude = [
     "fuzz",
     "kernel/platform",
+    "lib/ext4-test",
     "lib/ipc-test",
     "lib/std-runtime",
     "lib/syscall-user",
@@ -107,6 +109,7 @@ block-abi = { path = "lib/block-abi" }
 display-abi = { path = "lib/display-abi" }
 elf = { path = "lib/elf" }
 ext4 = { path = "lib/ext4" }
+ext4-test = { path = "lib/ext4-test" }
 input-abi = { path = "lib/input-abi" }
 log-abi = { path = "lib/log-abi" }
 platform-abi = { path = "lib/platform-abi" }

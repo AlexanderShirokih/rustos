@@ -7,12 +7,13 @@
 //! номером. Значение, выданное до переиспользования, до нового узла не достаёт.
 
 use alloc::{string::String, vec, vec::Vec};
+use core::cell::RefCell;
 
 use filesystem_abi::{DirCursor, DirEntry, FileSystemError, Listed, NodeKind, Path};
 use userland::USERLAND_PAGE_SIZE;
 
 use crate::{
-    backend::{DirBatch, FileSystemBackend, NodeMetadata},
+    backend::{DirBatch, FileSystemBackend, NodeMetadata, kind_mismatch},
     node::{NodeId, Window},
     store::{ByteStore, StoreId},
 };
@@ -72,10 +73,14 @@ struct Placement {
     name: String,
 }
 
+struct Tree {
+    nodes: Vec<Cell>,
+}
+
 /// Дерево в куче сервера. Узел со снятым именем остаётся в системе, пока на нём есть хотя бы
 /// один держатель, и освобождается вместе с последним из них.
 pub struct RamFileSystem {
-    nodes: Vec<Cell>,
+    tree: RefCell<Tree>,
 }
 
 impl Cell {
@@ -97,14 +102,7 @@ impl Cell {
     }
 }
 
-impl RamFileSystem {
-    /// Дерево из одного пустого корневого каталога.
-    pub fn new() -> Self {
-        Self {
-            nodes: vec![Cell::root()],
-        }
-    }
-
+impl Tree {
     fn live(&self, id: NodeId) -> Result<&Live, FileSystemError> {
         let cell = self
             .nodes
@@ -269,7 +267,7 @@ impl RamFileSystem {
         Ok(displaced)
     }
 
-    fn drop_name(&mut self, stores: &mut dyn ByteStore, node: NodeId) {
+    fn drop_name(&mut self, stores: &dyn ByteStore, node: NodeId) {
         let Ok(live) = self.live_mut(node) else {
             return;
         };
@@ -279,7 +277,7 @@ impl RamFileSystem {
         }
     }
 
-    fn discard(&mut self, stores: &mut dyn ByteStore, node: NodeId) {
+    fn discard(&mut self, stores: &dyn ByteStore, node: NodeId) {
         let Ok(live) = self.live(node) else {
             return;
         };
@@ -296,18 +294,6 @@ impl RamFileSystem {
         };
         cell.content = Content::Free;
         cell.generation = cell.generation.saturating_add(1);
-    }
-}
-
-impl Default for RamFileSystem {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FileSystemBackend for RamFileSystem {
-    fn is_mutable(&self) -> bool {
-        true
     }
 
     fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
@@ -343,7 +329,7 @@ impl FileSystemBackend for RamFileSystem {
 
     fn unlink(
         &mut self,
-        stores: &mut dyn ByteStore,
+        stores: &dyn ByteStore,
         path: Path<'_>,
         expected: NodeKind,
     ) -> Result<(), FileSystemError> {
@@ -353,7 +339,7 @@ impl FileSystemBackend for RamFileSystem {
             .ok_or(FileSystemError::NotFound)?;
         let info = self.metadata(node)?;
         if info.kind != expected {
-            return Err(crate::backend::kind_mismatch(expected));
+            return Err(kind_mismatch(expected));
         }
         if info.kind.is_directory() && info.size != 0 {
             return Err(FileSystemError::NotEmpty);
@@ -366,7 +352,7 @@ impl FileSystemBackend for RamFileSystem {
 
     fn rename(
         &mut self,
-        stores: &mut dyn ByteStore,
+        stores: &dyn ByteStore,
         from: Path<'_>,
         to: Path<'_>,
     ) -> Result<(), FileSystemError> {
@@ -377,23 +363,40 @@ impl FileSystemBackend for RamFileSystem {
         if from == to {
             return Ok(());
         }
-        if self.metadata(node)?.kind.is_directory() && to.strip_prefix(from).is_some() {
-            return Err(FileSystemError::InvalidPath);
-        }
 
-        let (target, target_name) = self.parent_of(to)?;
-        if let Some((_, occupant)) = self.locate(target, target_name)?
-            && self.metadata(occupant)?.kind.is_directory()
-        {
-            return Err(FileSystemError::IsADirectory);
-        }
-        let placement = self.reserve(target, target_name)?;
-        let displaced = self.place(target, placement, node)?;
+        let displaced = self.place_renamed(node, from, to)?;
         *self.entry_mut(source, index)? = None;
         if let Some(displaced) = displaced {
             self.drop_name(stores, displaced);
         }
         Ok(())
+    }
+
+    fn place_renamed(
+        &mut self,
+        node: NodeId,
+        from: Path<'_>,
+        to: Path<'_>,
+    ) -> Result<Option<NodeId>, FileSystemError> {
+        if self.metadata(node)?.kind.is_directory() && to.strip_prefix(from).is_some() {
+            return Err(FileSystemError::InvalidPath);
+        }
+
+        let (target, target_name) = self.parent_of(to)?;
+        if self.names_directory(target, target_name)? {
+            return Err(FileSystemError::IsADirectory);
+        }
+        let placement = self.reserve(target, target_name)?;
+
+        self.place(target, placement, node)
+    }
+
+    fn names_directory(&self, directory: NodeId, name: &str) -> Result<bool, FileSystemError> {
+        let Some((_, occupant)) = self.locate(directory, name)? else {
+            return Ok(false);
+        };
+
+        Ok(self.metadata(occupant)?.kind.is_directory())
     }
 
     fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError> {
@@ -420,7 +423,7 @@ impl FileSystemBackend for RamFileSystem {
 
     fn prepare_write(
         &mut self,
-        stores: &mut dyn ByteStore,
+        stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
         len: usize,
@@ -454,7 +457,7 @@ impl FileSystemBackend for RamFileSystem {
 
     fn set_size(
         &mut self,
-        stores: &mut dyn ByteStore,
+        stores: &dyn ByteStore,
         node: NodeId,
         size: u64,
     ) -> Result<(), FileSystemError> {
@@ -550,11 +553,7 @@ impl FileSystemBackend for RamFileSystem {
         size: u64,
         capacity: u64,
     ) -> Result<NodeId, FileSystemError> {
-        let len = usize::try_from(size).map_err(|_| FileSystemError::NoSpace)?;
-        let capacity = usize::try_from(capacity).map_err(|_| FileSystemError::NoSpace)?;
-        if size > FILE_SIZE_MAX || len > capacity {
-            return Err(FileSystemError::NoSpace);
-        }
+        let (len, capacity) = backed_extent(size, capacity)?;
         let (directory, name) = self.parent_of(path)?;
         if self.locate(directory, name)?.is_some() {
             return Err(FileSystemError::AlreadyExists);
@@ -580,7 +579,7 @@ impl FileSystemBackend for RamFileSystem {
         Ok(())
     }
 
-    fn release(&mut self, stores: &mut dyn ByteStore, node: NodeId) {
+    fn release(&mut self, stores: &dyn ByteStore, node: NodeId) {
         let Ok(live) = self.live_mut(node) else {
             return;
         };
@@ -591,15 +590,145 @@ impl FileSystemBackend for RamFileSystem {
     }
 }
 
+impl RamFileSystem {
+    /// Дерево из одного пустого корневого каталога.
+    pub fn new() -> Self {
+        Self {
+            tree: RefCell::new(Tree {
+                nodes: vec![Cell::root()],
+            }),
+        }
+    }
+}
+
+impl Default for RamFileSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl FileSystemBackend for RamFileSystem {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    async fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
+        self.tree.borrow().lookup(path)
+    }
+
+    async fn create(&self, path: Path<'_>, kind: NodeKind) -> Result<NodeId, FileSystemError> {
+        self.tree.borrow_mut().create(path, kind)
+    }
+
+    async fn unlink(
+        &self,
+        stores: &dyn ByteStore,
+        path: Path<'_>,
+        expected: NodeKind,
+    ) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().unlink(stores, path, expected)
+    }
+
+    async fn rename(
+        &self,
+        stores: &dyn ByteStore,
+        from: Path<'_>,
+        to: Path<'_>,
+    ) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().rename(stores, from, to)
+    }
+
+    async fn retain(&self, node: NodeId) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().retain(node)
+    }
+
+    async fn release(&self, stores: &dyn ByteStore, node: NodeId) {
+        self.tree.borrow_mut().release(stores, node);
+    }
+
+    async fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError> {
+        self.tree.borrow().metadata(node)
+    }
+
+    async fn read_window(&self, node: NodeId) -> Result<Window, FileSystemError> {
+        self.tree.borrow().read_window(node)
+    }
+
+    async fn prepare_write(
+        &self,
+        stores: &dyn ByteStore,
+        node: NodeId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Window, FileSystemError> {
+        self.tree
+            .borrow_mut()
+            .prepare_write(stores, node, offset, len)
+    }
+
+    async fn commit_write(&self, node: NodeId, end: u64) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().commit_write(node, end)
+    }
+
+    async fn set_size(
+        &self,
+        stores: &dyn ByteStore,
+        node: NodeId,
+        size: u64,
+    ) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().set_size(stores, node, size)
+    }
+
+    async fn list(
+        &self,
+        node: NodeId,
+        from: DirCursor,
+        out: &mut [u8],
+    ) -> Result<DirBatch, FileSystemError> {
+        self.tree.borrow().list(node, from, out)
+    }
+
+    async fn pin(&self, node: NodeId) -> Result<(), FileSystemError> {
+        self.tree.borrow_mut().pin(node)
+    }
+
+    async fn is_pinned(&self, node: NodeId) -> Result<bool, FileSystemError> {
+        self.tree.borrow().is_pinned(node)
+    }
+
+    async fn create_backed(
+        &self,
+        path: Path<'_>,
+        store: StoreId,
+        size: u64,
+        capacity: u64,
+    ) -> Result<NodeId, FileSystemError> {
+        self.tree
+            .borrow_mut()
+            .create_backed(path, store, size, capacity)
+    }
+}
+
 fn node_id(slot: usize, generation: u32) -> NodeId {
     #[allow(clippy::cast_possible_truncation)]
     let packed = (generation << SLOT_BITS) | slot as u32;
     NodeId::from_raw(packed)
 }
 
+fn backed_extent(size: u64, capacity: u64) -> Result<(usize, usize), FileSystemError> {
+    let len = usize::try_from(size).map_err(|_| FileSystemError::NoSpace)?;
+    let capacity = usize::try_from(capacity).map_err(|_| FileSystemError::NoSpace)?;
+    if size > FILE_SIZE_MAX || len > capacity {
+        return Err(FileSystemError::NoSpace);
+    }
+
+    Ok((len, capacity))
+}
+
 fn reserve_file(
     file: &mut File,
-    stores: &mut dyn ByteStore,
+    stores: &dyn ByteStore,
     end: usize,
 ) -> Result<bool, FileSystemError> {
     if end as u64 > FILE_SIZE_MAX {
@@ -641,6 +770,7 @@ mod tests {
     use filesystem_abi::{
         DirCursor, DirEntry, ENTRY_HEADER_SIZE, FileSystemError, Listed, NodeKind, Path,
     };
+    use ipc_test::complete;
     use userland::USERLAND_PAGE_SIZE;
 
     use super::{FILE_SIZE_MAX, NODE_LIMIT, RamFileSystem as Backend, SLOT_MASK};
@@ -667,11 +797,11 @@ mod tests {
         DirCursor::from_raw(slot)
     }
 
-    fn file(fs: &mut RamFileSystem, text: &str) -> NodeId {
+    fn file(fs: &RamFileSystem, text: &str) -> NodeId {
         fs.create(path(text), NodeKind::File).expect("create file")
     }
 
-    fn directory(fs: &mut RamFileSystem, text: &str) -> NodeId {
+    fn directory(fs: &RamFileSystem, text: &str) -> NodeId {
         fs.create(path(text), NodeKind::Directory)
             .expect("create directory")
     }
@@ -715,9 +845,9 @@ mod tests {
 
     #[test]
     fn created_node_is_found_by_its_path() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        let sample = file(&mut fs, "/data/sample");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        let sample = file(&fs, "/data/sample");
         assert_eq!(fs.lookup(path("/data")), Ok(data));
         assert_eq!(fs.lookup(path("/data/sample")), Ok(sample));
         assert_eq!(fs.lookup(Path::ROOT), Ok(NodeId::from_raw(0)));
@@ -726,8 +856,8 @@ mod tests {
 
     #[test]
     fn create_of_existing_node_is_rejected() {
-        let mut fs = RamFileSystem::new();
-        file(&mut fs, "/lock");
+        let fs = RamFileSystem::new();
+        file(&fs, "/lock");
         assert_eq!(
             fs.create(path("/lock"), NodeKind::File),
             Err(FileSystemError::AlreadyExists)
@@ -740,8 +870,8 @@ mod tests {
 
     #[test]
     fn lookup_of_missing_name_is_not_found() {
-        let mut fs = RamFileSystem::new();
-        directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        directory(&fs, "/data");
         assert_eq!(
             fs.lookup(path("/data/sample")),
             Err(FileSystemError::NotFound)
@@ -751,8 +881,8 @@ mod tests {
 
     #[test]
     fn descent_through_a_file_is_not_a_directory() {
-        let mut fs = RamFileSystem::new();
-        file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        file(&fs, "/sample");
         assert_eq!(
             fs.lookup(path("/sample/inner")),
             Err(FileSystemError::NotADirectory)
@@ -765,7 +895,7 @@ mod tests {
 
     #[test]
     fn create_of_the_root_is_rejected() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         assert_eq!(
             fs.create(Path::ROOT, NodeKind::Directory),
             Err(FileSystemError::InvalidPath)
@@ -778,8 +908,8 @@ mod tests {
 
     #[test]
     fn read_at_offset_and_past_the_end() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"hello world").expect("write");
         assert_eq!(read(&fs, sample, 0, 5), b"hello");
         assert_eq!(read(&fs, sample, 6, 5), b"world");
@@ -790,8 +920,8 @@ mod tests {
 
     #[test]
     fn write_past_the_end_grows_the_file_with_zeros() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         assert_eq!(fs.write_at(sample, 4, b"tail"), Ok(4));
         assert_eq!(fs.metadata(sample).expect("metadata").size, 8);
         assert_eq!(read(&fs, sample, 0, 8), b"\0\0\0\0tail");
@@ -803,21 +933,18 @@ mod tests {
 
     #[test]
     fn empty_write_past_the_end_keeps_the_size() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         assert_eq!(fs.write_at(sample, 4, b""), Ok(0));
         assert_eq!(fs.metadata(sample).expect("metadata").size, 0);
     }
 
     #[test]
     fn append_returns_the_offset_of_the_written_bytes() {
-        let mut fs = RamFileSystem::new();
-        let log = file(&mut fs, "/log");
+        let fs = RamFileSystem::new();
+        let log = file(&fs, "/log");
         assert_eq!(fs.append(log, b""), Ok(0));
-        assert_eq!(
-            fs.backend.read_window(log),
-            Err(FileSystemError::NotSupported)
-        );
+        assert_eq!(fs.read_window(log), Err(FileSystemError::NotSupported));
         assert_eq!(fs.append(log, b"one"), Ok(0));
         assert_eq!(fs.append(log, b"two"), Ok(3));
         assert_eq!(fs.append(log, b""), Ok(6));
@@ -826,8 +953,8 @@ mod tests {
 
     #[test]
     fn set_size_truncates_and_extends() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"hello world").expect("write");
 
         assert_eq!(fs.set_size(sample, 5), Ok(()));
@@ -843,8 +970,8 @@ mod tests {
 
     #[test]
     fn length_past_the_ceiling_is_refused() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
 
         for size in [FILE_SIZE_MAX + 1, 1 << 40, u64::MAX] {
@@ -864,8 +991,8 @@ mod tests {
 
     #[test]
     fn file_grows_up_to_the_ceiling_and_no_further() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
 
         assert_eq!(fs.set_size(sample, FILE_SIZE_MAX), Ok(()));
         assert_eq!(fs.metadata(sample).expect("metadata").size, FILE_SIZE_MAX);
@@ -884,8 +1011,8 @@ mod tests {
 
     #[test]
     fn unlink_removes_the_name_and_keeps_the_node() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.retain(sample).expect("retain");
         fs.write_at(sample, 0, b"body").expect("write");
 
@@ -901,8 +1028,8 @@ mod tests {
 
     #[test]
     fn unlink_of_a_node_without_holders_takes_it_out_of_the_arena() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
 
         assert_eq!(fs.unlink(path("/sample"), NodeKind::File), Ok(()));
@@ -915,30 +1042,30 @@ mod tests {
 
     #[test]
     fn slot_is_reused_when_the_last_holder_is_gone() {
-        let mut fs = RamFileSystem::new();
-        let held = file(&mut fs, "/held");
+        let fs = RamFileSystem::new();
+        let held = file(&fs, "/held");
         fs.retain(held).expect("retain");
         fs.unlink(path("/held"), NodeKind::File).expect("unlink");
 
         // Слот занят до ухода держателя. Соседнее имя создаётся рядом.
-        let neighbour = file(&mut fs, "/neighbour");
+        let neighbour = file(&fs, "/neighbour");
         assert_ne!(slot_of(neighbour), slot_of(held));
         assert_eq!(fs.metadata(held).expect("metadata").kind, NodeKind::File);
 
         fs.release(held);
-        let fresh = file(&mut fs, "/fresh");
+        let fresh = file(&fs, "/fresh");
         assert_eq!(slot_of(fresh), slot_of(held));
         assert_eq!(fs.metadata(held), Err(FileSystemError::NotFound));
     }
 
     #[test]
     fn identifier_of_a_freed_node_does_not_reach_the_reused_slot() {
-        let mut fs = RamFileSystem::new();
-        let stale = file(&mut fs, "/stale");
+        let fs = RamFileSystem::new();
+        let stale = file(&fs, "/stale");
         fs.write_at(stale, 0, b"stale").expect("write");
         fs.unlink(path("/stale"), NodeKind::File).expect("unlink");
 
-        let fresh = file(&mut fs, "/fresh");
+        let fresh = file(&fs, "/fresh");
         fs.write_at(fresh, 0, b"fresh").expect("write");
         // Слот тот же, поколение ушло вперёд. Прежнее значение до нового узла не достаёт.
         assert_eq!(slot_of(fresh), slot_of(stale));
@@ -950,20 +1077,20 @@ mod tests {
 
     #[test]
     fn create_and_unlink_cycle_does_not_exhaust_the_arena() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         for _ in 0..10 * NODE_LIMIT {
-            file(&mut fs, "/cycle");
+            file(&fs, "/cycle");
             fs.unlink(path("/cycle"), NodeKind::File).expect("unlink");
         }
         // Корень и ячейка снятого имени - всё, что занимает арена цикла.
-        assert_eq!(fs.backend.nodes.len(), 2);
+        assert_eq!(fs.backend.tree.borrow().nodes.len(), 2);
         assert!(fs.create(path("/cycle"), NodeKind::File).is_ok());
     }
 
     #[test]
     fn backing_of_an_unlinked_node_leaves_with_it() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
         let window = fs.backing(sample).expect("backing");
 
@@ -977,9 +1104,9 @@ mod tests {
 
     #[test]
     fn unlink_of_a_non_empty_directory_is_refused() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/sample");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/sample");
 
         assert_eq!(
             fs.unlink(path("/data"), NodeKind::Directory),
@@ -993,9 +1120,9 @@ mod tests {
 
     #[test]
     fn unlink_of_an_emptied_directory_is_allowed() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/sample");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/sample");
 
         fs.unlink(path("/data/sample"), NodeKind::File)
             .expect("unlink the entry");
@@ -1007,9 +1134,9 @@ mod tests {
 
     #[test]
     fn unlink_of_a_kind_that_does_not_match_keeps_the_name() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        let sample = file(&fs, "/sample");
 
         assert_eq!(
             fs.unlink(path("/data"), NodeKind::File),
@@ -1026,10 +1153,10 @@ mod tests {
 
     #[test]
     fn rename_moves_the_node_between_directories() {
-        let mut fs = RamFileSystem::new();
-        directory(&mut fs, "/data");
-        directory(&mut fs, "/store");
-        let sample = file(&mut fs, "/data/sample");
+        let fs = RamFileSystem::new();
+        directory(&fs, "/data");
+        directory(&fs, "/store");
+        let sample = file(&fs, "/data/sample");
 
         assert_eq!(
             fs.rename(path("/data/sample"), path("/store/sample")),
@@ -1044,9 +1171,9 @@ mod tests {
 
     #[test]
     fn rename_replaces_an_occupied_file_name() {
-        let mut fs = RamFileSystem::new();
-        let fresh = file(&mut fs, "/sample.new");
-        let stale = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let fresh = file(&fs, "/sample.new");
+        let stale = file(&fs, "/sample");
         fs.write_at(fresh, 0, b"fresh").expect("write");
 
         assert_eq!(fs.rename(path("/sample.new"), path("/sample")), Ok(()));
@@ -1061,9 +1188,9 @@ mod tests {
 
     #[test]
     fn rename_keeps_a_held_node_of_the_replaced_name() {
-        let mut fs = RamFileSystem::new();
-        let fresh = file(&mut fs, "/sample.new");
-        let stale = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let fresh = file(&fs, "/sample.new");
+        let stale = file(&fs, "/sample");
         fs.write_at(stale, 0, b"stale").expect("write");
         fs.retain(stale).expect("retain");
 
@@ -1077,10 +1204,10 @@ mod tests {
 
     #[test]
     fn rename_keeps_the_slot_of_the_replaced_name() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
         for name in ["a", "b", "c"] {
-            file(&mut fs, &(String::from("/data/") + name));
+            file(&fs, &(String::from("/data/") + name));
         }
 
         fs.rename(path("/data/c"), path("/data/b")).expect("rename");
@@ -1092,9 +1219,9 @@ mod tests {
 
     #[test]
     fn rename_onto_a_directory_is_rejected() {
-        let mut fs = RamFileSystem::new();
-        file(&mut fs, "/sample");
-        directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        file(&fs, "/sample");
+        directory(&fs, "/data");
         assert_eq!(
             fs.rename(path("/sample"), path("/data")),
             Err(FileSystemError::IsADirectory)
@@ -1103,7 +1230,7 @@ mod tests {
 
     #[test]
     fn rename_of_a_missing_source_is_not_found() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         assert_eq!(
             fs.rename(path("/absent"), path("/target")),
             Err(FileSystemError::NotFound)
@@ -1112,9 +1239,9 @@ mod tests {
 
     #[test]
     fn rename_of_a_directory_into_itself_is_rejected() {
-        let mut fs = RamFileSystem::new();
-        directory(&mut fs, "/data");
-        directory(&mut fs, "/data/inner");
+        let fs = RamFileSystem::new();
+        directory(&fs, "/data");
+        directory(&fs, "/data/inner");
         assert_eq!(
             fs.rename(path("/data"), path("/data/inner/data")),
             Err(FileSystemError::InvalidPath)
@@ -1125,7 +1252,7 @@ mod tests {
 
     #[test]
     fn rename_of_a_missing_source_onto_itself_is_not_found() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         assert_eq!(
             fs.rename(path("/absent"), path("/absent")),
             Err(FileSystemError::NotFound)
@@ -1134,10 +1261,10 @@ mod tests {
 
     #[test]
     fn list_fills_the_buffer_in_batches() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
         for name in ["a", "b", "c"] {
-            file(&mut fs, &(String::from("/data/") + name));
+            file(&fs, &(String::from("/data/") + name));
         }
 
         let room = 2 * (ENTRY_HEADER_SIZE + 1);
@@ -1152,13 +1279,13 @@ mod tests {
 
     #[test]
     fn slot_indices_are_stable_across_unlink() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
         for name in ["a", "b", "c"] {
-            file(&mut fs, &(String::from("/data/") + name));
+            file(&fs, &(String::from("/data/") + name));
         }
         fs.unlink(path("/data/b"), NodeKind::File).expect("unlink");
-        file(&mut fs, "/data/d");
+        file(&fs, "/data/d");
 
         // Соседи надгробия не сдвинулись, а новая запись переиспользовала его слот.
         assert_eq!(listing(&fs, data, DirCursor::START, 64).0, ["a", "d", "c"]);
@@ -1168,10 +1295,10 @@ mod tests {
 
     #[test]
     fn node_count_is_capped() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         // Корень уже занимает узел арены.
         for index in 1..NODE_LIMIT {
-            file(&mut fs, &(String::from("/n") + &index.to_string()));
+            file(&fs, &(String::from("/n") + &index.to_string()));
         }
         assert_eq!(
             fs.create(path("/one-too-many"), NodeKind::File),
@@ -1183,9 +1310,9 @@ mod tests {
 
     #[test]
     fn rename_cycle_reuses_tombstones() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/a");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/a");
         for _ in 0..8 {
             fs.rename(path("/data/a"), path("/data/b")).expect("rename");
             fs.rename(path("/data/b"), path("/data/a")).expect("rename");
@@ -1198,10 +1325,10 @@ mod tests {
 
     #[test]
     fn every_entry_is_listed_once_across_batches_over_tombstones() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
         for name in ["a", "b", "c", "d", "e"] {
-            file(&mut fs, &(String::from("/data/") + name));
+            file(&fs, &(String::from("/data/") + name));
         }
         fs.unlink(path("/data/b"), NodeKind::File).expect("unlink");
 
@@ -1228,9 +1355,9 @@ mod tests {
 
     #[test]
     fn list_into_a_buffer_shorter_than_a_record_writes_nothing() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/a");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/a");
 
         // Запись не помещается. Перечисление стоит на своём слоте, и повтор с
         // тем же буфером не сдвинет его.
@@ -1242,18 +1369,18 @@ mod tests {
 
     #[test]
     fn list_past_the_last_slot_is_empty() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/a");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/a");
         assert_eq!(listing(&fs, data, cursor(7), 64).1, listed(0, 7, true));
     }
 
     #[test]
     fn kinds_of_the_listed_entries_are_reported() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        file(&mut fs, "/data/sample");
-        directory(&mut fs, "/data/rc.d");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        file(&fs, "/data/sample");
+        directory(&fs, "/data/rc.d");
 
         let mut out = vec![0; 64];
         fs.list(data, DirCursor::START, &mut out).expect("list");
@@ -1265,9 +1392,9 @@ mod tests {
 
     #[test]
     fn file_and_directory_operations_do_not_mix() {
-        let mut fs = RamFileSystem::new();
-        let data = directory(&mut fs, "/data");
-        let sample = file(&mut fs, "/data/sample");
+        let fs = RamFileSystem::new();
+        let data = directory(&fs, "/data");
+        let sample = file(&fs, "/data/sample");
 
         assert_eq!(
             fs.read_at(data, 0, &mut [0; 4]),
@@ -1287,15 +1414,15 @@ mod tests {
 
     #[test]
     fn empty_file_has_no_backing() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         assert_eq!(fs.backing(sample), Err(FileSystemError::NotSupported));
     }
 
     #[test]
     fn nonempty_file_shares_its_store_bytes() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"before").expect("write");
 
         let window = fs.backing(sample).expect("backing");
@@ -1321,8 +1448,8 @@ mod tests {
 
     #[test]
     fn issued_backing_pins_capacity() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
         fs.backing(sample).expect("backing");
         fs.pin(sample).expect("pin");
@@ -1343,8 +1470,8 @@ mod tests {
 
     #[test]
     fn unissued_backing_grows_between_regions() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
         let old = fs.backing(sample).expect("backing");
 
@@ -1369,12 +1496,12 @@ mod tests {
     fn failed_region_growth_keeps_the_file_and_releases_the_candidate() {
         struct RefuseCopy {
             bytes: HeapByteStore,
-            candidate: Option<crate::StoreId>,
+            candidate: core::cell::Cell<Option<crate::StoreId>>,
         }
         impl ByteStore for RefuseCopy {
-            fn allocate(&mut self, size: usize) -> Result<crate::StoreId, FileSystemError> {
+            fn allocate(&self, size: usize) -> Result<crate::StoreId, FileSystemError> {
                 let store = self.bytes.allocate(size)?;
-                self.candidate = Some(store);
+                self.candidate.set(Some(store));
                 Ok(store)
             }
             fn read(
@@ -1386,7 +1513,7 @@ mod tests {
                 self.bytes.read(store, offset, out)
             }
             fn write(
-                &mut self,
+                &self,
                 store: crate::StoreId,
                 offset: usize,
                 data: &[u8],
@@ -1394,7 +1521,7 @@ mod tests {
                 self.bytes.write(store, offset, data)
             }
             fn zero(
-                &mut self,
+                &self,
                 store: crate::StoreId,
                 offset: usize,
                 len: usize,
@@ -1402,7 +1529,7 @@ mod tests {
                 self.bytes.zero(store, offset, len)
             }
             fn copy(
-                &mut self,
+                &self,
                 _: crate::StoreId,
                 _: usize,
                 _: crate::StoreId,
@@ -1411,41 +1538,41 @@ mod tests {
             ) -> Result<(), FileSystemError> {
                 Err(FileSystemError::NoSpace)
             }
-            fn release(&mut self, store: crate::StoreId) {
+            fn release(&self, store: crate::StoreId) {
                 self.bytes.release(store);
             }
         }
 
-        let mut fs = Backend::new();
-        let mut stores = RefuseCopy {
+        let fs = Backend::new();
+        let stores = RefuseCopy {
             bytes: HeapByteStore::new(),
-            candidate: None,
+            candidate: core::cell::Cell::new(None),
         };
 
-        let node = fs.create(path("/sample"), NodeKind::File).expect("create");
-        let prepared = fs.prepare_write(&mut stores, node, 0, 4).expect("prepare");
+        let node = complete(fs.create(path("/sample"), NodeKind::File)).expect("create");
+        let prepared = complete(fs.prepare_write(&stores, node, 0, 4)).expect("prepare");
         stores.write(prepared.store, 0, b"body").expect("write");
-        fs.commit_write(node, 4).expect("commit");
-        let old = fs.read_window(node).expect("backing");
+        complete(fs.commit_write(node, 4)).expect("commit");
+        let old = complete(fs.read_window(node)).expect("backing");
 
         assert_eq!(
-            fs.set_size(&mut stores, node, USERLAND_PAGE_SIZE + 1),
+            complete(fs.set_size(&stores, node, USERLAND_PAGE_SIZE + 1)),
             Err(FileSystemError::NoSpace)
         );
-        assert_eq!(fs.metadata(node).expect("metadata").size, 4);
-        assert_eq!(fs.read_window(node), Ok(old));
+        assert_eq!(complete(fs.metadata(node)).expect("metadata").size, 4);
+        assert_eq!(complete(fs.read_window(node)), Ok(old));
         let mut out = [0; 4];
         stores.read(old.store, 0, &mut out).expect("old data");
         assert_eq!(&out, b"body");
         assert_eq!(
-            stores.read(stores.candidate.expect("candidate"), 0, &mut out),
+            stores.read(stores.candidate.get().expect("candidate"), 0, &mut out),
             Err(FileSystemError::NotFound)
         );
     }
 
     #[test]
     fn file_can_be_created_over_an_existing_store() {
-        let mut fs = RamFileSystem::new();
+        let fs = RamFileSystem::new();
         let store = fs
             .stores
             .allocate(USERLAND_PAGE_SIZE as usize)
@@ -1454,7 +1581,6 @@ mod tests {
             .write(store, 0, b"shared")
             .expect("initialize store");
         let sample = fs
-            .backend
             .create_backed(path("/shared"), store, 6, USERLAND_PAGE_SIZE)
             .expect("create backed file");
 
@@ -1465,19 +1591,19 @@ mod tests {
             fs.write_at(sample, USERLAND_PAGE_SIZE, b"x"),
             Err(FileSystemError::NoSpace)
         );
-        assert_eq!(fs.backend.is_pinned(sample), Ok(true));
+        assert_eq!(fs.is_pinned(sample), Ok(true));
     }
 
     #[test]
     fn only_an_issued_backing_pins_a_file() {
-        let mut fs = RamFileSystem::new();
-        let sample = file(&mut fs, "/sample");
+        let fs = RamFileSystem::new();
+        let sample = file(&fs, "/sample");
         fs.write_at(sample, 0, b"body").expect("write");
-        assert_eq!(fs.backend.is_pinned(sample), Ok(false));
+        assert_eq!(fs.is_pinned(sample), Ok(false));
 
         fs.backing(sample).expect("backing");
         fs.pin(sample).expect("pin");
 
-        assert_eq!(fs.backend.is_pinned(sample), Ok(true));
+        assert_eq!(fs.is_pinned(sample), Ok(true));
     }
 }

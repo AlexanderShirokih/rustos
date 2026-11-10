@@ -97,6 +97,7 @@ display-abi = { path = "../lib/display-abi" }
 elf = { path = "../lib/elf" }
 fdt = { path = "../lib/fdt" }
 fdt-test = { path = "../lib/fdt-test" }
+ext4 = { path = "../lib/ext4" }
 filesystem = { path = "../lib/filesystem" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
 filesystem-client = { path = "../lib/filesystem-client" }

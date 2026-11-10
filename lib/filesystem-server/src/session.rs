@@ -4,7 +4,7 @@ use kernel_objects::Port;
 
 use crate::{error::no_space, server::Shared};
 
-pub(crate) fn open_session(shared: &Shared, volume: usize) -> Result<Port, FileSystemError> {
+pub(crate) fn open_session<B>(shared: &Shared<B>, volume: usize) -> Result<Port, FileSystemError> {
     let MintedSession { badge, port } = shared.service.create_session().map_err(no_space)?;
 
     // Запись сессии создаётся до передачи её capability клиенту.

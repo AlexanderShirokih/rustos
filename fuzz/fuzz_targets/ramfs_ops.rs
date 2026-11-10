@@ -19,16 +19,16 @@
     clippy::std_instead_of_core
 )]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::{Deref, DerefMut},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-use filesystem::{FileSystemBackend, HeapByteStore, NodeId, RamFileSystem as Backend};
+use filesystem::{
+    DirBatch, FileSystemBackend, HeapByteStore, NodeId, NodeMetadata, RamFileSystem as Backend,
+};
 use filesystem_abi::{
     DirCursor, DirEntry, ENTRY_HEADER_SIZE, FileSystemError, Listed, NAME_MAX, NodeKind, PATH_MAX,
     Path,
 };
+use ipc_test::complete;
 use libfuzzer_sys::fuzz_target;
 
 const OPS_MAX: usize = 256;
@@ -64,51 +64,57 @@ impl RamFileSystem {
         }
     }
 
-    fn read_at(&self, node: NodeId, offset: u64, out: &mut [u8]) -> Result<usize, FileSystemError> {
-        self.backend.read_at(&self.stores, node, offset, out)
+    fn lookup(&self, path: Path<'_>) -> Result<NodeId, FileSystemError> {
+        complete(self.backend.lookup(path))
     }
 
-    fn write_at(
-        &mut self,
+    fn create(&self, path: Path<'_>, kind: NodeKind) -> Result<NodeId, FileSystemError> {
+        complete(self.backend.create(path, kind))
+    }
+
+    fn retain(&self, node: NodeId) -> Result<(), FileSystemError> {
+        complete(self.backend.retain(node))
+    }
+
+    fn metadata(&self, node: NodeId) -> Result<NodeMetadata, FileSystemError> {
+        complete(self.backend.metadata(node))
+    }
+
+    fn list(
+        &self,
         node: NodeId,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FileSystemError> {
-        self.backend.write_at(&mut self.stores, node, offset, data)
+        from: DirCursor,
+        out: &mut [u8],
+    ) -> Result<DirBatch, FileSystemError> {
+        complete(self.backend.list(node, from, out))
     }
 
-    fn append(&mut self, node: NodeId, data: &[u8]) -> Result<u64, FileSystemError> {
-        self.backend.append(&mut self.stores, node, data)
+    fn read_at(&self, node: NodeId, offset: u64, out: &mut [u8]) -> Result<usize, FileSystemError> {
+        complete(self.backend.read_at(&self.stores, node, offset, out))
     }
 
-    fn set_size(&mut self, node: NodeId, size: u64) -> Result<(), FileSystemError> {
-        self.backend.set_size(&mut self.stores, node, size)
+    fn write_at(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, FileSystemError> {
+        complete(self.backend.write_at(&self.stores, node, offset, data))
     }
 
-    fn unlink(&mut self, path: Path<'_>, expected: NodeKind) -> Result<(), FileSystemError> {
-        self.backend.unlink(&mut self.stores, path, expected)
+    fn append(&self, node: NodeId, data: &[u8]) -> Result<u64, FileSystemError> {
+        complete(self.backend.append(&self.stores, node, data))
     }
 
-    fn rename(&mut self, from: Path<'_>, to: Path<'_>) -> Result<(), FileSystemError> {
-        self.backend.rename(&mut self.stores, from, to)
+    fn set_size(&self, node: NodeId, size: u64) -> Result<(), FileSystemError> {
+        complete(self.backend.set_size(&self.stores, node, size))
     }
 
-    fn release(&mut self, node: NodeId) {
-        self.backend.release(&mut self.stores, node);
+    fn unlink(&self, path: Path<'_>, expected: NodeKind) -> Result<(), FileSystemError> {
+        complete(self.backend.unlink(&self.stores, path, expected))
     }
-}
 
-impl Deref for RamFileSystem {
-    type Target = Backend;
-
-    fn deref(&self) -> &Self::Target {
-        &self.backend
+    fn rename(&self, from: Path<'_>, to: Path<'_>) -> Result<(), FileSystemError> {
+        complete(self.backend.rename(&self.stores, from, to))
     }
-}
 
-impl DerefMut for RamFileSystem {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.backend
+    fn release(&self, node: NodeId) {
+        complete(self.backend.release(&self.stores, node));
     }
 }
 

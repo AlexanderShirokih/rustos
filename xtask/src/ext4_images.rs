@@ -26,6 +26,7 @@ const SPARSE_RUN_BYTES: usize = 4096;
 const SPARSE_HOLE_BYTES: usize = 8192;
 const CONTIGUOUS_BYTES: usize = 3 * 4096 + 1234;
 const SMALL_BLOCKS_PER_GROUP: &str = "480";
+const LONG_NAME_BYTES: usize = 64;
 
 struct E2fsprogs {
     mke2fs: PathBuf,
@@ -97,9 +98,14 @@ pub(crate) fn write_test_images(root: &Path) -> Result<()> {
 
     recreate(&dir)?;
     create_dir(&large)?;
+    create_dir(&tree.join("dir"))?;
     fs::write(tree.join("hello.txt"), b"hello, ext4\n")?;
     fs::write(tree.join("sparse"), sparse_file())?;
     fs::write(tree.join("contiguous"), contiguous_file())?;
+    fs::write(tree.join("dir/nested.txt"), b"nested\n")?;
+    fs::write(tree.join("l".repeat(LONG_NAME_BYTES)), b"long\n")?;
+    std::os::unix::fs::symlink("hello.txt", tree.join("link"))
+        .with_context(|| format!("Failed to create a symbolic link in {}", tree.display()))?;
     for index in 0..LARGE_DIRECTORY_FILES {
         fs::write(large.join(format!("file{index:03}")), [])?;
     }

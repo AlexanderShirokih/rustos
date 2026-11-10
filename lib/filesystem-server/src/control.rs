@@ -2,7 +2,7 @@
 
 use alloc::rc::Rc;
 
-use filesystem::NodeId;
+use filesystem::{FileSystemBackend, NodeId};
 use filesystem_abi::{
     AccessMode, Content, FileSystemError, NodeDescriptor, NodeInfo, NodeKind, OpenFlags, Opened,
     PATH_MAX, file_system,
@@ -19,13 +19,21 @@ use crate::{
 
 type Debt = IssuedHandle<kind::Reply>;
 
-#[derive(Clone)]
-pub(crate) struct Control {
-    pub(crate) shared: Rc<Shared>,
+pub(crate) struct Control<B> {
+    pub(crate) shared: Rc<Shared<B>>,
     pub(crate) volume: usize,
 }
 
-impl ServiceOwner for Control {
+impl<B> Clone for Control<B> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            volume: self.volume,
+        }
+    }
+}
+
+impl<B: 'static> ServiceOwner for Control<B> {
     type Service = Self;
 
     fn service(&self) -> &Self {
@@ -33,35 +41,31 @@ impl ServiceOwner for Control {
     }
 }
 
-impl Control {
-    fn serve<T>(
-        &self,
-        operation: impl FnOnce(&mut Serving<'_>) -> Result<T, FileSystemError>,
-    ) -> Result<T, FileSystemError> {
-        self.shared.with_state(self.volume, |state| {
-            operation(&mut Serving {
-                state,
-                service: &self.shared.service,
-            })
-        })
+impl<B: FileSystemBackend + 'static> Control<B> {
+    const fn serving(&self) -> Serving<'_, B> {
+        Serving {
+            shared: &self.shared,
+            volume: self.volume,
+        }
     }
 
-    fn path_node(
+    async fn path_node(
         &self,
         delivery: &Delivery,
         path: &str,
     ) -> Result<Option<NodeId>, FileSystemError> {
         let client = client_of(delivery)?;
-        self.shared.with_state(self.volume, |state| {
-            let mut full = [0; PATH_MAX];
-            let scope = &state.sessions.get_mut(client)?.attachment().scope;
-            let path = scoped(scope, path, &mut full)?;
-            match state.backend.lookup(path) {
-                Ok(node) => Ok(Some(node)),
-                Err(FileSystemError::NotFound) => Ok(None),
-                Err(error) => Err(error),
-            }
-        })
+        let (scope, backend) = self.shared.with_state(self.volume, |state| {
+            let scope = state.sessions.get_mut(client)?.attachment().scope.clone();
+            Ok((scope, state.backend.clone()))
+        })?;
+        let mut full = [0; PATH_MAX];
+        let path = scoped(&scope, path, &mut full)?;
+        match backend.lookup(path).await {
+            Ok(node) => Ok(Some(node)),
+            Err(FileSystemError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn opened(
@@ -71,21 +75,32 @@ impl Control {
         mode: AccessMode,
         flags: OpenFlags,
     ) -> Result<Opened<MemoryRegion>, FileSystemError> {
+        let serving = self.serving();
+        let unlocked = async || {
+            serving
+                .open(delivery, path, mode, flags, None)
+                .await?
+                .ok_or(FileSystemError::NotFound)
+        };
         if !flags.contains(OpenFlags::TRUNCATE) {
-            return self.serve(|service| service.open(delivery, path, mode, flags));
+            return unlocked().await;
         }
 
         loop {
-            let Some(node) = self.path_node(delivery, path)? else {
-                return self.serve(|service| service.open(delivery, path, mode, flags));
+            let Some(node) = self.path_node(delivery, path).await? else {
+                return unlocked().await;
             };
 
-            let lease = Lease::node(self.shared.clone(), self.volume, node)?;
+            let lease = Lease::node(self.shared.clone(), self.volume, node).await?;
             let _locked = lease.lock.lock().await;
-
-            if self.path_node(delivery, path)? == Some(node) {
-                let _bracket = Bracket::open(&self.shared, self.volume, node)?;
-                return self.serve(|service| service.open(delivery, path, mode, flags));
+            let _bracket = Bracket::open(&self.shared, self.volume, node)?;
+            // Усекается только узел под замком. Если путь уже называет другой узел, следующий
+            // проход захватывает его замок.
+            if let Some(opened) = serving
+                .open(delivery, path, mode, flags, Some(node))
+                .await?
+            {
+                return Ok(opened);
             }
         }
     }
@@ -111,7 +126,7 @@ impl Control {
 }
 
 #[allow(clippy::unused_async_trait_impl)]
-impl file_system::Service<Delivery> for Control {
+impl<B: FileSystemBackend + 'static> file_system::Service<Delivery> for Control<B> {
     fn start_io(&self, delivery: &Delivery, reply: file_system::start_io::Reply<Debt>) {
         let client = client_of(delivery);
         let started = client.and_then(|client| Exchange::start(&self.shared, self.volume, client));
@@ -160,7 +175,7 @@ impl file_system::Service<Delivery> for Control {
     }
 
     fn close(&self, delivery: &Delivery, fd: NodeDescriptor) -> Result<u32, FileSystemError> {
-        self.serve(|service| service.close(delivery, fd))
+        self.serving().close(delivery, fd)
     }
 
     async fn set_size(
@@ -169,37 +184,49 @@ impl file_system::Service<Delivery> for Control {
         fd: NodeDescriptor,
         size: u64,
     ) -> Result<u32, FileSystemError> {
-        let lease = Lease::descriptor(self.shared.clone(), self.volume, client_of(delivery)?, fd)?;
+        let lease =
+            Lease::descriptor(self.shared.clone(), self.volume, client_of(delivery)?, fd).await?;
         let _locked = lease.lock.lock().await;
         let _bracket = Bracket::open(&self.shared, self.volume, lease.node)?;
-        self.serve(|service| service.set_size(delivery, fd, size))
+        self.serving().set_size(delivery, fd, size).await
     }
 
-    fn stat(&self, delivery: &Delivery, fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError> {
-        self.serve(|service| service.stat(delivery, fd))
+    async fn stat(
+        &self,
+        delivery: &Delivery,
+        fd: NodeDescriptor,
+    ) -> Result<NodeInfo, FileSystemError> {
+        self.serving().stat(delivery, fd).await
     }
 
-    fn rename(&self, delivery: &Delivery, from: &str, to: &str) -> Result<u32, FileSystemError> {
-        self.serve(|service| service.rename(delivery, from, to))
+    async fn rename(
+        &self,
+        delivery: &Delivery,
+        from: &str,
+        to: &str,
+    ) -> Result<u32, FileSystemError> {
+        self.serving().rename(delivery, from, to).await
     }
 
-    fn unlink(
+    async fn unlink(
         &self,
         delivery: &Delivery,
         path: &str,
         expected: NodeKind,
     ) -> Result<u32, FileSystemError> {
-        self.serve(|service| service.unlink(delivery, path, expected))
+        self.serving().unlink(delivery, path, expected).await
     }
 
-    fn create_backed(
+    async fn create_backed(
         &self,
         delivery: &Delivery,
         path: &str,
         region: IssuedHandle<kind::MemoryRegion>,
         size: u64,
     ) -> Result<u32, FileSystemError> {
-        self.serve(|service| service.create_backed(delivery, path, region, size))
+        self.serving()
+            .create_backed(delivery, path, region, size)
+            .await
     }
 
     async fn backing_memory(
@@ -208,8 +235,10 @@ impl file_system::Service<Delivery> for Control {
         fd: NodeDescriptor,
         reply: file_system::backing_memory::Reply<Debt>,
     ) {
-        let lease = client_of(delivery)
-            .and_then(|client| Lease::descriptor(self.shared.clone(), self.volume, client, fd));
+        let lease = match client_of(delivery) {
+            Ok(client) => Lease::descriptor(self.shared.clone(), self.volume, client, fd).await,
+            Err(error) => Err(error),
+        };
         let lease = match lease {
             Ok(lease) => lease,
             Err(error) => {
@@ -221,24 +250,22 @@ impl file_system::Service<Delivery> for Control {
         // закреплённый узел.
         let _locked = lease.lock.lock().await;
         let bracket = Bracket::open(&self.shared, self.volume, lease.node);
-        let backing = bracket
-            .as_ref()
-            .map_err(|&error| error)
-            .and_then(|_| self.serve(|service| service.backing_memory(delivery, fd)));
+        let backing = match &bracket {
+            Ok(_) => self.serving().backing_memory(delivery, fd).await,
+            Err(error) => Err(*error),
+        };
         let node = backing.as_ref().ok().map(|backing| backing.node);
 
         if reply.send(backing.map(|backing| backing.region)).is_ok()
             && let Some(node) = node
+            && let Ok((backend, _)) = self.shared.parts(self.volume)
         {
-            let _ = self.shared.with_state(self.volume, |state| {
-                let pinned = state.backend.pin(node);
-                debug_assert!(pinned.is_ok());
-                Ok(())
-            });
+            let pinned = backend.pin(node).await;
+            debug_assert!(pinned.is_ok());
         }
     }
 
-    fn open_root(
+    async fn open_root(
         &self,
         delivery: &Delivery,
         path: &str,
@@ -246,14 +273,14 @@ impl file_system::Service<Delivery> for Control {
         Delivery,
         Read = Result<ipc::wire::Session<file_system::Protocol>, FileSystemError>,
     > {
-        self.serve(|service| service.open_root(delivery, path))
+        self.serving().open_root(delivery, path).await
     }
 
-    fn take_content(
+    async fn take_content(
         &self,
         delivery: &Delivery,
         fd: NodeDescriptor,
     ) -> impl IntoWireValue<Delivery, Read = Result<Content, FileSystemError>> {
-        self.serve(|service| service.take_content(delivery, fd))
+        self.serving().take_content(delivery, fd).await
     }
 }
