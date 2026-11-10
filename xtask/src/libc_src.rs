@@ -56,12 +56,13 @@ const RELEASE: Pin = Pin::Archive {
     members: &[],
 };
 
-const LLVM_RELEASE: Pin = Pin::Archive {
+pub(crate) const LLVM_RELEASE: Pin = Pin::Archive {
     url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz",
     sha256: "0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a",
     format: Format::TarXz,
     members: &[
         "llvm-project-18.1.8.src/cmake",
+        "llvm-project-18.1.8.src/compiler-rt",
         "llvm-project-18.1.8.src/libcxx",
         "llvm-project-18.1.8.src/libcxxabi",
         "llvm-project-18.1.8.src/libunwind",
@@ -198,6 +199,7 @@ pub(crate) fn materialize(force: bool) -> Result<PathBuf> {
     let clang = clang_version()?;
     check_clang(&clang)?;
     let archiver = archiver()?;
+    check_archiver(&archiver)?;
     let cmake = cmake_version()?;
     let threads_header = root.join(THREADS_HEADER);
     let header = fs::read(&threads_header)
@@ -206,14 +208,13 @@ pub(crate) fn materialize(force: bool) -> Result<PathBuf> {
     let sysroot = root.join(SYSROOT_DIR);
     let stamp_path = sysroot.join(".stamp");
     let stamp = stamp_for(&clang, &cmake, &archiver, &header, &LLVM_RELEASE, &archs);
-    if !force && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
+    if !force && stamp_matches(&stamp_path, &stamp) {
         return Ok(sysroot);
     }
 
     let sources = fetch::materialize("picolibc", &root.join(SOURCE_DIR), &RELEASE, force)?
         .join(format!("picolibc-{VERSION}"));
-    let llvm = fetch::materialize("llvm", &root.join(LLVM_SOURCE_DIR), &LLVM_RELEASE, force)?
-        .join(LLVM_TREE);
+    let llvm = llvm_sources(&root, force)?;
     if sysroot.exists() {
         fs::remove_dir_all(&sysroot)
             .with_context(|| format!("Failed to clear {}", sysroot.display()))?;
@@ -240,6 +241,16 @@ pub(crate) fn run(force: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn llvm_sources(root: &Path, force: bool) -> Result<PathBuf> {
+    let dir = fetch::materialize("llvm", &root.join(LLVM_SOURCE_DIR), &LLVM_RELEASE, force)?;
+
+    Ok(dir.join(LLVM_TREE))
+}
+
+pub(crate) fn stamp_matches(path: &Path, stamp: &str) -> bool {
+    fs::read_to_string(path).ok().as_deref() == Some(stamp)
+}
+
 fn arch_flags(entry: &ArchEntry) -> Result<&'static ArchFlags> {
     ARCH_FLAGS
         .iter()
@@ -252,7 +263,7 @@ fn arch_flags(entry: &ArchEntry) -> Result<&'static ArchFlags> {
         })
 }
 
-fn clang_version() -> Result<String> {
+pub(crate) fn clang_version() -> Result<String> {
     let mut command = Command::new("clang");
     command.arg("-dumpversion");
     let version = shell::output(&mut command, "clang -dumpversion")
@@ -260,7 +271,7 @@ fn clang_version() -> Result<String> {
     Ok(version.trim().to_string())
 }
 
-fn cmake_version() -> Result<String> {
+pub(crate) fn cmake_version() -> Result<String> {
     let mut command = Command::new("cmake");
     command.arg("--version");
     let version = shell::output(&mut command, "cmake --version")
@@ -268,13 +279,11 @@ fn cmake_version() -> Result<String> {
     Ok(version.lines().next().unwrap_or_default().to_string())
 }
 
-fn check_clang(version: &str) -> Result<()> {
+pub(crate) fn check_clang(version: &str) -> Result<()> {
     let major = clang_major(version)
         .with_context(|| format!("clang -dumpversion printed `{version}`, not a version"))?;
     if major < MIN_CLANG_MAJOR {
-        bail!(
-            "clang {version} is too old: picolibc {VERSION} needs clang {MIN_CLANG_MAJOR} or newer"
-        );
+        bail!("clang {version} is too old: the C libraries need clang {MIN_CLANG_MAJOR} or newer");
     }
     Ok(())
 }
@@ -283,7 +292,7 @@ fn clang_major(version: &str) -> Option<u32> {
     version.split('.').next()?.parse().ok()
 }
 
-fn archiver() -> Result<String> {
+pub(crate) fn archiver() -> Result<String> {
     let mut command = Command::new("clang");
     command.arg("-print-prog-name=llvm-ar");
     let found = shell::output(&mut command, "clang -print-prog-name=llvm-ar")?;
@@ -297,6 +306,24 @@ fn archiver_from(found: &str) -> String {
     } else {
         "ar".to_string()
     }
+}
+
+pub(crate) fn check_archiver(archiver: &str) -> Result<()> {
+    let mut command = Command::new(archiver);
+    command.arg("--version");
+    let version = shell::output(&mut command, &format!("{archiver} --version")).ok();
+    if !reads_elf(version.as_deref()) {
+        bail!(
+            "archiver `{archiver}` does not handle ELF objects: install llvm or GNU binutils \
+             and put its bin directory first in PATH, see docs/environment.md (macOS)"
+        );
+    }
+    Ok(())
+}
+
+fn reads_elf(version: Option<&str>) -> bool {
+    // BSD `ar` из macOS не поддерживает `--version` и завершается с ошибкой.
+    version.is_some_and(|text| text.contains("LLVM version") || text.contains("GNU ar"))
 }
 
 fn stamp_for(
@@ -335,11 +362,7 @@ fn build_arch(
     prefix: &Path,
 ) -> Result<()> {
     let build = build_root.join(arch.name);
-    if build.exists() {
-        fs::remove_dir_all(&build)
-            .with_context(|| format!("Failed to clear {}", build.display()))?;
-    }
-    fs::create_dir_all(&build).with_context(|| format!("Failed to create {}", build.display()))?;
+    fetch::recreate(&build)?;
     let cross_file = build.with_extension("cross");
     fs::write(&cross_file, cross_file_text(arch, archiver))
         .with_context(|| format!("Failed to write {}", cross_file.display()))?;
@@ -416,21 +439,16 @@ fn build_runtimes(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut configure = Command::new("cmake");
+    let mut configure = cmake_configure(
+        &sources.join("runtimes"),
+        &build,
+        arch.cpu_family,
+        &flags,
+        archiver,
+    );
     configure
-        .args(["-G", "Ninja", "-S"])
-        .arg(sources.join("runtimes"))
-        .arg("-B")
-        .arg(&build)
         .arg(format!("-DCMAKE_INSTALL_PREFIX={}", prefix.display()))
-        .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={}", arch.cpu_family))
-        .args(["C", "CXX", "ASM"].map(|lang| format!("-DCMAKE_{lang}_COMPILER=clang")))
-        .args(["C", "CXX", "ASM"].map(|lang| format!("-DCMAKE_{lang}_FLAGS={flags}")))
         .args(CMAKE_OPTIONS);
-    // Голое имя CMake читает как путь от каталога запуска, а архиватор из `PATH` он сам находит.
-    if Path::new(archiver).is_absolute() {
-        configure.arg(format!("-DCMAKE_AR={archiver}"));
-    }
     shell::run(
         &mut configure,
         &format!("cmake configure for {}", arch.name),
@@ -458,6 +476,30 @@ fn build_runtimes(
         include.join("c++").join("v1").display()
     );
     fs::write(&cxxflags, text).with_context(|| format!("Failed to write {}", cxxflags.display()))
+}
+
+pub(crate) fn cmake_configure(
+    sources: &Path,
+    build: &Path,
+    processor: &str,
+    flags: &str,
+    archiver: &str,
+) -> Command {
+    let mut configure = Command::new("cmake");
+    configure
+        .args(["-G", "Ninja", "-S"])
+        .arg(sources)
+        .arg("-B")
+        .arg(build)
+        .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={processor}"))
+        .args(["C", "CXX", "ASM"].map(|lang| format!("-DCMAKE_{lang}_COMPILER=clang")))
+        .args(["C", "CXX", "ASM"].map(|lang| format!("-DCMAKE_{lang}_FLAGS={flags}")));
+    // Голое имя CMake читает как путь от каталога запуска, а архиватор из `PATH` он сам находит.
+    if Path::new(archiver).is_absolute() {
+        configure.arg(format!("-DCMAKE_AR={archiver}"));
+    }
+
+    configure
 }
 
 fn cross_file_text(arch: &ArchFlags, archiver: &str) -> String {
@@ -512,8 +554,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stamp_file_with_the_same_stamp_matches() {
+        let path =
+            std::env::temp_dir().join(format!("xtask-libc-src-stamp-{}", std::process::id()));
+        assert!(!stamp_matches(&path, "clang 18"));
+
+        fs::write(&path, "clang 18").unwrap();
+        assert!(stamp_matches(&path, "clang 18"));
+        assert!(!stamp_matches(&path, "clang 19"));
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_missing_llvm_ar_falls_back_to_ar() {
         assert_eq!(archiver_from("/usr/bin/llvm-ar"), "/usr/bin/llvm-ar");
         assert_eq!(archiver_from("llvm-ar"), "ar");
+    }
+
+    #[test]
+    fn only_llvm_and_gnu_archivers_read_elf() {
+        assert!(reads_elf(Some(
+            "Homebrew LLVM version 23.1.3\n  Optimized build.\n"
+        )));
+        assert!(reads_elf(Some(
+            "LLVM (http://llvm.org/):\n  LLVM version 18.1.3\n"
+        )));
+        assert!(reads_elf(Some("GNU ar (GNU Binutils for Ubuntu) 2.42\n")));
+        assert!(!reads_elf(Some("ar (Apple) 1.0\n")));
+        assert!(!reads_elf(None));
     }
 }

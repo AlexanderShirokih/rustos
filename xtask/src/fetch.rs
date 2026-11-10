@@ -42,6 +42,7 @@ pub(crate) enum Pin {
 #[derive(Debug)]
 pub(crate) enum Format {
     TarXz,
+    TarGz,
     Zip,
 }
 
@@ -77,7 +78,7 @@ fn beside(dir: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn recreate(dir: &Path) -> Result<()> {
+pub(crate) fn recreate(dir: &Path) -> Result<()> {
     if dir.exists() {
         fs::remove_dir_all(dir).with_context(|| format!("Failed to clear {}", dir.display()))?;
     }
@@ -112,17 +113,8 @@ fn unpack(
 
     recreate(dir)?;
     let mut command = match format {
-        Format::TarXz => {
-            let mut command = Command::new("tar");
-            command
-                .arg("-xJf")
-                .arg(&archive)
-                .arg("-C")
-                .arg(dir)
-                .arg("--")
-                .args(members);
-            command
-        }
+        Format::TarXz => untar("-xJf", &archive, dir, members),
+        Format::TarGz => untar("-xzf", &archive, dir, members),
         Format::Zip => {
             let mut command = Command::new("unzip");
             command
@@ -135,6 +127,18 @@ fn unpack(
         }
     };
     shell::run(&mut command, &format!("unpacking {}", archive.display()))
+}
+
+fn untar(extract: &str, archive: &Path, dir: &Path, members: &[&str]) -> Command {
+    let mut command = Command::new("tar");
+    command
+        .arg(extract)
+        .arg(archive)
+        .arg("-C")
+        .arg(dir)
+        .arg("--")
+        .args(members);
+    command
 }
 
 fn download(name: &str, url: &str, archive: &Path) -> Result<()> {
@@ -281,17 +285,19 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    #[test]
-    fn named_members_are_the_only_unpacked_directories() {
-        let root = std::env::temp_dir().join(format!("xtask-fetch-members-{}", std::process::id()));
+    fn unpacks_only_named_members(pack: &str, file_name: &str, format: Format) {
+        let root = std::env::temp_dir().join(format!(
+            "xtask-fetch-members-{file_name}-{}",
+            std::process::id()
+        ));
         let content = root.join("content");
         for member in ["release/kept", "release/skipped"] {
             fs::create_dir_all(content.join(member)).unwrap();
             fs::write(content.join(member).join("file"), member).unwrap();
         }
-        let archive = root.join("entry.tar.xz");
+        let archive = root.join(file_name);
         let packed = Command::new("tar")
-            .arg("-cJf")
+            .arg(pack)
             .arg(&archive)
             .arg("-C")
             .arg(&content)
@@ -301,9 +307,9 @@ mod tests {
         assert!(packed.success());
         let sha256 = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
         let pin = Pin::Archive {
-            url: "https://example.invalid/entry.tar.xz",
+            url: Box::leak(format!("https://example.invalid/{file_name}").into_boxed_str()),
             sha256: Box::leak(sha256.into_boxed_str()),
-            format: Format::TarXz,
+            format,
             members: &["release/kept"],
         };
 
@@ -312,5 +318,15 @@ mod tests {
         assert!(!dir.join("release/skipped").exists());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn named_members_are_the_only_unpacked_directories() {
+        unpacks_only_named_members("-cJf", "entry.tar.xz", Format::TarXz);
+    }
+
+    #[test]
+    fn a_gzip_archive_unpacks_like_an_xz_one() {
+        unpacks_only_named_members("-czf", "entry.tar.gz", Format::TarGz);
     }
 }

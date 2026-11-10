@@ -14,6 +14,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 #   git/ca-certs/curl — checkout, rustup, загрузка crates
 #   meson/ninja/xz    — сборка picolibc из релизного архива (xtask libc-src)
 #   cmake             — сборка рантаймов C++ LLVM из релизного архива (xtask libc-src)
+#   make              — сборка musl гостевых программ из релизного архива (xtask guest-sysroot)
 #   unzip             — распаковка архивов стороннего кода (xtask third-party)
 #   e2fsprogs         — образы ext4 host-тестов и seeds fuzz-цели (mke2fs, e2fsck)
 RUN echo "deb http://deb.debian.org/debian bookworm-backports main" \
@@ -27,6 +28,7 @@ RUN echo "deb http://deb.debian.org/debian bookworm-backports main" \
         g++ \
         git \
         libc6-dev \
+        make \
         meson \
         ninja-build \
         unzip \

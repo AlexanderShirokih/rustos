@@ -20,6 +20,7 @@
 | Cargo в userland | `cargo xtask userland <аргументы cargo>` |
 | Исходники стандартной библиотеки | `cargo xtask std-src` |
 | Библиотека C | `cargo xtask libc-src` |
+| Библиотека C гостевых программ | `cargo xtask guest-sysroot` |
 | Сторонний код | `cargo xtask third-party` |
 | Тесты под QEMU | `cargo xtask qemu-test` |
 | Замеры под QEMU | `cargo xtask bench` |
@@ -235,6 +236,27 @@ cargo xtask libc-src [--force]
 архиватора или флагов; `--force` требует пересборки.
 Параметры и состав библиотек определены в
 [libc_src.rs](../xtask/src/libc_src.rs).
+
+## Библиотека C гостевых программ
+
+```text
+cargo xtask guest-sysroot [--force]
+```
+
+Команда загружает закреплённый релиз musl, проверяет контрольную сумму и
+размещает исходники в `target/musl-src`. Для каждой зарегистрированной
+архитектуры, которой заданы флаги гостя, она собирает musl и builtins
+compiler-rt в `target/guest-sysroot/<arch>`. Builtins собираются из того же
+закреплённого релиза LLVM, что и рантаймы C++.
+
+Повторный вызов использует готовую библиотеку, если параметры сборки
+совпадают; `--force` требует пересборки. Параметры и состав библиотеки
+определены в [guest.rs](../xtask/src/guest.rs).
+
+Гостевые программы образов перечисляет реестр в
+[program.rs](../xtask/src/guest/program.rs). Сборка образа из реестра
+готовит библиотеку архитектуры образа, компилирует программу в static-pie и
+кладёт её в образ файлом.
 
 ## Сторонний код
 

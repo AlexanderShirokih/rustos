@@ -13,6 +13,7 @@ mod ext4_images;
 mod fetch;
 mod fmt;
 mod fuzz;
+mod guest;
 mod layers;
 mod libc_src;
 mod lint;
@@ -167,6 +168,12 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Build the pinned musl and compiler-rt builtins under target/guest-sysroot for guest programs
+    GuestSysroot {
+        /// Rebuild the library even when the releases, tools and flags are unchanged
+        #[arg(long)]
+        force: bool,
+    },
     /// Fetch the pinned third-party sources and data under target/third-party
     ThirdParty {
         /// Prepare every entry again even when its pin is unchanged
@@ -257,6 +264,7 @@ fn main() -> Result<ExitCode> {
             }
         }
         Commands::LibcSrc { force } => libc_src::run(force)?,
+        Commands::GuestSysroot { force } => guest::run(force)?,
         Commands::ThirdParty { force } => third_party::run(force)?,
         Commands::Similarity(args) => similarity::run(args)?,
         Commands::Style(args) => {

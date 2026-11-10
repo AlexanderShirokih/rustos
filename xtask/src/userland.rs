@@ -18,6 +18,7 @@ use userland_image_tool::{
 
 use crate::{
     context::{build_dir, image_manifest_path, project_root},
+    guest,
     layers::{ArchEntry, arch_registry, registered},
     libc_src, shell, std_src, third_party,
 };
@@ -61,6 +62,13 @@ pub(crate) fn build_image(
     let manifest_path = image_manifest_path(project_root, image)?;
     let std_src = prepare_build()?;
     let target = UserlandTarget::new(project_root.join(&arch.system), &arch.name)?;
+    let mut files = files.to_vec();
+    files.extend(guest::image_files(
+        project_root,
+        &manifest_path,
+        &arch.name,
+    )?);
+
     build_userland(
         project_root,
         &manifest_path,
@@ -68,7 +76,7 @@ pub(crate) fn build_image(
         &std_src,
         &target,
         environment,
-        files,
+        &files,
     )
 }
 

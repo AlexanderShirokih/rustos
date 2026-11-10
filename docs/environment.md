@@ -19,7 +19,8 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 | C/C++ toolchain | Линковка host-программ, сборка зависимостей и fuzz-целей |
 | `clang`, `lld` | Сборка библиотек C и C++ и C/C++-исходников программ userland |
 | `meson`, `ninja-build`, `xz-utils` | Сборка библиотеки C из архива релиза |
-| `cmake` | Сборка рантаймов C++ из архива релиза LLVM |
+| `cmake` | Сборка рантаймов C++ и builtins гостевых программ из архива релиза LLVM |
+| GNU `make` | Сборка библиотеки C гостевых программ из архива релиза |
 | `unzip` | Распаковка архивов стороннего кода |
 | `mkbootimg` | Сборка Android boot image |
 | `dtc` | Наложение оверлея на дерево платы (`dtc`, `fdtoverlay`, `fdtput`) |
@@ -33,7 +34,7 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 cargo install cargo-binutils
 echo "deb http://deb.debian.org/debian bookworm-backports main" | sudo tee /etc/apt/sources.list.d/bookworm-backports.list
 sudo apt-get update
-sudo apt-get install -y gcc g++ libc6-dev meson ninja-build cmake unzip xz-utils e2fsprogs
+sudo apt-get install -y gcc g++ libc6-dev make meson ninja-build cmake unzip xz-utils e2fsprogs
 sudo apt-get install -y -t bookworm-backports qemu-system-arm
 ```
 
@@ -66,7 +67,8 @@ export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 ```
 
 Эта настройка выбирает `clang` из пакета `llvm`. `clang` от Apple также
-подходит, если соответствует минимальной версии. Версию выбранного
+подходит, если соответствует минимальной версии. Без `llvm-ar` в `PATH`
+первым в `PATH` должен быть GNU `ar`. Версию выбранного
 компилятора показывает `clang -dumpversion`.
 
 `mkbootimg` берётся из репозитория AOSP `platform/system/tools/mkbootimg`; каталог клона
