@@ -33,6 +33,12 @@ pub enum ResolveError {
     /// Устройство описано без MMIO-окон либо не даёт окон по
     /// [`gives_windows`](fdt::devicetreeext::gives_windows).
     NoMmio,
+    /// Устройство описано без `ranges` либо с пустым `ranges`.
+    NoRanges,
+    /// Устройство описано без `interrupt-map`.
+    NoInterruptMap,
+    /// Запись `interrupt-map` ведёт к узлу с собственным `interrupt-map`.
+    NestedInterruptMap,
     /// У устройства нет ресурса с таким номером.
     ResourceOutOfRange,
     /// Контроллер прерываний устройства реестру биндингов неизвестен.
@@ -53,6 +59,17 @@ pub trait PlatformDescription {
 
     /// MMIO-окно `resource` устройства `device` в физическом адресном пространстве.
     fn mmio(&self, device: &DeviceId, resource: u16) -> Result<MemoryRange<u64>, ResolveError>;
+
+    /// Окно адресов `resource`, которое шина `device` передаёт потомкам, в физическом адресном
+    /// пространстве.
+    fn range(&self, device: &DeviceId, resource: u16) -> Result<MemoryRange<u64>, ResolveError>;
+
+    /// Линия прерывания `resource`, которую `device` назначает потомку, вместе с её триггером.
+    fn mapped_interrupt(
+        &self,
+        device: &DeviceId,
+        resource: u16,
+    ) -> Result<DeviceInterrupt, ResolveError>;
 }
 
 impl ControllerId {

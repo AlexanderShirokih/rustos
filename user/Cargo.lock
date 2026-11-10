@@ -1146,6 +1146,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-xhci"
+version = "0.1.0"
+dependencies = [
+ "component-startup",
+ "executor",
+ "ipc",
+ "kernel-objects",
+ "pci-abi",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "usb-abi",
+ "userland-build",
+ "xhci",
+]
+
+[[package]]
 name = "drm"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3752,6 +3769,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pci-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "platform-abi",
+ "syscall",
+]
+
+[[package]]
+name = "pcie-ecam"
+version = "0.1.0"
+dependencies = [
+ "component-startup",
+ "executor",
+ "io",
+ "ipc",
+ "kernel-objects",
+ "pci-abi",
+ "platform-abi",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "userland-build",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5022,6 +5065,7 @@ dependencies = [
  "log-relay",
  "managed-component",
  "mmio",
+ "pci-abi",
  "pinctrl-msm",
  "pinctrl-spmi-gpio",
  "pins-abi",
@@ -5035,6 +5079,7 @@ dependencies = [
  "spmi-pmic-arb",
  "syscall",
  "test-harness",
+ "usb-abi",
  "userland",
  "userland-build",
  "userland-image",
@@ -5344,6 +5389,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "syscall",
+]
+
+[[package]]
 name = "userland"
 version = "0.1.0"
 dependencies = [
@@ -5464,6 +5517,7 @@ name = "virtio-mmio-abi"
 version = "0.1.0"
 dependencies = [
  "ipc",
+ "platform-abi",
  "syscall",
 ]
 
@@ -6197,6 +6251,20 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix 1.1.5",
+]
+
+[[package]]
+name = "xhci"
+version = "0.1.0"
+dependencies = [
+ "component-startup",
+ "executor",
+ "io",
+ "ipc",
+ "kernel-objects",
+ "runtime",
+ "syscall",
+ "usb-abi",
 ]
 
 [[package]]

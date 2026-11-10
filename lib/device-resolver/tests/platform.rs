@@ -52,13 +52,33 @@ fn decode_test_specifier(specifier: InterruptSpecifier<'_>) -> Option<DeviceInte
     })
 }
 
+const PCI_HOST: &[fdt_test::Token<'static>] = &fdt_test::tree! {
+    pcie@10000000 {
+        compatible = "test,host";
+        #address-cells = <3>;
+        #size-cells = <2>;
+        #interrupt-cells = <1>;
+        ranges = <0x0100_0000 0x0 0x0 0x0 0x3eff_0000 0x0 0x1_0000
+                  0x0200_0000 0x0 0x1000_0000 0x0 0x1000_0000 0x0 0x2eff_0000>;
+        interrupt-map = <0x0 0x0 0x0 0x1 0x8001 0x3 0x0
+                         0x800 0x0 0x0 0x1 0x8001 0x4 0x0
+                         0x0 0x0 0x0 0x2 0x8002 0x9>;
+    };
+    mux {
+        #interrupt-cells = <1>;
+        phandle = <0x8002>;
+        interrupt-map = <0x0 0x0 0x0 0x1 0x8001 0x5 0x0>;
+    };
+};
+
 fn platform_dtb(controller: &str) -> Vec<u8> {
-    fdt_test::build(&[
+    let controller = [controller];
+    let mut tokens = vec![
         Cells("#address-cells", &[2]),
         Cells("#size-cells", &[2]),
         Cells("interrupt-parent", &[CONTROLLER_PHANDLE]),
         Node("intc@8000000"),
-        Strings("compatible", &[controller]),
+        Strings("compatible", &controller),
         Cells("#interrupt-cells", &[2]),
         Cells("phandle", &[CONTROLLER_PHANDLE]),
         End,
@@ -133,6 +153,11 @@ fn platform_dtb(controller: &str) -> Vec<u8> {
         ),
         Cells("interrupts", &[37, 0]),
         End,
+        Node("host@0"),
+        Cells("#address-cells", &[3]),
+        Cells("#size-cells", &[2]),
+        Cells("ranges", &[0x0200_0000, 0, 0, 0, 0x1000, 0, 0x1000]),
+        End,
         End,
         Node("spmi"),
         Cells("#address-cells", &[2]),
@@ -142,7 +167,9 @@ fn platform_dtb(controller: &str) -> Vec<u8> {
         Cells("reg", &[0, 0x0004_0000, 0, 0x1000]),
         End,
         End,
-    ])
+    ];
+    tokens.extend_from_slice(PCI_HOST);
+    fdt_test::build(&tokens)
 }
 
 fn id(path: &str) -> DeviceId {
@@ -363,4 +390,72 @@ fn a_referenced_reserved_memory_child_yields_its_window() {
     let mmio = with_windowless(|platform| platform.mmio(&region, 0));
 
     assert_eq!(mmio, Ok(window(0xc00_0000, 0x2000)));
+}
+
+#[test]
+fn a_ranges_entry_yields_its_window_translated_to_the_root() {
+    let host = id("/pcie@10000000");
+
+    let (aperture, bridged, past) = with_platform(TEST_CONTROLLER, |platform| {
+        (
+            platform.range(&host, 1),
+            platform.range(&id("/bridge/host@0"), 0),
+            platform.range(&host, 2),
+        )
+    });
+
+    assert_eq!(aperture, Ok(window(0x1000_0000, 0x2eff_0000)));
+    assert_eq!(bridged, Ok(window(0x1000_1000, 0x1000)));
+    assert_eq!(past, Err(ResolveError::ResourceOutOfRange));
+}
+
+#[test]
+fn an_empty_or_absent_ranges_has_no_window() {
+    let (empty, absent) = with_platform(TEST_CONTROLLER, |platform| {
+        (
+            platform.range(&id("/soc"), 0),
+            platform.range(&id("/serial@9000000"), 0),
+        )
+    });
+
+    assert_eq!(empty, Err(ResolveError::NoRanges));
+    assert_eq!(absent, Err(ResolveError::NoRanges));
+}
+
+#[test]
+fn an_interrupt_map_entry_yields_the_line_of_its_parent() {
+    let host = id("/pcie@10000000");
+
+    let (first, second) = with_platform(TEST_CONTROLLER, |platform| {
+        (
+            platform.mapped_interrupt(&host, 0),
+            platform.mapped_interrupt(&host, 1),
+        )
+    });
+
+    assert_eq!(
+        first,
+        Ok(DeviceInterrupt {
+            line: InterruptLine::new(ControllerId::PLATFORM, 3),
+            trigger: IrqTrigger::Level,
+        })
+    );
+    assert_eq!(second.map(|interrupt| interrupt.line.number()), Ok(4));
+}
+
+#[test]
+fn an_entry_into_a_nested_interrupt_map_or_past_the_map_has_no_line() {
+    let host = id("/pcie@10000000");
+
+    let (nested, past, absent) = with_platform(TEST_CONTROLLER, |platform| {
+        (
+            platform.mapped_interrupt(&host, 2),
+            platform.mapped_interrupt(&host, 3),
+            platform.mapped_interrupt(&id("/serial@9000000"), 0),
+        )
+    });
+
+    assert_eq!(nested, Err(ResolveError::NestedInterruptMap));
+    assert_eq!(past, Err(ResolveError::ResourceOutOfRange));
+    assert_eq!(absent, Err(ResolveError::NoInterruptMap));
 }

@@ -19,6 +19,7 @@ members = [
     "lib/linux-elf",
     "lib/mmio",
     "lib/log-abi",
+    "lib/pci-abi",
     "lib/platform-abi",
     "lib/posix",
     "lib/program-entry",
@@ -47,6 +48,7 @@ members = [
     "lib/spmi-abi",
     "lib/userland",
     "lib/userland-image",
+    "lib/usb-abi",
     "lib/virtio",
     "lib/virtio-mmio-abi",
 ]
@@ -112,6 +114,7 @@ ext4 = { path = "lib/ext4" }
 ext4-test = { path = "lib/ext4-test" }
 input-abi = { path = "lib/input-abi" }
 log-abi = { path = "lib/log-abi" }
+pci-abi = { path = "lib/pci-abi" }
 platform-abi = { path = "lib/platform-abi" }
 posix = { path = "lib/posix" }
 component-abi = { path = "lib/component-abi" }
@@ -145,6 +148,7 @@ program-entry = { path = "lib/program-entry" }
 userland = { path = "lib/userland" }
 userland-build = { path = "lib/userland-build" }
 userland-image = { path = "lib/userland-image" }
+usb-abi = { path = "lib/usb-abi" }
 rtc-abi = { path = "lib/rtc-abi" }
 clocks-abi = { path = "lib/clocks-abi" }
 pins-abi = { path = "lib/pins-abi" }

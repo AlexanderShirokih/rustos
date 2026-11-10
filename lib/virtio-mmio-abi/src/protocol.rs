@@ -1,9 +1,7 @@
+use platform_abi::AccessWidth;
 use syscall::kind;
 
-use crate::{
-    error::{SlotError, VirtioMmioError},
-    width::AccessWidth,
-};
+use crate::error::{SlotError, VirtioMmioError};
 
 ipc::protocol! {
     /// Шина транспортов virtio-mmio машины.

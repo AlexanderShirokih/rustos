@@ -3,7 +3,8 @@ use core::iter;
 use fdt::{
     devicetree::{self, DeviceTree, TreeWalk},
     devicetreeext::{
-        BUS_PATH_MAX_NODES, NodeExt, NodePath, PropExt, StringList, available_path, node_path,
+        BUS_PATH_MAX_NODES, InterruptMapEntry, NodeExt, NodePath, PropExt, RangesEntry, StringList,
+        available_path, interrupt_map, node_path, ranges,
     },
 };
 use syscall::kind;
@@ -56,6 +57,18 @@ pub struct Specifier<'a> {
     /// Путь узла по ссылке записи.
     pub node: DeviceId,
     arguments: &'a [u8],
+}
+
+/// Запись `ranges` из [`Description::ranges`].
+pub struct Range<'a> {
+    entry: RangesEntry<'a>,
+}
+
+/// Запись `interrupt-map` из [`Description::interrupt_map`].
+pub struct InterruptMap<'a> {
+    /// Путь родителя записи.
+    pub parent: DeviceId,
+    entry: InterruptMapEntry<'a>,
 }
 
 /// Потомок узла из [`Description::children`].
@@ -162,6 +175,41 @@ impl<'a> Description<'a> {
             .flatten()
     }
 
+    /// Записи `ranges` доступного устройства `id` либо `None` без `ranges`. Номер записи - номер
+    /// ресурса `range` протокола `Platform`. Запись, которую не разобрать, даёт последним
+    /// элементом [`DescriptionError::InvalidValue`].
+    pub fn ranges(
+        &'a self,
+        id: &DeviceId,
+    ) -> Option<impl Iterator<Item = Result<Range<'a>, DescriptionError>> + use<'a>> {
+        let found = available_path(&self.tree, id.as_str())?;
+        let entries = ranges(&found.node(), found.ancestors().last()?)?;
+        Some(entries.map(|entry| {
+            entry
+                .map(|entry| Range { entry })
+                .ok_or(DescriptionError::InvalidValue)
+        }))
+    }
+
+    /// Записи `interrupt-map` доступного устройства `id` либо `None` без `interrupt-map`. Номер
+    /// записи - номер ресурса `mapped_irq` протокола `Platform`. Последним элементом запись,
+    /// которую не разобрать, даёт [`DescriptionError::InvalidValue`], а путь родителя длиннее
+    /// [`DEVICE_ID_MAX`](crate::DEVICE_ID_MAX) байт - [`DescriptionError::PathTooLong`].
+    pub fn interrupt_map(
+        &'a self,
+        id: &DeviceId,
+    ) -> Option<impl Iterator<Item = Result<InterruptMap<'a>, DescriptionError>> + use<'a>> {
+        let found = available_path(&self.tree, id.as_str())?;
+        let entries = interrupt_map(&found.node())?;
+        Some(entries.map(|entry| {
+            let entry = entry.ok_or(DescriptionError::InvalidValue)?;
+            Ok(InterruptMap {
+                parent: device_id(&entry.parent)?,
+                entry,
+            })
+        }))
+    }
+
     fn parsed_devices(&'a self) -> impl Iterator<Item = Device<'a>> + 'a {
         self.devices().filter_map(Result::ok)
     }
@@ -212,7 +260,7 @@ impl<'a> Node<'a> {
     /// быть списком ссылок без аргументов, как `pinctrl-0` и `interrupt-parent`.
     ///
     /// Отказы элемента:
-    /// - [`DescriptionError::InvalidValue`] - ссылка не называет узла, называет корень либо
+    /// - [`DescriptionError::InvalidValue`] - ссылка не ведёт к узлу, ведёт к корню либо
     ///   значение повреждено;
     /// - [`DescriptionError::PathTooLong`] - путь узла длиннее
     ///   [`DEVICE_ID_MAX`](crate::DEVICE_ID_MAX) байт.
@@ -228,7 +276,7 @@ impl<'a> Node<'a> {
     /// ячейки аргументов, число которых задаёт свойство `cells` этого узла.
     ///
     /// Отказы элемента, последнего в итераторе:
-    /// - [`DescriptionError::InvalidValue`] - ссылка не называет узла либо называет корень, у
+    /// - [`DescriptionError::InvalidValue`] - ссылка не ведёт к узлу либо ведёт к корню, у
     ///   узла нет свойства `cells` либо запись короче своих аргументов;
     /// - [`DescriptionError::PathTooLong`] - путь узла длиннее
     ///   [`DEVICE_ID_MAX`](crate::DEVICE_ID_MAX) байт.
@@ -344,6 +392,45 @@ impl<'a> Iterator for Devices<'a> {
                 compatible,
             }));
         }
+    }
+}
+
+impl<'a> Range<'a> {
+    /// Ячейки адреса в пространстве устройства.
+    pub fn child(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.child.iter()
+    }
+
+    /// Ячейки адреса в пространстве родителя устройства.
+    pub fn parent(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.parent.iter()
+    }
+
+    /// Ячейки размера.
+    pub fn size(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.size.iter()
+    }
+}
+
+impl<'a> InterruptMap<'a> {
+    /// Ячейки адреса потомка.
+    pub fn child_address(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.child_address.iter()
+    }
+
+    /// Ячейки спецификатора прерывания потомка.
+    pub fn child_specifier(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.child_specifier.iter()
+    }
+
+    /// Ячейки адреса в пространстве родителя.
+    pub fn parent_address(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.parent_address.iter()
+    }
+
+    /// Ячейки спецификатора прерывания родителя.
+    pub fn parent_specifier(&self) -> impl Iterator<Item = u32> + 'a {
+        self.entry.parent_specifier.iter()
     }
 }
 

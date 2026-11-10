@@ -8,7 +8,8 @@ use fdt::{
     devicetree::{DeviceTree, DtError, Node},
     devicetreeext::{
         BUS_PATH_MAX_NODES, NodeExt, PropExt, available_path, device_windows, find_ram_regions,
-        gives_windows, is_window_admissible, node_path, reserved_memory_ranges, translate_window,
+        gives_windows, interrupt_map, is_window_admissible, node_path, ranges,
+        reserved_memory_ranges, translate_window,
     },
 };
 use fdt_test::Token;
@@ -1862,6 +1863,187 @@ fn a_referenced_region_takes_the_exclusion_of_the_source_its_ancestor_and_itself
     );
 }
 
+const ENTRIES: &[Token<'static>] = &fdt_test::tree! {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    intc@8000000 {
+        compatible = "arm,gic-v3";
+        #address-cells = <2>;
+        #interrupt-cells = <3>;
+        phandle = <1>;
+    };
+    intc@9000000 {
+        compatible = "arm,cortex-a15-gic";
+        #interrupt-cells = <3>;
+        phandle = <2>;
+    };
+    mux {
+        phandle = <3>;
+    };
+    pcie@10000000 {
+        #address-cells = <3>;
+        #size-cells = <2>;
+        #interrupt-cells = <1>;
+        ranges = <0x0100_0000 0x0 0x0 0x0 0x3eff_0000 0x0 0x1_0000
+                  0x0200_0000 0x0 0x1000_0000 0x0 0x1000_0000 0x0 0x2eff_0000>;
+        interrupt-map = <0x0 0x0 0x0 0x1 0x1 0x0 0x0 0x0 0x3 0x4
+                         0x800 0x0 0x0 0x1 0x1 0x0 0x0 0x0 0x4 0x4>;
+    };
+    legacy {
+        #address-cells = <3>;
+        #interrupt-cells = <1>;
+        interrupt-map = <0x0 0x0 0x0 0x1 0x2 0x0 0x5 0x4
+                         0x800 0x0 0x0 0x1 0x2 0x0 0x6 0x4>;
+    };
+    plain {
+        #address-cells = <3>;
+        #interrupt-cells = <1>;
+        interrupt-map = <0x0 0x0 0x0 0x1 0x3 0x7>;
+    };
+    cut {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        #interrupt-cells = <1>;
+        ranges = <0x0 0x0 0x1000 0x1000 0x2000 0x0>;
+        interrupt-map = <0x0 0x1 0x2 0x0 0x5 0x4 0x0 0x2 0x2 0x0 0x6>;
+    };
+    empty {
+        #address-cells = <0>;
+        #size-cells = <0>;
+        inner {
+            #address-cells = <0>;
+            #size-cells = <0>;
+            ranges = <0x1>;
+        };
+    };
+};
+
+type RangeRecord = (Vec<u32>, Vec<u32>, Vec<u32>);
+
+fn ranges_of(dt: &DeviceTree<'_>, bus: &str) -> Vec<Option<RangeRecord>> {
+    let bus = dt.find(bus).unwrap();
+    ranges(&bus, &dt.root().unwrap())
+        .unwrap()
+        .map(|entry| {
+            entry.map(|entry| {
+                (
+                    entry.child.iter().collect(),
+                    entry.parent.iter().collect(),
+                    entry.size.iter().collect(),
+                )
+            })
+        })
+        .collect()
+}
+
+type MapRecord = (Vec<u32>, Vec<u32>, String, Vec<u32>, Vec<u32>);
+
+fn interrupt_map_of(dt: &DeviceTree<'_>, node: &str) -> Vec<Option<MapRecord>> {
+    interrupt_map(&dt.find(node).unwrap())
+        .unwrap()
+        .map(|entry| {
+            entry.map(|entry| {
+                (
+                    entry.child_address.iter().collect(),
+                    entry.child_specifier.iter().collect(),
+                    entry.parent.node().name().into(),
+                    entry.parent_address.iter().collect(),
+                    entry.parent_specifier.iter().collect(),
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn ranges_entries_carry_every_cell_of_each_side_and_a_cut_one_ends_them() {
+    let dtb = fdt_test::build(ENTRIES);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+
+    let entries = ranges_of(&dt, "/pcie@10000000");
+    let cut = ranges_of(&dt, "/cut");
+
+    assert_eq!(cut, [Some((vec![0], vec![0, 0x1000], vec![0x1000])), None]);
+    assert_eq!(
+        entries,
+        [
+            Some((
+                vec![0x0100_0000, 0, 0],
+                vec![0, 0x3eff_0000],
+                vec![0, 0x1_0000]
+            )),
+            Some((
+                vec![0x0200_0000, 0, 0x1000_0000],
+                vec![0, 0x1000_0000],
+                vec![0, 0x2eff_0000]
+            )),
+        ]
+    );
+}
+
+#[test]
+fn an_interrupt_map_entry_takes_the_address_cells_of_its_parent() {
+    let dtb = fdt_test::build(ENTRIES);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+
+    let entries = interrupt_map_of(&dt, "/pcie@10000000");
+    let legacy = interrupt_map_of(&dt, "/legacy");
+
+    assert_eq!(
+        legacy.first(),
+        Some(&Some((
+            vec![0, 0, 0],
+            vec![1],
+            "intc@9000000".into(),
+            vec![],
+            vec![0, 5, 4]
+        )))
+    );
+    assert_eq!(
+        entries,
+        [
+            Some((
+                vec![0, 0, 0],
+                vec![1],
+                "intc@8000000".into(),
+                vec![0, 0],
+                vec![0, 3, 4]
+            )),
+            Some((
+                vec![0x800, 0, 0],
+                vec![1],
+                "intc@8000000".into(),
+                vec![0, 0],
+                vec![0, 4, 4]
+            )),
+        ]
+    );
+}
+
+#[test]
+fn a_parent_without_interrupt_cells_or_a_cut_entry_ends_the_interrupt_map() {
+    let dtb = fdt_test::build(ENTRIES);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+
+    let plain = interrupt_map_of(&dt, "/plain");
+    let cut = interrupt_map_of(&dt, "/cut");
+
+    assert_eq!(plain, [None]);
+    assert_eq!(
+        cut,
+        [
+            Some((
+                vec![0],
+                vec![1],
+                "intc@9000000".into(),
+                vec![],
+                vec![0, 5, 4]
+            )),
+            None
+        ]
+    );
+}
+
 const INTERRUPT_CELLS_TREE: &[Token<'static>] = &fdt_test::tree! {
     gic {
         #interrupt-cells = <3>;
@@ -1878,4 +2060,20 @@ fn interrupt_cells_come_from_the_own_property_of_the_node() {
 
     assert_eq!(cells("/gic"), Some(3));
     assert_eq!(cells("/plain"), None);
+}
+
+// Запись без ячеек не продвигает перечисление, и без отказа оно не заканчивается.
+#[test]
+fn a_ranges_entry_without_cells_ends_the_entries() {
+    let dtb = fdt_test::build(ENTRIES);
+    let dt = DeviceTree::from_bytes(&dtb).unwrap();
+    let bus = dt.find("/empty/inner").unwrap();
+    let parent = dt.find("/empty").unwrap();
+
+    let entries: Vec<_> = ranges(&bus, &parent)
+        .unwrap()
+        .map(|entry| entry.is_some())
+        .collect();
+
+    assert_eq!(entries, [false]);
 }

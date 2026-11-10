@@ -262,6 +262,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "pci-function-fixture"
+path = "src/pci_function_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "virtio-slot-fixture"
 path = "src/virtio_slot_fixture.rs"
 test = false
@@ -303,6 +309,7 @@ log-relay = { workspace = true }
 pinctrl-msm = { path = "../../system/pinctrl-msm" }
 pinctrl-spmi-gpio = { path = "../../system/pinctrl-spmi-gpio" }
 pins-abi = { workspace = true }
+pci-abi = { workspace = true }
 platform-abi = { workspace = true }
 program-entry = { workspace = true }
 runtime = { workspace = true }
@@ -314,6 +321,7 @@ rootkeeper = { path = "../../system/rootkeeper" }
 rtc-abi = { workspace = true }
 spmi-abi = { workspace = true }
 spmi-pmic-arb = { path = "../../system/spmi-pmic-arb" }
+usb-abi = { workspace = true }
 userland = { workspace = true }
 userland-image = { workspace = true, features = ["alloc"] }
 userland-loader = { workspace = true }

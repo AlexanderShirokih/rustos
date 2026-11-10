@@ -105,3 +105,17 @@ impl<T> Reg<T> {
         Self::new(self.offset + additional)
     }
 }
+
+/// Дожидается завершения записей текущего ядра в память до следующей записи в регистр устройства.
+/// Устройство или удалённый процессор, который читает память после этой записи, наблюдает все
+/// записи до барьера, в том числе записи `WriteCombining`.
+#[inline(always)]
+pub fn complete_memory_writes() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dsb st` не обращается к памяти и упорядочивает только завершение записей.
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}

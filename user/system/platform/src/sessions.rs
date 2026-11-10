@@ -4,7 +4,9 @@ use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, fmt};
 
 use bootstrap_abi::hardware;
-use device_resolver::{DeviceTreePlatform, InterruptLine, PlatformDescription, ResolveError};
+use device_resolver::{
+    DeviceInterrupt, DeviceTreePlatform, InterruptLine, PlatformDescription, ResolveError,
+};
 use executor::PortChannel;
 use io::MemoryRange;
 use ipc::{IntoWireValue, wire::Cap};
@@ -133,17 +135,18 @@ impl Platform {
         })
     }
 
-    fn line(&self, badge: u64, device: &DeviceId, resource: u16) -> Result<IrqLine, Refusal> {
+    fn line(
+        &self,
+        badge: u64,
+        interrupt: Result<DeviceInterrupt, ResolveError>,
+    ) -> Result<IrqLine, Refusal> {
         let mut sessions = self.sessions.borrow_mut();
         let record = sessions
             .iter_mut()
             .find(|record| record.badge == badge)
             .ok_or(Refusal::NoSession)?;
 
-        let interrupt = self
-            .resolver
-            .interrupt(device, resource)
-            .map_err(Refusal::Resolve)?;
+        let interrupt = interrupt.map_err(Refusal::Resolve)?;
         if let Some(held) = record.lines.iter().find(|held| held.line == interrupt.line) {
             return copy(&held.root, RESOURCE_RIGHTS);
         }
@@ -167,8 +170,7 @@ impl Platform {
     fn window(
         &self,
         badge: u64,
-        device: &DeviceId,
-        resource: u16,
+        mmio: Result<MemoryRange<u64>, ResolveError>,
     ) -> Result<MmioWindow<MemoryRegion>, Refusal> {
         let mut sessions = self.sessions.borrow_mut();
         if !sessions.iter().any(|record| record.badge == badge) {
@@ -176,10 +178,7 @@ impl Platform {
         }
 
         let untranslatable = Refusal::Resolve(ResolveError::Untranslatable);
-        let mmio = self
-            .resolver
-            .mmio(device, resource)
-            .map_err(Refusal::Resolve)?;
+        let mmio = mmio.map_err(Refusal::Resolve)?;
         let pages = MemoryRange::<PageAlignedU64>::enclosing(&mmio).ok_or(untranslatable)?;
 
         if sessions.iter().any(|record| {
@@ -241,7 +240,7 @@ impl platform::Service<Delivery> for Platform {
         device: DeviceId,
         resource: u16,
     ) -> impl IntoWireValue<Delivery, Read = Result<Cap<kind::IrqLine>, PlatformError>> {
-        self.line(frame.badge, &device, resource)
+        self.line(frame.badge, self.resolver.interrupt(&device, resource))
             .map_err(|refusal| {
                 Self::refuse(format_args!("{} irq {resource}", device.as_str()), refusal)
             })
@@ -253,10 +252,40 @@ impl platform::Service<Delivery> for Platform {
         device: DeviceId,
         resource: u16,
     ) -> impl IntoWireValue<Delivery, Read = Result<MmioWindow, PlatformError>> {
-        self.window(frame.badge, &device, resource)
+        self.window(frame.badge, self.resolver.mmio(&device, resource))
             .map_err(|refusal| {
                 Self::refuse(format_args!("{} mmio {resource}", device.as_str()), refusal)
             })
+    }
+
+    fn range(
+        &self,
+        frame: &Delivery,
+        device: DeviceId,
+        resource: u16,
+    ) -> impl IntoWireValue<Delivery, Read = Result<MmioWindow, PlatformError>> {
+        self.window(frame.badge, self.resolver.range(&device, resource))
+            .map_err(|refusal| {
+                Self::refuse(
+                    format_args!("{} range {resource}", device.as_str()),
+                    refusal,
+                )
+            })
+    }
+
+    fn mapped_irq(
+        &self,
+        frame: &Delivery,
+        device: DeviceId,
+        resource: u16,
+    ) -> impl IntoWireValue<Delivery, Read = Result<Cap<kind::IrqLine>, PlatformError>> {
+        let interrupt = self.resolver.mapped_interrupt(&device, resource);
+        self.line(frame.badge, interrupt).map_err(|refusal| {
+            Self::refuse(
+                format_args!("{} mapped_irq {resource}", device.as_str()),
+                refusal,
+            )
+        })
     }
 
     fn description(
@@ -275,6 +304,9 @@ impl Refusal {
                 ResolveError::DeviceNotFound
                 | ResolveError::NoInterrupts
                 | ResolveError::NoMmio
+                | ResolveError::NoRanges
+                | ResolveError::NoInterruptMap
+                | ResolveError::NestedInterruptMap
                 | ResolveError::ResourceOutOfRange,
             ) => PlatformError::NotDescribed,
             Self::LineTaken | Self::WindowTaken => PlatformError::Taken,
@@ -297,6 +329,11 @@ impl Refusal {
             Self::Resolve(ResolveError::DeviceNotFound) => "device not described by the platform",
             Self::Resolve(ResolveError::NoInterrupts) => "device described without interrupts",
             Self::Resolve(ResolveError::NoMmio) => "device described without mmio windows",
+            Self::Resolve(ResolveError::NoRanges) => "device described without ranges",
+            Self::Resolve(ResolveError::NoInterruptMap) => "device described without interrupt-map",
+            Self::Resolve(ResolveError::NestedInterruptMap) => {
+                "interrupt-map entry leads to a nested interrupt-map"
+            }
             Self::Resolve(ResolveError::ResourceOutOfRange) => "device resource out of range",
             Self::Resolve(ResolveError::UnknownController) => "interrupt controller unknown",
             Self::Resolve(ResolveError::Untranslatable) => "device address not translatable",

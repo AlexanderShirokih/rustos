@@ -33,6 +33,8 @@ members = [
     "system/platform",
     "system/rootkeeper",
     "system/spmi-pmic-arb",
+    "system/pcie-ecam",
+    "system/driver-xhci",
     "system/virtio-mmio",
     "system/launcher",
     "testing/c-selftest",
@@ -54,6 +56,7 @@ members = [
     "../lib/sqlite",
     "../lib/userland-loader",
     "../lib/virtio-driver",
+    "../lib/xhci",
 ]
 
 [workspace.metadata.molecular]
@@ -109,6 +112,7 @@ linux-elf = { path = "../lib/linux-elf" }
 mmio = { path = "../lib/mmio" }
 log-abi = { path = "../lib/log-abi" }
 pins-abi = { path = "../lib/pins-abi" }
+pci-abi = { path = "../lib/pci-abi" }
 platform-abi = { path = "../lib/platform-abi" }
 posix = { path = "../lib/posix" }
 program-entry = { path = "../lib/program-entry" }
@@ -121,8 +125,10 @@ test-harness = { path = "../lib/test-harness" }
 userland = { path = "../lib/userland" }
 userland-build = { path = "../lib/userland-build" }
 userland-image = { path = "../lib/userland-image" }
+usb-abi = { path = "../lib/usb-abi" }
 virtio = { path = "../lib/virtio" }
 virtio-mmio-abi = { path = "../lib/virtio-mmio-abi" }
+xhci = { path = "../lib/xhci" }
 
 # Таблица повторяет корневую дословно, комментарии к отдельным правилам лежат там же.
 [workspace.lints.rust]

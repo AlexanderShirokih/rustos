@@ -376,6 +376,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pci-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "platform-abi",
+ "syscall",
+]
+
+[[package]]
 name = "pins-abi"
 version = "0.1.0"
 dependencies = [
@@ -697,6 +706,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "usb-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "syscall",
+]
+
+[[package]]
 name = "userland"
 version = "0.1.0"
 dependencies = [
@@ -722,6 +739,7 @@ name = "virtio-mmio-abi"
 version = "0.1.0"
 dependencies = [
  "ipc",
+ "platform-abi",
  "syscall",
 ]
 

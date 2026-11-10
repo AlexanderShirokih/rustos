@@ -1,5 +1,6 @@
 use core::{
     cmp::min,
+    iter,
     num::{NonZeroU64, NonZeroUsize},
     str::Split,
 };
@@ -64,7 +65,11 @@ pub trait NodeExt<'a> {
     /// `cells` этого узла, как `#gpio-cells` у записей `gpios`. Элемент равен `None` для ссылки
     /// без узла, узла без свойства `cells` и записи короче своих аргументов. После такого
     /// элемента итератор не выдаёт записей.
-    fn specifiers(&self, name: &str, cells: &'a str) -> Option<Specifiers<'a>>;
+    fn specifiers(
+        &self,
+        name: &str,
+        cells: &'a str,
+    ) -> Option<impl Iterator<Item = Option<Specifier<'a>>> + use<'a, Self>>;
 }
 
 impl<'a> NodeExt<'a> for Node<'a> {
@@ -104,12 +109,20 @@ impl<'a> NodeExt<'a> for Node<'a> {
         })
     }
 
-    fn specifiers(&self, name: &str, cells: &'a str) -> Option<Specifiers<'a>> {
-        Some(Specifiers {
-            node: *self,
-            value: self.prop(name)?.value(),
-            cells,
-        })
+    fn specifiers(
+        &self,
+        name: &str,
+        cells: &'a str,
+    ) -> Option<impl Iterator<Item = Option<Specifier<'a>>> + use<'a>> {
+        let node = *self;
+        Some(records(self.prop(name)?.value(), move |value| {
+            let reference = take_cells(value, 1)?.iter().next()?;
+            let path = path_by_phandle(&node, reference)?;
+            let count = path.node().prop(cells)?.try_as_u32(0)?;
+            let arguments = take_cells(value, usize::try_from(count).ok()?)?.bytes;
+
+            Some(Specifier { path, arguments })
+        }))
     }
 }
 
@@ -139,13 +152,6 @@ pub struct References<'a> {
     cells: core::slice::Chunks<'a, u8>,
 }
 
-/// Записи свойства из [`NodeExt::specifiers`].
-pub struct Specifiers<'a> {
-    node: Node<'a>,
-    value: &'a [u8],
-    cells: &'a str,
-}
-
 /// Запись свойства из [`NodeExt::specifiers`].
 #[derive(Clone, Copy)]
 pub struct Specifier<'a> {
@@ -153,6 +159,38 @@ pub struct Specifier<'a> {
     pub path: NodePath<'a>,
     /// Байты ячеек аргументов записи.
     pub arguments: &'a [u8],
+}
+
+/// Ячейки одной стороны записи в порядке значения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cells<'a> {
+    bytes: &'a [u8],
+}
+
+/// Запись `ranges`.
+#[derive(Debug, Clone, Copy)]
+pub struct RangesEntry<'a> {
+    /// Адрес в пространстве шины.
+    pub child: Cells<'a>,
+    /// Адрес в пространстве родителя шины.
+    pub parent: Cells<'a>,
+    /// Размер.
+    pub size: Cells<'a>,
+}
+
+/// Запись `interrupt-map`.
+#[derive(Clone, Copy)]
+pub struct InterruptMapEntry<'a> {
+    /// Адрес потомка.
+    pub child_address: Cells<'a>,
+    /// Спецификатор прерывания потомка.
+    pub child_specifier: Cells<'a>,
+    /// Контроллер записи с предками.
+    pub parent: NodePath<'a>,
+    /// Адрес в пространстве контроллера.
+    pub parent_address: Cells<'a>,
+    /// Спецификатор прерывания контроллера.
+    pub parent_specifier: Cells<'a>,
 }
 
 /// Узел дерева и его предки от корня дерева.
@@ -175,6 +213,34 @@ impl<'a> NodePath<'a> {
     }
 }
 
+impl<'a> Cells<'a> {
+    /// Байты ячеек.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Ячейки в порядке значения.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + 'a {
+        self.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|cell| u32::from_be_bytes(*cell))
+    }
+
+    /// Число из ячеек, старшая первой. Больше двух ячеек дают `None`.
+    pub fn value(&self) -> Option<u64> {
+        if self.bytes.len() > RANGES_FIELD_MAX_CELLS * size_of::<u32>() {
+            return None;
+        }
+
+        Some(
+            self.iter()
+                .fold(0, |value, cell| (value << 32) | u64::from(cell)),
+        )
+    }
+}
+
 impl<'a> Iterator for References<'a> {
     type Item = Option<NodePath<'a>>;
 
@@ -188,33 +254,92 @@ impl<'a> Iterator for References<'a> {
     }
 }
 
-impl<'a> Iterator for Specifiers<'a> {
-    type Item = Option<Specifier<'a>>;
+/// Записи `ranges` шины `bus` с родителем `parent` либо `None` без `ranges`. Запись, которую
+/// не разобрать, даёт `None` и завершает перечисление.
+pub fn ranges<'a>(
+    bus: &Node<'a>,
+    parent: &Node<'a>,
+) -> Option<impl Iterator<Item = Option<RangesEntry<'a>>> + use<'a>> {
+    let child = bus.cells_size().unwrap_or_default();
+    let parent_address_cells = parent.cells_size().unwrap_or_default().address_cells;
+    let without_cells = child.stride() + parent_address_cells == 0;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.value.is_empty() {
+    Some(records(bus.prop("ranges")?.value(), move |value| {
+        if without_cells {
             return None;
         }
 
-        let found = self.split();
-        if found.is_none() {
-            self.value = &[];
-        }
-        Some(found)
-    }
+        Some(RangesEntry {
+            child: take_cells(value, child.address_cells)?,
+            parent: take_cells(value, parent_address_cells)?,
+            size: take_cells(value, child.size_cells)?,
+        })
+    }))
 }
 
-impl<'a> Specifiers<'a> {
-    fn split(&mut self) -> Option<Specifier<'a>> {
-        let (reference, rest) = self.value.split_first_chunk::<4>()?;
-        let path = path_by_phandle(&self.node, u32::from_be_bytes(*reference))?;
-        let count = path.node().prop(self.cells)?.try_as_u32(0)?;
-        let length = usize::try_from(count).ok()?.checked_mul(size_of::<u32>())?;
-        let (arguments, rest) = rest.split_at_checked(length)?;
+/// Записи `interrupt-map` узла `node` либо `None` без `interrupt-map`. Родитель без
+/// `#address-cells` адресных ячеек не имеет. Запись, которую не разобрать, даёт `None` и
+/// завершает перечисление.
+pub fn interrupt_map<'a>(
+    node: &Node<'a>,
+) -> Option<impl Iterator<Item = Option<InterruptMapEntry<'a>>> + use<'a>> {
+    let node = *node;
+    let address_cells = node.cells_size().unwrap_or_default().address_cells;
 
-        self.value = rest;
-        Some(Specifier { path, arguments })
-    }
+    Some(records(node.prop("interrupt-map")?.value(), move |value| {
+        let (child_address, child_specifier) = take_interrupt(value, &node, address_cells)?;
+        let reference = take_cells(value, 1)?.iter().next()?;
+        let parent = path_by_phandle(&node, reference)?;
+        let parent_address_cells = parent
+            .node()
+            .prop("#address-cells")
+            .map_or(0, |prop| prop.as_usize());
+        let (parent_address, parent_specifier) =
+            take_interrupt(value, &parent.node(), parent_address_cells)?;
+
+        Some(InterruptMapEntry {
+            child_address,
+            child_specifier,
+            parent,
+            parent_address,
+            parent_specifier,
+        })
+    }))
+}
+
+fn records<'a, T, F: FnMut(&mut &'a [u8]) -> Option<T>>(
+    mut value: &'a [u8],
+    mut split: F,
+) -> impl Iterator<Item = Option<T>> + use<'a, T, F> {
+    iter::from_fn(move || {
+        if value.is_empty() {
+            return None;
+        }
+
+        let found = split(&mut value);
+        if found.is_none() {
+            value = &[];
+        }
+        Some(found)
+    })
+}
+
+fn take_interrupt<'a>(
+    value: &mut &'a [u8],
+    node: &Node<'_>,
+    address_cells: usize,
+) -> Option<(Cells<'a>, Cells<'a>)> {
+    let address = take_cells(value, address_cells)?;
+    let specifier = take_cells(value, node.interrupt_cells()?)?;
+
+    Some((address, specifier))
+}
+
+fn take_cells<'a>(value: &mut &'a [u8], count: usize) -> Option<Cells<'a>> {
+    let (bytes, rest) = value.split_at_checked(count.checked_mul(size_of::<u32>())?)?;
+    *value = rest;
+
+    Some(Cells { bytes })
 }
 
 /// Находит узел по пути `path` и возвращает его вместе с предками.
@@ -658,50 +783,24 @@ fn translate_through(
     parent: &Node<'_>,
     window: MemoryRange<usize>,
 ) -> Option<MemoryRange<usize>> {
-    let ranges = bus.prop("ranges")?;
-
-    if ranges.value().is_empty() {
+    let mut entries = ranges(bus, parent)?.peekable();
+    if entries.peek().is_none() {
         return Some(window);
     }
 
-    let child = bus.cells_size().unwrap_or_default();
-    let parent_address_cells = parent.cells_size().unwrap_or_default().address_cells;
-
-    if child.address_cells > RANGES_FIELD_MAX_CELLS
-        || child.size_cells > RANGES_FIELD_MAX_CELLS
-        || parent_address_cells > RANGES_FIELD_MAX_CELLS
-    {
-        return None;
-    }
-
-    let stride = child.stride() + parent_address_cells;
-    let entries = (ranges.value().len() / size_of::<u32>()).checked_div(stride)?;
     let window = MemoryRange::<u64>::from(window);
-
-    (0..entries).find_map(|entry| {
-        translate_by_entry(
-            &ranges,
-            entry * stride,
-            child,
-            parent_address_cells,
-            &window,
-        )
-    })
+    entries
+        .flatten()
+        .find_map(|entry| translate_by_entry(&entry, &window))
 }
 
 fn translate_by_entry(
-    ranges: &Property<'_>,
-    at: usize,
-    child: CellsSize,
-    parent_address_cells: usize,
+    entry: &RangesEntry<'_>,
     window: &MemoryRange<u64>,
 ) -> Option<MemoryRange<usize>> {
-    let child_base = ranges.try_read_cell(child.address_cells, at)?;
-    let parent_base = ranges.try_read_cell(parent_address_cells, at + child.address_cells)?;
-    let size = ranges.try_read_cell(
-        child.size_cells,
-        at + child.address_cells + parent_address_cells,
-    )?;
+    let child_base = entry.child.value()?;
+    let parent_base = entry.parent.value()?;
+    let size = entry.size.value()?;
 
     MemoryRange::new(child_base, NonZeroU64::new(size)?)
         .filter(|entry| entry.contains_range(window))?;

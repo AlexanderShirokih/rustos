@@ -1,0 +1,25 @@
+[package]
+license = "GPL-3.0-only"
+name = "xhci"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+workspace = "../../user"
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+component-startup = { workspace = true }
+executor = { workspace = true }
+io = { workspace = true }
+ipc = { workspace = true }
+kernel-objects = { workspace = true }
+runtime = { workspace = true }
+syscall = { workspace = true }
+usb-abi = { workspace = true }
+
+[lints]
+workspace = true

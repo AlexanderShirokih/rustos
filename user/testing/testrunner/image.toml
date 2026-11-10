@@ -206,6 +206,11 @@ bin = "virtio-slot-fixture"
 path = "/virtio-slot-fixture"
 
 [[programs]]
+package = "testrunner"
+bin = "pci-function-fixture"
+path = "/pci-function-fixture"
+
+[[programs]]
 package = "driver-pl031"
 path = "/driver-pl031"
 
@@ -246,6 +251,14 @@ path = "/driver-virtio-blk"
 [[programs]]
 package = "virtio-mmio"
 path = "/virtio-mmio"
+
+[[programs]]
+package = "pcie-ecam"
+path = "/pcie-ecam"
+
+[[programs]]
+package = "driver-xhci"
+path = "/driver-xhci"
 
 [[programs]]
 package = "spmi-pmic-arb"

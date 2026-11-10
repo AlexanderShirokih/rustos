@@ -400,3 +400,82 @@ fn refused_nodes_before_a_device() -> Vec<u8> {
         Token::End,
     ])
 }
+
+const HOST: &[Token<'static>] = &fdt_test::tree! {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    intc@8000000 {
+        #address-cells = <2>;
+        #interrupt-cells = <3>;
+        phandle = <1>;
+    };
+    pcie@10000000 {
+        compatible = "pci-host-ecam-generic";
+        #address-cells = <3>;
+        #size-cells = <2>;
+        #interrupt-cells = <1>;
+        ranges = <0x0200_0000 0x0 0x1000_0000 0x0 0x1000_0000 0x0 0x2eff_0000 0x0>;
+        interrupt-map = <0x800 0x0 0x0 0x1 0x1 0x0 0x0 0x0 0x4 0x4 0x0>;
+    };
+};
+
+#[test]
+fn the_entries_of_ranges_and_interrupt_map_carry_their_cells_and_a_cut_one_is_invalid() {
+    let blob = fdt_test::build(HOST);
+    let description = Description::new(&blob, 0).unwrap();
+    let host = DeviceId::new("/pcie@10000000").unwrap();
+
+    let ranges: Vec<_> = description
+        .ranges(&host)
+        .unwrap()
+        .map(|entry| {
+            entry.map(|entry| {
+                (
+                    entry.child().collect::<Vec<_>>(),
+                    entry.parent().collect::<Vec<_>>(),
+                    entry.size().collect::<Vec<_>>(),
+                )
+            })
+        })
+        .collect();
+    let map: Vec<_> = description
+        .interrupt_map(&host)
+        .unwrap()
+        .map(|entry| {
+            entry.map(|entry| {
+                (
+                    entry.child_address().collect::<Vec<_>>(),
+                    entry.child_specifier().collect::<Vec<_>>(),
+                    entry.parent.as_str().to_owned(),
+                    entry.parent_address().collect::<Vec<_>>(),
+                    entry.parent_specifier().collect::<Vec<_>>(),
+                )
+            })
+        })
+        .collect();
+
+    assert_eq!(
+        ranges,
+        [
+            Ok((
+                vec![0x0200_0000, 0, 0x1000_0000],
+                vec![0, 0x1000_0000],
+                vec![0, 0x2eff_0000]
+            )),
+            Err(DescriptionError::InvalidValue),
+        ]
+    );
+    assert_eq!(
+        map,
+        [
+            Ok((
+                vec![0x800, 0, 0],
+                vec![1],
+                "/intc@8000000".to_owned(),
+                vec![0, 0],
+                vec![0, 4, 4]
+            )),
+            Err(DescriptionError::InvalidValue),
+        ]
+    );
+}

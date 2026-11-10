@@ -5,6 +5,7 @@ use crate::{
     svc,
 };
 
+mod dma;
 mod irq;
 mod memory;
 mod port;
@@ -12,6 +13,7 @@ mod process;
 mod signal;
 mod thread;
 
+pub use dma::DmaBuffer;
 pub use irq::{IrqControl, IrqLine};
 pub use memory::{
     AnonymousMapping, LoadWords, MapError, MappedPages, Mapping, MemoryRegion, MmioMapping,

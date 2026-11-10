@@ -9,8 +9,7 @@
 
 mod error;
 mod protocol;
-mod width;
 
 pub use error::{SlotError, VirtioMmioError};
+pub use platform_abi::AccessWidth;
 pub use protocol::{virtio_mmio, virtio_slot};
-pub use width::AccessWidth;
