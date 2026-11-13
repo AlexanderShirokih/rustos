@@ -456,6 +456,17 @@ pub enum SyscallOp {
     /// Требует `Rights::WRITE`.
     /// Возврат `0`.
     IrqAck = 0x71,
+
+    // 0x80..=0x8F - пул энтропии системы. У вызовов нет объекта и прав.
+    /// Выдаёт 64 бита пула энтропии системы. Нет аргументов. По выданным значениям состояние
+    /// пула и значения, выданные раньше, не восстанавливаются.
+    /// Возврат `0`, второй регистр - выданные биты.
+    EntropyDraw = 0x80,
+
+    /// Подмешивает 256 бит в пул энтропии системы. Аргументы `arg0..=arg3` - четыре слова по
+    /// 64 бита. Знание подмешанных бит не позволяет предсказать выдачи пула.
+    /// Возврат `0`.
+    EntropyMix = 0x81,
 }
 
 impl SyscallOp {
@@ -505,6 +516,8 @@ impl SyscallOp {
             0x69 => Some(Self::MemoryUnmap),
             0x70 => Some(Self::IrqMint),
             0x71 => Some(Self::IrqAck),
+            0x80 => Some(Self::EntropyDraw),
+            0x81 => Some(Self::EntropyMix),
             _ => None,
         }
     }
@@ -575,6 +588,8 @@ mod tests {
         assert_eq!(SyscallOp::from_raw(0x69), Some(SyscallOp::MemoryUnmap));
         assert_eq!(SyscallOp::from_raw(0x70), Some(SyscallOp::IrqMint));
         assert_eq!(SyscallOp::from_raw(0x71), Some(SyscallOp::IrqAck));
+        assert_eq!(SyscallOp::from_raw(0x80), Some(SyscallOp::EntropyDraw));
+        assert_eq!(SyscallOp::from_raw(0x81), Some(SyscallOp::EntropyMix));
     }
 
     #[test]
@@ -595,7 +610,7 @@ mod tests {
         assert_eq!(SyscallOp::from_raw(0x75), None);
         assert_eq!(SyscallOp::from_raw(0x76), None);
         assert_eq!(SyscallOp::from_raw(0x7F), None);
-        assert_eq!(SyscallOp::from_raw(0x80), None);
+        assert_eq!(SyscallOp::from_raw(0x82), None);
         assert_eq!(SyscallOp::from_raw(u16::MAX), None);
     }
 }

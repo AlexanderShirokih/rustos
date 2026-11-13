@@ -2,7 +2,7 @@ version = 1
 
 [[components]]
 executable = "platform"
-memory_limit = "1M"
+memory_limit = "3M"
 restarts = 2
 
 [[components]]

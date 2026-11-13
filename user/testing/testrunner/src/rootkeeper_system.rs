@@ -170,6 +170,13 @@ const HOLDER: ComponentSpec<'static> = ComponentSpec {
 pub(crate) const PLATFORM: ComponentSpec<'static> = ComponentSpec {
     executable: "/platform",
     name: "platform",
+    memory_limit: 3 * MIB,
+    restarts: 1,
+};
+
+pub(crate) const ENTROPY: ComponentSpec<'static> = ComponentSpec {
+    executable: "/entropy",
+    name: "entropy",
     memory_limit: MIB,
     restarts: 1,
 };

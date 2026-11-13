@@ -15,6 +15,10 @@ memory_limit = "4M"
 
 [[components]]
 executable = "platform"
+memory_limit = "3M"
+
+[[components]]
+executable = "entropy"
 memory_limit = "1M"
 
 [[components]]

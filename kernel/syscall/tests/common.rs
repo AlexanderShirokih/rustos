@@ -53,6 +53,7 @@ pub(crate) struct TestFrame {
     pub(crate) op: u16,
     pub(crate) args: [u64; 6],
     pub(crate) ret: i64,
+    pub(crate) secondary: u64,
     pub(crate) user: UserExceptionFrame,
 }
 
@@ -220,6 +221,7 @@ impl TestFrame {
             op,
             args,
             ret: 0,
+            secondary: 0,
             user: UserExceptionFrame::zeroed(),
         }
     }
@@ -250,7 +252,9 @@ impl SyscallFrame for TestFrame {
     fn set_return(&mut self, value: i64) {
         self.ret = value;
     }
-    fn set_secondary_return(&mut self, _value: u64) {}
+    fn set_secondary_return(&mut self, value: u64) {
+        self.secondary = value;
+    }
     fn origin(&self) -> Origin {
         Origin::User
     }
@@ -305,6 +309,12 @@ pub(crate) fn dispatch(op: SyscallOp, args: [u64; 6]) -> Result<u64, i64> {
     let mut frame = TestFrame::new(op as u16, args);
     syscall_kernel::dispatch(&mut frame);
     u64::try_from(frame.ret).map_err(|_| frame.ret)
+}
+
+pub(crate) fn dispatch_pair(op: SyscallOp, args: [u64; 6]) -> (i64, u64) {
+    let mut frame = TestFrame::new(op as u16, args);
+    syscall_kernel::dispatch(&mut frame);
+    (frame.ret, frame.secondary)
 }
 
 pub(crate) fn err(error: SyscallError) -> Result<u64, i64> {

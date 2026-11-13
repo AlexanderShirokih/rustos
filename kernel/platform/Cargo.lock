@@ -70,6 +70,10 @@ name = "elf"
 version = "0.1.0"
 
 [[package]]
+name = "entropy"
+version = "0.1.0"
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -372,6 +376,7 @@ name = "syscall-kernel"
 version = "0.1.0"
 dependencies = [
  "capability",
+ "entropy",
  "io",
  "kbase",
  "memory",

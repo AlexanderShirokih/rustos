@@ -47,6 +47,15 @@ package = "virtio-mmio"
 path = "/virtio-mmio"
 
 [[programs]]
+package = "driver-virtio-rng"
+path = "/driver-virtio-rng"
+
+[[programs]]
+package = "entropy-mixer"
+bin = "entropy"
+path = "/entropy"
+
+[[programs]]
 package = "pcie-ecam"
 path = "/pcie-ecam"
 

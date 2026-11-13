@@ -198,7 +198,7 @@ fn primary_boot(handoff: &BootHandoff) -> Result<core::convert::Infallible, Prim
     let boot_dtb = device_tree
         .memory_range()
         .and_then(|blob| MemoryRange::new(PhysicalAddress::new(dtb_phys), blob.size()))
-        .map(BootDtb::new)
+        .map(|bytes| BootDtb::new(bytes, hal_common::scanner::find_rng_seed(device_tree)))
         .ok_or(PrimaryBootError::EmptyDtb)?;
 
     let kernel = Box::leak(Box::new(KernelContext::new(

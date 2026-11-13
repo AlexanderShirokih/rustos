@@ -1010,16 +1010,12 @@ diff -ruN a/std/src/sys/random/mod.rs b/std/src/sys/random/mod.rs
 diff -ruN a/std/src/sys/random/molecular.rs b/std/src/sys/random/molecular.rs
 --- a/std/src/sys/random/molecular.rs	1970-01-01 00:00:00.000000000 +0000
 +++ b/std/src/sys/random/molecular.rs	2026-08-10 18:37:47.249554653 +0000
-@@ -0,0 +1,18 @@
-+//! Источника энтропии в системе нет.
-+//!
-+//! `SystemRng` по контракту `std` отдаёт данные, пригодные для криптографии. Такого источника
-+//! у нас пока не существует, поэтому запрос падает, а не возвращает предсказуемый поток под
-+//! видом случайного. Ключи хеш-таблиц сеются отдельным генератором: там предсказуемость — это
-+//! вопрос устойчивости к HashDoS, а не секретности, и цена молчаливой слабости иная.
+@@ -0,0 +1,14 @@
++//! Случайные байты `std` дают генератор процесса `runtime::random`, засеянный пулом
++//! энтропии системы.
 +
-+pub fn fill_bytes(_bytes: &mut [u8]) {
-+    panic!("RustOS has no entropy source: SystemRng is unavailable");
++pub fn fill_bytes(bytes: &mut [u8]) {
++    runtime::random::fill_bytes(bytes);
 +}
 +
 +pub fn hashmap_random_keys() -> (u64, u64) {

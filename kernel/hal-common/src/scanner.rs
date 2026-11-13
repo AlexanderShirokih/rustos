@@ -22,6 +22,14 @@ pub fn find_initrd_payload(device_tree: &DeviceTree<'_>) -> Option<MemoryRange<P
     MemoryRange::from_bounds(PhysicalAddress::new(start), PhysicalAddress::new(end))
 }
 
+/// Засев генератора случайных чисел из `/chosen/rng-seed`. `None` - свойства нет либо оно
+/// пустое.
+pub fn find_rng_seed<'dt>(device_tree: &'dt DeviceTree<'dt>) -> Option<&'dt [u8]> {
+    let seed = device_tree.find("/chosen")?.prop("rng-seed")?.value();
+
+    (!seed.is_empty()).then_some(seed)
+}
+
 #[cfg(test)]
 mod tests {
     use core::slice;
@@ -29,7 +37,7 @@ mod tests {
     use fdt::devicetree::DeviceTree;
     use fdt_test::Token::{self, Bytes, Cells, End, Node, Strings};
 
-    use super::{designated_console, find_initrd_payload};
+    use super::{designated_console, find_initrd_payload, find_rng_seed};
 
     const INITRD_START: &str = "linux,initrd-start";
     const INITRD_END: &str = "linux,initrd-end";
@@ -107,6 +115,24 @@ mod tests {
 
         assert!(find_initrd_payload(&DeviceTree::from_bytes(&empty).unwrap()).is_none());
         assert!(find_initrd_payload(&DeviceTree::from_bytes(&reversed).unwrap()).is_none());
+    }
+
+    #[test]
+    fn finds_rng_seed_in_chosen() {
+        let seed = [0x5a; 32];
+        let bytes = build_chosen_dtb(&[Bytes("rng-seed", &seed)]);
+        let tree = DeviceTree::from_bytes(&bytes).unwrap();
+
+        assert_eq!(find_rng_seed(&tree), Some(&seed[..]));
+    }
+
+    #[test]
+    fn rng_seed_is_absent_when_missing_or_empty() {
+        let missing = build_chosen_dtb(&[]);
+        let empty = build_chosen_dtb(&[Bytes("rng-seed", &[])]);
+
+        assert!(find_rng_seed(&DeviceTree::from_bytes(&missing).unwrap()).is_none());
+        assert!(find_rng_seed(&DeviceTree::from_bytes(&empty).unwrap()).is_none());
     }
 
     fn build_console_dtb(stdout_path: Option<&str>) -> Vec<u8> {

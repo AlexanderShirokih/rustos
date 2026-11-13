@@ -10,6 +10,7 @@ spin = { workspace = true }
 io = { workspace = true }
 kbase = { workspace = true }
 capability = { workspace = true }
+entropy = { workspace = true }
 memory = { workspace = true }
 syscall = { workspace = true }
 

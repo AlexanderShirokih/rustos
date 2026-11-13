@@ -14,7 +14,10 @@ use platform_abi::{Description, platform};
 use runtime::log_fmt;
 use syscall::{Handle, kind};
 
-use crate::sessions::{HardwareDescription, Platform, SessionRecord};
+use crate::{
+    seedless::{SeedlessCopy, seedless_copy},
+    sessions::{HardwareDescription, Platform, SessionRecord},
+};
 
 component_manifest! {
     struct PlatformStartup {
@@ -100,8 +103,16 @@ async fn start(requirements: &PlatformStartup) -> Result<(Rc<Shared>, Platform),
         .map_err(|_| Stopped::Hardware)?;
 
     let offset = usize::try_from(fdt.offset).map_err(|_| Stopped::Description)?;
+    let boot =
+        ReadOnlyMapping::new(MemoryRegion::from(fdt.region)).map_err(|_| Stopped::Description)?;
+    let SeedlessCopy { owner, view } =
+        seedless_copy(boot.as_bytes(), offset).map_err(|_| Stopped::Description)?;
+    // Закрытие региона-владельца отзывает срез, поэтому владелец остаётся открытым до конца
+    // процесса.
+    let _: &'static MemoryRegion = Box::leak(Box::new(owner));
+    drop(boot);
     let mapping: &'static ReadOnlyMapping = Box::leak(Box::new(
-        ReadOnlyMapping::new(MemoryRegion::from(fdt.region)).map_err(|_| Stopped::Description)?,
+        ReadOnlyMapping::new(view).map_err(|_| Stopped::Description)?,
     ));
     let tree = mapping
         .as_bytes()

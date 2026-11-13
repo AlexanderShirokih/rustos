@@ -44,6 +44,8 @@ pub(crate) mod status {
 pub enum DeviceType {
     /// Блочное устройство.
     Block = 2,
+    /// Источник энтропии.
+    Entropy = 4,
     /// Устройство GPU.
     Gpu = 16,
     /// Устройство ввода.

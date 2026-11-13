@@ -1,50 +1,41 @@
-//! Псевдослучайные байты процесса.
+//! Случайные байты процесса.
 //!
-//! В системе нет источника энтропии. Генератор - SplitMix64, засеянный монотонными часами.
-//! Поток меняется от запуска к запуску, но восстанавливается по времени старта процесса.
-//!
-//! Секретности он не даёт и системным источником случайности не является. Контракт
-//! `SystemRng` стандартной библиотеки требует пригодности для криптографии, и на этот поток
-//! `SystemRng` не выведен. Запрос к `SystemRng` падает, а тихой подмены не происходит.
-//! Ничему, что зависит от непредсказуемости, доверять этот поток нельзя.
+//! Генератор процесса - ChaCha20 из `entropy`, засеянный 256 битами пула энтропии системы при
+//! первом обращении. После каждой выдачи ключ генератора заменяется, и по выданным байтам
+//! выданные раньше не восстанавливаются. Обращения потоков идут под замком и получают
+//! непересекающиеся байты. Потомок процесса не наследует состояние и сам засевает генератор.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use entropy::Generator;
 
-use crate::clock::Instant;
+use crate::{entropy_draw, sync::Mutex};
 
-const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SEED_WORDS: usize = 4;
 
-const MIX_A: u64 = 0xBF58_476D_1CE4_E5B9;
+static GENERATOR: Mutex<Option<Generator>> = Mutex::new(None);
 
-const MIX_B: u64 = 0x94D0_49BB_1331_11EB;
-
-static STATE: AtomicU64 = AtomicU64::new(0);
-
-/// Заполняет буфер псевдослучайными байтами.
+/// Заполняет буфер случайными байтами генератора процесса.
+///
+/// Отказ выдачи пула при засеве завершает процесс паникой. У генератора нет запасного засева.
 pub fn fill_bytes(bytes: &mut [u8]) {
-    seed_once();
-    for chunk in bytes.chunks_mut(size_of::<u64>()) {
-        let word = next().to_ne_bytes();
-        if let Some(source) = word.get(..chunk.len()) {
-            chunk.copy_from_slice(source);
-        }
-    }
+    let mut generator = GENERATOR.lock();
+    generator.get_or_insert_with(seeded).fill(bytes);
 }
 
-fn seed_once() {
-    if STATE.load(Ordering::Relaxed) != 0 {
-        return;
+fn seeded() -> Generator {
+    let mut seed = [0; SEED_WORDS * 8];
+    for chunk in seed.as_chunks_mut::<8>().0 {
+        *chunk = draw().to_le_bytes();
     }
-    // Ноль означает "не засеяно", поэтому младший бит поднят. Часы могут показать ровно ноль.
-    let seed = Instant::now().as_nanos() | 1;
-    let _ = STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+    let mut generator = Generator::unseeded();
+    generator.mix(&seed);
+
+    generator
 }
 
-fn next() -> u64 {
-    let mut word = STATE
-        .fetch_add(GAMMA, Ordering::Relaxed)
-        .wrapping_add(GAMMA);
-    word = (word ^ (word >> 30)).wrapping_mul(MIX_A);
-    word = (word ^ (word >> 27)).wrapping_mul(MIX_B);
-    word ^ (word >> 31)
+#[allow(clippy::panic)]
+fn draw() -> u64 {
+    match entropy_draw() {
+        Ok(bits) => bits,
+        Err(error) => panic!("entropy draw failed: {error:?}"),
+    }
 }

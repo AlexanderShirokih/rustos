@@ -11,6 +11,8 @@ members = [
     "lib/block-abi",
     "lib/display-abi",
     "lib/elf",
+    "lib/entropy",
+    "lib/entropy-source-abi",
     "lib/ext4",
     "lib/input-abi",
     "lib/io",
@@ -110,6 +112,8 @@ bootstrap-abi = { path = "lib/bootstrap-abi" }
 block-abi = { path = "lib/block-abi" }
 display-abi = { path = "lib/display-abi" }
 elf = { path = "lib/elf" }
+entropy = { path = "lib/entropy" }
+entropy-source-abi = { path = "lib/entropy-source-abi" }
 ext4 = { path = "lib/ext4" }
 ext4-test = { path = "lib/ext4-test" }
 input-abi = { path = "lib/input-abi" }

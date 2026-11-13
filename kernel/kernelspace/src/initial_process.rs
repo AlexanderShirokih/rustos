@@ -52,6 +52,7 @@ where
         .spawn(
             SpawnConfig::new("initial-process").priority(Priority::highest()),
             move || {
+                seed_entropy(dtb.rng_seed());
                 start_bootstrap_chain(
                     launcher.as_ref(),
                     image,
@@ -64,6 +65,13 @@ where
             },
         )
         .map(|_| ())
+}
+
+fn seed_entropy(rng_seed: Option<&[u8]>) {
+    match rng_seed {
+        Some(seed) => syscall_kernel::seed_entropy(seed),
+        None => warn!("entropy: no rng-seed in /chosen; pool seeded by time only"),
+    }
 }
 
 fn start_bootstrap_chain(

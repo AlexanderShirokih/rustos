@@ -24,6 +24,7 @@ rustc-dep-of-std = [
     "dep:core",
     "dep:alloc",
     "component-abi/rustc-dep-of-std",
+    "entropy/rustc-dep-of-std",
     "io/rustc-dep-of-std",
     "ipc/rustc-dep-of-std",
     "log-abi/rustc-dep-of-std",
@@ -33,6 +34,7 @@ rustc-dep-of-std = [
 
 [dependencies]
 component-abi = { path = "../component-abi" }
+entropy = { path = "../entropy" }
 io = { path = "../io" }
 ipc = { path = "../ipc" }
 log-abi = { path = "../log-abi" }

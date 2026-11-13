@@ -197,6 +197,14 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
             capability::thread_yield();
             frame.set_return(0);
         }
+        SyscallOp::EntropyDraw => {
+            frame.set_secondary_return(super::entropy::draw());
+            frame.set_return(0);
+        }
+        SyscallOp::EntropyMix => {
+            super::entropy::mix_words([frame.arg(0), frame.arg(1), frame.arg(2), frame.arg(3)]);
+            frame.set_return(0);
+        }
         SyscallOp::ThreadInterrupt => {
             let r = super::thread::sys_thread_interrupt(frame.arg(0));
             frame.set_return(encode_return(r));

@@ -155,6 +155,18 @@ macro_rules! svc {
 
 #[cfg(all(target_os = "molecular", target_arch = "aarch64"))]
 macro_rules! svc_pair {
+    ($op:expr) => {{
+        let primary: i64;
+        let secondary: u64;
+        asm!(
+            "svc #{op}",
+            op = const $op as u16,
+            lateout("x0") primary,
+            lateout("x1") secondary,
+            options(nostack),
+        );
+        (primary, secondary)
+    }};
     ($op:expr, $x0:expr) => {{
         let primary: i64;
         let secondary: u64;
@@ -914,6 +926,27 @@ pub fn thread_yield() {
     // SAFETY: svc-immediate содержит номер операции. Нет аргументов. Память не передаётся ядру,
     // возврат не используется.
     unsafe { svc!(SyscallOp::ThreadYield) };
+}
+
+/// Выдаёт 64 бита пула энтропии системы. Прав не требует.
+pub fn entropy_draw() -> Result<u64, SyscallError> {
+    // SAFETY: svc-immediate содержит номер операции. Нет аргументов. Память не передаётся ядру.
+    // На выходе x0 - 0 либо -(SyscallError), x1 - выданные биты.
+    let (ret, bits) = unsafe { svc_pair!(SyscallOp::EntropyDraw) };
+    if ret < 0 {
+        return Err(SyscallError::from_return(ret).unwrap_or(SyscallError::BadSyscall));
+    }
+
+    Ok(bits)
+}
+
+/// Подмешивает 256 бит `words` в пул энтропии системы. Прав не требует.
+/// Возврат: 0 либо `-(SyscallError)`.
+pub fn entropy_mix(words: [u64; 4]) -> i64 {
+    let [w0, w1, w2, w3] = words;
+    // SAFETY: svc-immediate содержит номер операции. Аргументы в x0..x3 - слова входа. Память не
+    // передаётся ядру.
+    unsafe { svc!(SyscallOp::EntropyMix, w0, w1, w2, w3) }
 }
 
 /// Ставит обработчик исключений текущего потока либо снимает его при `None`.

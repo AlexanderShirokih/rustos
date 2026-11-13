@@ -52,6 +52,7 @@ mod cxx_selftest;
 mod display;
 mod display_fixture_protocol;
 mod doom_touch;
+mod entropy;
 mod exception_delivery;
 mod exception_fixture_protocol;
 mod exception_handler;

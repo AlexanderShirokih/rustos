@@ -5,4 +5,5 @@
 extern crate alloc;
 
 mod entry;
+mod seedless;
 mod sessions;

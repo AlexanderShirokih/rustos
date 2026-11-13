@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "entropy"
+version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "io"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +49,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "entropy",
  "io",
  "ipc",
  "log-abi",

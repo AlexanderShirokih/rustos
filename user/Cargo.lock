@@ -1146,6 +1146,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-virtio-rng"
+version = "0.1.0"
+dependencies = [
+ "component-startup",
+ "entropy-source-abi",
+ "executor",
+ "ipc",
+ "kernel-objects",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "userland-build",
+ "virtio",
+ "virtio-driver",
+ "virtio-mmio-abi",
+]
+
+[[package]]
 name = "driver-xhci"
 version = "0.1.0"
 dependencies = [
@@ -1217,6 +1235,31 @@ name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+
+[[package]]
+name = "entropy"
+version = "0.1.0"
+
+[[package]]
+name = "entropy-mixer"
+version = "0.1.0"
+dependencies = [
+ "component-startup",
+ "entropy-source-abi",
+ "executor",
+ "kernel-objects",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "userland-build",
+]
+
+[[package]]
+name = "entropy-source-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+]
 
 [[package]]
 name = "enumflags2"
@@ -4332,6 +4375,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "component-abi",
+ "entropy",
  "io",
  "ipc",
  "log-abi",

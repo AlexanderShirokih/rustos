@@ -17,6 +17,7 @@ extern crate alloc;
 extern crate std;
 
 mod bridge;
+mod entropy;
 mod error;
 mod exception;
 mod flags;
@@ -35,6 +36,7 @@ const _: () = assert!(
 );
 
 pub use bridge::{Origin, SyscallFrame, dispatch};
+pub use entropy::seed as seed_entropy;
 pub use exception::{
     DeliveryRefusal, USER_EXCEPTION_EXIT_CODE, UserExceptionContext, WrittenFrame,
     deliver_user_exception, user_return,

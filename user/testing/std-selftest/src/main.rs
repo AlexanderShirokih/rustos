@@ -12,6 +12,7 @@
     io_error_too_many_open_files,
     io_error_uncategorized,
     molecular_ext,
+    random,
     set_permissions_nofollow
 )]
 #![allow(
@@ -25,6 +26,7 @@ use std::{
     cell::Cell,
     io::ErrorKind,
     os::molecular,
+    random::{Rng, SystemRng},
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -84,6 +86,7 @@ fn main() -> Result<(), StartupError> {
     filesystem::a_second_root_is_handed_back();
     an_owned_handle_closes_its_capability();
     heap_serves_growing_collections();
+    system_rng_fills_fresh_bytes();
     monotonic_clock_moves_forward();
     the_realtime_clock_is_installed(rtc.into_handle());
     a_second_realtime_clock_is_refused();
@@ -148,6 +151,15 @@ fn heap_serves_growing_collections() {
 
     let text = values[..4].iter().map(usize::to_string).collect::<Vec<_>>();
     assert_eq!(text.join(","), "0,1,2,3");
+}
+
+fn system_rng_fills_fresh_bytes() {
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    SystemRng.fill_bytes(&mut first);
+    SystemRng.fill_bytes(&mut second);
+
+    assert_ne!(first, second, "SystemRng repeats its bytes");
 }
 
 fn monotonic_clock_moves_forward() {

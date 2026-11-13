@@ -23,6 +23,8 @@ members = [
     "system/driver-virtio-blk",
     "system/driver-virtio-gpu",
     "system/driver-virtio-input",
+    "system/driver-virtio-rng",
+    "system/entropy",
     "system/filesystem-imagefs",
     "system/filesystem-ramfs",
     "system/i2c-qup",
@@ -98,6 +100,7 @@ device-resolver = { path = "../lib/device-resolver" }
 block-abi = { path = "../lib/block-abi" }
 display-abi = { path = "../lib/display-abi" }
 elf = { path = "../lib/elf" }
+entropy-source-abi = { path = "../lib/entropy-source-abi" }
 fdt = { path = "../lib/fdt" }
 fdt-test = { path = "../lib/fdt-test" }
 ext4 = { path = "../lib/ext4" }

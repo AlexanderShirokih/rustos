@@ -28,11 +28,17 @@ pub struct UserlandImage {
 #[derive(Clone, Copy)]
 pub struct BootDtb {
     bytes: MemoryRange<PhysicalAddress>,
+    rng_seed: Option<&'static [u8]>,
 }
 
 impl BootDtb {
-    pub fn new(bytes: MemoryRange<PhysicalAddress>) -> Self {
-        Self { bytes }
+    pub fn new(bytes: MemoryRange<PhysicalAddress>, rng_seed: Option<&'static [u8]>) -> Self {
+        Self { bytes, rng_seed }
+    }
+
+    /// Засев генератора случайных чисел из `/chosen/rng-seed`.
+    pub fn rng_seed(&self) -> Option<&'static [u8]> {
+        self.rng_seed
     }
 
     /// Страницы под выдачу блоба userspace. `None`, если граница страницы над концом блоба
