@@ -1,21 +1,21 @@
-//! Запуск контроллера, кольцо команд и ожидание завершений по кольцу событий (спецификация
-//! xHCI 1.2, разделы 4.2 и 4.6).
+//! Запуск контроллера и кольцо команд (спецификация xHCI 1.2, разделы 4.2 и 4.6).
 
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
 
+use executor::{Executor, TaskHandle};
 use io::mmio::complete_memory_writes;
 use kernel_objects::{DmaBuffer, IrqLine, MmioMapping};
 use runtime::{Instant, Timeout};
-use syscall::{PAGE_SIZE, SIGNALED, WaitItem};
+use syscall::PAGE_SIZE;
 
 use crate::{
+    events::{self, Expected, Waiters},
     registers::{
-        ERDP_BUSY, IMAN_ENABLE, IMAN_PENDING, LEGACY_BIOS_OWNED, Registers, USBCMD_INTERRUPTS,
-        USBCMD_RESET, USBCMD_RUN, USBSTS_EVENT_INTERRUPT, USBSTS_HALTED, USBSTS_NOT_READY,
+        IMAN_ENABLE, IMAN_PENDING, LEGACY_BIOS_OWNED, Registers, USBCMD_INTERRUPTS, USBCMD_RESET,
+        USBCMD_RUN, USBSTS_HALTED, USBSTS_NOT_READY,
     },
-    ring::{
-        EventRing, Ring, TYPE_COMMAND_COMPLETION, TYPE_TRANSFER_EVENT, Trb, split, write_words,
-    },
+    ring::{EventRing, Ring, Trb, split, write_words},
 };
 
 const COMMAND_TIMEOUT: Timeout = Timeout::from_millis(100);
@@ -27,15 +27,18 @@ const ADDRESS_BYTES: usize = 8;
 pub(crate) const CODE_SUCCESS: u8 = 1;
 pub(crate) const CODE_STALL: u8 = 6;
 pub(crate) const CODE_SHORT_PACKET: u8 = 13;
+pub(crate) const CODE_STOPPED: u8 = 26;
+pub(crate) const CODE_STOPPED_LENGTH_INVALID: u8 = 27;
+pub(crate) const CODE_STOPPED_SHORT_PACKET: u8 = 28;
 
 pub(crate) struct Controller {
+    _reader: TaskHandle,
     registers: Registers,
     _mapping: MmioMapping,
-    line: IrqLine,
     contexts: DmaBuffer,
     _scratchpad: Vec<DmaBuffer>,
-    commands: Ring,
-    events: EventRing,
+    commands: RefCell<Ring>,
+    waiters: Rc<Waiters>,
 }
 
 #[derive(Debug)]
@@ -43,7 +46,6 @@ pub(crate) struct Controller {
 pub(crate) enum Failure {
     Memory(kernel_objects::Error),
     Unresponsive,
-    Line(kernel_objects::Error),
     Timeout,
     Command(u8),
 }
@@ -56,7 +58,11 @@ pub(crate) struct Completion {
 }
 
 impl Controller {
-    pub(crate) async fn start(mapping: MmioMapping, line: IrqLine) -> Result<Self, Failure> {
+    pub(crate) async fn start(
+        executor: &Executor,
+        mapping: MmioMapping,
+        line: IrqLine,
+    ) -> Result<Self, Failure> {
         let registers = Registers::new(mapping.mmio());
         reset(&registers).await?;
 
@@ -71,14 +77,18 @@ impl Controller {
         registers.set_event_ring(events.table(), 1, events.dequeue_pointer());
         registers.set_interrupter(IMAN_PENDING | IMAN_ENABLE);
 
+        let waiters = Rc::new(Waiters::default());
+        let reader = executor
+            .spawn(events::read(registers, line, events, waiters.clone()))
+            .abort_on_drop();
         let controller = Self {
+            _reader: reader,
             registers,
             _mapping: mapping,
-            line,
             contexts,
             _scratchpad: scratchpad,
-            commands,
-            events,
+            commands: RefCell::new(commands),
+            waiters,
         };
         complete_memory_writes();
         controller
@@ -103,12 +113,17 @@ impl Controller {
         .map_err(Failure::Memory)
     }
 
-    pub(crate) async fn command(&mut self, trb: Trb) -> Result<Completion, Failure> {
-        let address = self.commands.push(trb).map_err(Failure::Memory)?;
+    pub(crate) async fn command(&self, trb: Trb) -> Result<Completion, Failure> {
+        let address = self
+            .commands
+            .borrow_mut()
+            .push(trb)
+            .map_err(Failure::Memory)?;
+        let expected = self.expect(alloc::vec![address]);
         complete_memory_writes();
         self.registers.ring_doorbell(0, 0);
 
-        let completion = self.wait(&[address], COMMAND_TIMEOUT).await?;
+        let completion = expected.wait(Some(COMMAND_TIMEOUT)).await?;
         if completion.code == CODE_SUCCESS {
             Ok(completion)
         } else {
@@ -116,63 +131,8 @@ impl Controller {
         }
     }
 
-    pub(crate) async fn wait(
-        &mut self,
-        trbs: &[u64],
-        timeout: Timeout,
-    ) -> Result<Completion, Failure> {
-        let start = Instant::now();
-        let mut residual = 0;
-
-        loop {
-            if let Some(completion) = self.drain(trbs, &mut residual) {
-                return Ok(completion);
-            }
-
-            let remaining = timeout.saturating_sub(Instant::now().since(start));
-            let line = executor::wait(WaitItem::new(self.line.as_raw(), SIGNALED));
-            match executor::timeout(remaining, line).await {
-                Some(fired) => fired.map_err(Failure::Line)?,
-                None => return self.drain(trbs, &mut residual).ok_or(Failure::Timeout),
-            }
-
-            self.registers.set_interrupter(IMAN_PENDING | IMAN_ENABLE);
-            self.registers.clear_status(USBSTS_EVENT_INTERRUPT);
-            let completion = self.drain(trbs, &mut residual);
-            self.line.ack().map_err(Failure::Line)?;
-
-            if let Some(completion) = completion {
-                return Ok(completion);
-            }
-        }
-    }
-
-    fn drain(&mut self, trbs: &[u64], residual: &mut u32) -> Option<Completion> {
-        let mut found = None;
-        while let Some(event) = self.events.next() {
-            let completes = matches!(event.kind(), TYPE_TRANSFER_EVENT | TYPE_COMMAND_COMPLETION);
-            if found.is_some() || !completes || !trbs.contains(&event.pointer) {
-                continue;
-            }
-
-            let code = event.code();
-            if code == CODE_SHORT_PACKET {
-                *residual = event.residual();
-            }
-
-            let last = trbs.last() == Some(&event.pointer);
-            if last || !matches!(code, CODE_SUCCESS | CODE_SHORT_PACKET) {
-                found = Some(Completion {
-                    code,
-                    residual: *residual,
-                    slot: event.slot(),
-                });
-            }
-        }
-
-        self.registers
-            .set_event_dequeue(self.events.dequeue_pointer() | ERDP_BUSY);
-        found
+    pub(crate) fn expect(&self, trbs: Vec<u64>) -> Expected<'_> {
+        self.waiters.expect(trbs)
     }
 }
 

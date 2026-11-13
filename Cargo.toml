@@ -45,6 +45,7 @@ members = [
     "lib/filesystem",
     "lib/filesystem-abi",
     "lib/filesystem-client",
+    "lib/hid",
     "lib/i2c-abi",
     "lib/pins-abi",
     "lib/spmi-abi",

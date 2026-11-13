@@ -47,18 +47,20 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
         .map(|session| PortChannel::client(session).with_wait(BUS_TIMEOUT));
 
     let executor = Rc::new(Executor::new().map_err(Stopped::Kernel)?);
-    let served = serve(&executor, parent, async move || start(bus.as_ref()?).await)
-        .map_err(Stopped::Kernel)?;
+    let served = serve(&executor, parent, async move |executor| {
+        start(executor, bus.as_ref()?).await
+    })
+    .map_err(Stopped::Kernel)?;
 
     let _ = executor.block_on(served);
     Err(Stopped::ServicePortClosed)
 }
 
-async fn start(bus: &Bus) -> Option<Hardware> {
+async fn start(executor: &Executor, bus: &Bus) -> Option<Hardware> {
     let taken = take(bus)
         .await
         .inspect_err(|failure| log_fmt(format_args!("controller not taken: {failure:?}")))
         .ok()?;
 
-    Hardware::start(taken.registers, taken.line, taken.function).await
+    Hardware::start(executor, taken.registers, taken.line, taken.function).await
 }

@@ -1,7 +1,7 @@
 use syscall::kind;
 
 use crate::{
-    error::{BufferError, TransferError, UsbHostError},
+    error::{BufferError, ControlError, ReportError, UsbHostError},
     request::{InterfaceInfo, Setup},
 };
 
@@ -21,6 +21,12 @@ ipc::protocol! {
             class: u8,
             subclass: u8,
             protocol: u8,
+        ) -> own Result<ipc::wire::Session<crate::usb_interface::Protocol>, UsbHostError>;
+
+        /// Выдаёт сессию первого свободного интерфейса с классом `class` при любых подклассе и
+        /// протоколе.
+        call fn open_class(
+            class: u8,
         ) -> own Result<ipc::wire::Session<crate::usb_interface::Protocol>, UsbHostError>;
     }
 }
@@ -51,7 +57,7 @@ ipc::protocol! {
         /// - `Stalled` - устройство ответило STALL;
         /// - `Timeout` - передача не завершилась за срок хоста;
         /// - `Failed` - контроллер завершил передачу ошибкой.
-        call async fn control_in(setup: Setup, length: u16) -> Result<u16, TransferError>;
+        call async fn control_in(setup: Setup, length: u16) -> Result<u16, ControlError>;
 
         /// Выполняет control-передачу `setup` с записью `length` байт из начала буфера сессии.
         ///
@@ -62,6 +68,11 @@ ipc::protocol! {
         /// - `Stalled` - устройство ответило STALL;
         /// - `Timeout` - передача не завершилась за срок хоста;
         /// - `Failed` - контроллер завершил передачу ошибкой.
-        call async fn control_out(setup: Setup, length: u16) -> Result<(), TransferError>;
+        call async fn control_out(setup: Setup, length: u16) -> Result<(), ControlError>;
+
+        /// Ждёт без срока хоста отчёт первой конечной точки прерываний IN интерфейса, читает не
+        /// больше `length` байт в буфер сессии со смещения `offset` и возвращает число
+        /// прочитанных байт. Уход держателя останавливает ожидающую передачу.
+        call async fn interrupt_in(offset: u16, length: u16) -> Result<u16, ReportError>;
     }
 }

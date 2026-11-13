@@ -10,18 +10,19 @@ use alloc::{
 use core::{any::Any, cell::RefCell, future::Future, pin::Pin};
 
 use component_startup::{AsyncStartup, ServeStopped, SessionPort, serve_component};
-use executor::{Executor, Mutex, PortChannel};
+use executor::{Executor, PortChannel};
 use ipc::{Incoming, IntoWireValue, ServiceOwner, wire::IpcError};
 use kernel_objects::{Delivery, DmaBuffer, IrqLine, MemoryRegion, MmioMapping, Port};
 use runtime::log_fmt;
 use syscall::{Handle, PAGE_SIZE, Rights, kind};
 use usb_abi::{
-    BufferError, InterfaceInfo, Setup, TransferError, UsbHostError, usb_host, usb_interface,
+    BufferError, ControlError, InterfaceInfo, ReportError, Setup, UsbHostError, usb_host,
+    usb_interface,
 };
 
 use crate::{
     controller::{Controller, page},
-    device::{Device, REQUEST_TYPE_MASK, SET_ADDRESS, SET_CONFIGURATION, enumerate},
+    device::{Device, Endpoint, REQUEST_TYPE_MASK, SET_ADDRESS, SET_CONFIGURATION, enumerate},
 };
 
 type Call = Pin<Box<dyn Future<Output = Result<(), IpcError>>>>;
@@ -34,7 +35,7 @@ pub struct Hardware {
 }
 
 struct Host {
-    hardware: Mutex<Option<Hardware>>,
+    hardware: Option<Hardware>,
     interfaces: Vec<Interface>,
     sessions: Rc<SessionPort>,
     executor: Weak<Executor>,
@@ -42,8 +43,15 @@ struct Host {
 
 struct Interface {
     device: usize,
+    index_in_device: usize,
     info: InterfaceInfo,
-    holder: RefCell<Option<Holder>>,
+    seat: RefCell<Seat>,
+}
+
+enum Seat {
+    Free,
+    Held(Holder),
+    Stopping,
 }
 
 struct Holder {
@@ -59,8 +67,6 @@ struct Granted {
 struct Request {
     badge: u64,
     index: usize,
-    device: usize,
-    setup: Setup,
     length: u16,
     data: u64,
 }
@@ -81,19 +87,25 @@ impl ServiceOwner for Served {
 
 impl Hardware {
     /// Возвращает контроллер, запущенный по окну регистров `registers` и линии `line`, с
-    /// перечисленными устройствами корневых портов. `binding` держит ресурсы, без которых
-    /// контроллер не работает, и освобождается после его остановки.
+    /// перечисленными устройствами корневых портов. Задачу чтения событий контроллера
+    /// выполняет `executor`. `binding` держит ресурсы, без которых контроллер не работает, и
+    /// освобождается после его остановки.
     ///
     /// Отказ записывает причину в журнал и возвращает `None`.
-    pub async fn start(registers: MmioMapping, line: IrqLine, binding: impl Any) -> Option<Self> {
+    pub async fn start(
+        executor: &Executor,
+        registers: MmioMapping,
+        line: IrqLine,
+        binding: impl Any,
+    ) -> Option<Self> {
         let scratch = page()
             .inspect_err(|error| log_fmt(format_args!("enumeration buffer refused: {error}")))
             .ok()?;
-        let mut controller = Controller::start(registers, line)
+        let controller = Controller::start(executor, registers, line)
             .await
             .inspect_err(|failure| log_fmt(format_args!("controller not started: {failure:?}")))
             .ok()?;
-        let devices = enumerate(&mut controller, &scratch).await;
+        let devices = enumerate(&controller, &scratch).await;
 
         Some(Self {
             controller,
@@ -109,20 +121,24 @@ impl Host {
         sessions: Rc<SessionPort>,
         executor: Weak<Executor>,
     ) -> Self {
-        let interfaces = hardware
-            .iter()
-            .flat_map(|hardware| hardware.devices.iter().enumerate())
-            .flat_map(|(device, found)| {
-                found.interfaces.iter().map(move |info| Interface {
-                    device,
-                    info: *info,
-                    holder: RefCell::new(None),
+        let interfaces =
+            hardware
+                .iter()
+                .flat_map(|hardware| hardware.devices.iter().enumerate())
+                .flat_map(|(device, attached)| {
+                    attached.interfaces.iter().enumerate().map(
+                        move |(index_in_device, interface)| Interface {
+                            device,
+                            index_in_device,
+                            info: interface.info,
+                            seat: RefCell::new(Seat::Free),
+                        },
+                    )
                 })
-            })
-            .collect();
+                .collect();
 
         Self {
-            hardware: Mutex::new(hardware),
+            hardware,
             interfaces,
             sessions,
             executor,
@@ -143,66 +159,101 @@ impl Host {
         }
     }
 
-    fn gone(&self, badge: u64) {
-        if let Some(interface) = self
-            .held(badge)
-            .and_then(|index| self.interfaces.get(index))
-        {
-            interface.holder.borrow_mut().take();
-        }
+    fn gone(self: &Rc<Self>, badge: u64) {
+        let Some(index) = self.held(badge) else {
+            return;
+        };
+        let Some(interface) = self.interfaces.get(index) else {
+            return;
+        };
+
+        let pending = self
+            .endpoint(interface)
+            .is_some_and(|(_, _, endpoint)| endpoint.is_pending());
+        let executor = self.executor.upgrade().filter(|_| pending);
+        let Some(executor) = executor else {
+            *interface.seat.borrow_mut() = Seat::Free;
+            return;
+        };
+
+        *interface.seat.borrow_mut() = Seat::Stopping;
+        let host = self.clone();
+        drop(executor.spawn(async move {
+            let Some(interface) = host.interfaces.get(index) else {
+                return;
+            };
+            if let Some((controller, device, endpoint)) = host.endpoint(interface) {
+                device.stop(controller, endpoint).await;
+            }
+            *interface.seat.borrow_mut() = Seat::Free;
+        }));
     }
 
-    async fn perform(&self, request: Request) -> Result<u16, TransferError> {
-        let mut hardware = self.hardware.lock().await;
-        // Передача, которую ушедший держатель не успел начать, не достаётся новому.
-        if self.held(request.badge) != Some(request.index) {
-            return Err(TransferError::Failed);
-        }
+    fn device(&self, interface: &Interface) -> Option<(&Controller, &Device)> {
+        let hardware = self.hardware.as_ref()?;
+        let device = hardware.devices.get(interface.device)?;
+        Some((&hardware.controller, device))
+    }
 
-        let Hardware {
-            controller,
-            devices,
-            ..
-        } = hardware.as_mut().ok_or(TransferError::Failed)?;
-        let device = devices
-            .get_mut(request.device)
-            .ok_or(TransferError::Failed)?;
+    fn endpoint(&self, interface: &Interface) -> Option<(&Controller, &Device, &Endpoint)> {
+        let (controller, device) = self.device(interface)?;
+        let endpoint = device
+            .interfaces
+            .get(interface.index_in_device)?
+            .endpoint
+            .as_ref()?;
+        Some((controller, device, endpoint))
+    }
+
+    async fn perform(&self, request: Request, setup: Setup) -> Result<u16, ControlError> {
+        let interface = self
+            .interfaces
+            .get(request.index)
+            .ok_or(ControlError::Failed)?;
+        let (controller, device) = self.device(interface).ok_or(ControlError::Failed)?;
+        // Передача, которую ушедший держатель не успел начать, не достаётся новому.
+        let admitted = || self.held(request.badge) == Some(request.index);
         device
-            .control(controller, request.setup, request.length, request.data)
+            .control(controller, setup, request.length, request.data, admitted)
+            .await
+    }
+
+    async fn receive(&self, request: Request) -> Result<u16, ReportError> {
+        let interface = self
+            .interfaces
+            .get(request.index)
+            .ok_or(ReportError::Failed)?;
+        let (controller, device, endpoint) = self.endpoint(interface).ok_or(ReportError::Failed)?;
+        let admitted = || self.held(request.badge) == Some(request.index);
+        device
+            .interrupt_in(controller, endpoint, request.length, request.data, admitted)
             .await
     }
 
     fn held(&self, badge: u64) -> Option<usize> {
         self.interfaces.iter().position(|interface| {
-            interface
-                .holder
-                .borrow()
-                .as_ref()
-                .is_some_and(|holder| holder.badge == badge)
+            matches!(&*interface.seat.borrow(), Seat::Held(holder) if holder.badge == badge)
         })
     }
 
-    fn open(&self, class: u8, subclass: u8, protocol: u8) -> Result<Port, UsbHostError> {
+    fn open(&self, matches: impl Fn(InterfaceInfo) -> bool) -> Result<Port, UsbHostError> {
         let mut matching = self
             .interfaces
             .iter()
-            .filter(|interface| {
-                let info = interface.info;
-                (info.class, info.subclass, info.protocol) == (class, subclass, protocol)
-            })
+            .filter(|interface| matches(interface.info))
             .peekable();
         if matching.peek().is_none() {
             return Err(UsbHostError::NoDevice);
         }
 
         let interface = matching
-            .find(|interface| interface.holder.borrow().is_none())
+            .find(|interface| matches!(*interface.seat.borrow(), Seat::Free))
             .ok_or(UsbHostError::Busy)?;
         let minted = self
             .sessions
             .create_session()
             .map_err(|_| UsbHostError::NoSpace)?;
-        *interface.holder.borrow_mut() = Some(Holder {
+        *interface.seat.borrow_mut() = Seat::Held(Holder {
             badge: minted.badge.get(),
             buffer: None,
         });
@@ -218,8 +269,10 @@ impl Served {
 
     fn acquire(&self) -> Result<MemoryRegion, BufferError> {
         let interface = self.interface().ok_or(BufferError::NoSpace)?;
-        let mut holder = interface.holder.borrow_mut();
-        let holder = holder.as_mut().ok_or(BufferError::NoSpace)?;
+        let mut seat = interface.seat.borrow_mut();
+        let Seat::Held(holder) = &mut *seat else {
+            return Err(BufferError::NoSpace);
+        };
         if holder.buffer.is_some() {
             return Err(BufferError::AlreadyExists);
         }
@@ -239,34 +292,72 @@ impl Served {
         Ok(granted)
     }
 
-    async fn transfer(&self, setup: Setup, length: u16, input: bool) -> Result<u16, TransferError> {
-        let interface = self.interface().ok_or(TransferError::Failed)?;
+    async fn transfer(&self, setup: Setup, length: u16, input: bool) -> Result<u16, ControlError> {
+        let interface = self.interface().ok_or(ControlError::Failed)?;
         check(interface.info, setup, length, input)?;
 
-        let (badge, buffer) = holding(interface).ok_or(TransferError::Failed)?;
+        let (badge, buffer) = holding(interface).ok_or(ControlError::Failed)?;
         if length != 0 && buffer.is_none() {
-            return Err(TransferError::NoBuffer);
+            return Err(ControlError::NoBuffer);
         }
 
-        let executor = self.host.executor.upgrade().ok_or(TransferError::Failed)?;
         let request = Request {
             badge,
             index: self.index,
-            device: interface.device,
-            setup,
             length,
             data: buffer
                 .as_ref()
                 .map_or(0, |buffer| buffer.physical_address()),
         };
         let host = self.host.clone();
+        self.detach(
+            buffer,
+            async move { host.perform(request, setup).await },
+            ControlError::Failed,
+        )
+        .await
+    }
+
+    async fn receive(&self, offset: u16, length: u16) -> Result<u16, ReportError> {
+        let interface = self.interface().ok_or(ReportError::Failed)?;
+        let end = usize::from(offset) + usize::from(length);
+        let endpoint = self.host.endpoint(interface).is_some();
+        if length == 0 || end > PAGE_SIZE || !endpoint {
+            return Err(ReportError::InvalidRequest);
+        }
+
+        let (badge, buffer) = holding(interface).ok_or(ReportError::Failed)?;
+        let buffer = buffer.ok_or(ReportError::NoBuffer)?;
+        let request = Request {
+            badge,
+            index: self.index,
+            length,
+            data: buffer.physical_address() + u64::from(offset),
+        };
+        let host = self.host.clone();
+        self.detach(
+            Some(buffer),
+            async move { host.receive(request).await },
+            ReportError::Failed,
+        )
+        .await
+    }
+
+    async fn detach<E: 'static>(
+        &self,
+        buffer: Option<Rc<DmaBuffer>>,
+        transfer: impl Future<Output = Result<u16, E>> + 'static,
+        failed: E,
+    ) -> Result<u16, E> {
+        let Some(executor) = self.host.executor.upgrade() else {
+            return Err(failed);
+        };
         let task = executor.spawn(async move {
-            let result = host.perform(request).await;
-            drop(buffer);
-            result
+            let _buffer = buffer;
+            transfer.await
         });
 
-        task.await.ok_or(TransferError::Failed)?
+        task.await.unwrap_or(Err(failed))
     }
 }
 
@@ -282,7 +373,22 @@ impl usb_host::Service<Delivery> for Host {
         Delivery,
         Read = Result<ipc::wire::Session<usb_interface::Protocol>, UsbHostError>,
     > {
-        Host::open(self, class, subclass, protocol).map(kernel_objects::Session::from_handle)
+        let wanted = (class, subclass, protocol);
+        Host::open(self, |info| {
+            (info.class, info.subclass, info.protocol) == wanted
+        })
+        .map(kernel_objects::Session::from_handle)
+    }
+
+    fn open_class(
+        &self,
+        _frame: &Delivery,
+        class: u8,
+    ) -> impl IntoWireValue<
+        Delivery,
+        Read = Result<ipc::wire::Session<usb_interface::Protocol>, UsbHostError>,
+    > {
+        Host::open(self, |info| info.class == class).map(kernel_objects::Session::from_handle)
     }
 }
 
@@ -317,7 +423,7 @@ impl usb_interface::Service<Delivery> for Served {
         _frame: &Delivery,
         setup: Setup,
         length: u16,
-    ) -> Result<u16, TransferError> {
+    ) -> Result<u16, ControlError> {
         self.transfer(setup, length, true).await
     }
 
@@ -326,21 +432,30 @@ impl usb_interface::Service<Delivery> for Served {
         _frame: &Delivery,
         setup: Setup,
         length: u16,
-    ) -> Result<(), TransferError> {
+    ) -> Result<(), ControlError> {
         self.transfer(setup, length, false).await.map(drop)
+    }
+
+    async fn interrupt_in(
+        &self,
+        _frame: &Delivery,
+        offset: u16,
+        length: u16,
+    ) -> Result<u16, ReportError> {
+        self.receive(offset, length).await
     }
 }
 
 /// Возвращает задачу, которая экспортирует `UsbHost` родителю `parent` и обслуживает сессии
-/// `UsbHost` и `UsbInterface` на исполнителе `executor`. Контроллер запускает `start` при
-/// открытии первой сессии. Без контроллера каждый `open` отвечает `NoDevice`.
+/// `UsbHost` и `UsbInterface` на исполнителе `executor`. Контроллер запускает `start` на том же
+/// исполнителе при открытии первой сессии. Без контроллера каждый `open` отвечает `NoDevice`.
 ///
 /// Отказы:
 /// - ядро не создало порт сессий.
 pub fn serve(
     executor: &Rc<Executor>,
     parent: Handle<kind::Port>,
-    start: impl AsyncFnOnce() -> Option<Hardware> + 'static,
+    start: impl AsyncFnOnce(&Executor) -> Option<Hardware> + 'static,
 ) -> kernel_objects::Result<impl Future<Output = ServeStopped> + 'static> {
     let sessions = Rc::new(SessionPort::create()?);
     let host = Rc::new(RefCell::new(None::<Rc<Host>>));
@@ -364,7 +479,10 @@ pub fn serve(
         async move |_| {
             let pending = start.borrow_mut().take();
             if let Some(start) = pending {
-                let hardware = start().await;
+                let hardware = match weak.upgrade() {
+                    Some(executor) => start(&executor).await,
+                    None => None,
+                };
                 *opened.borrow_mut() =
                     Some(Rc::new(Host::new(hardware, port.clone(), weak.clone())));
             }
@@ -380,15 +498,18 @@ pub fn serve(
 }
 
 fn holding(interface: &Interface) -> Option<(u64, Option<Rc<DmaBuffer>>)> {
-    interface.holder.borrow().as_ref().map(|holder| {
-        let buffer = holder.buffer.as_ref().map(|granted| granted.buffer.clone());
-        (holder.badge, buffer)
-    })
+    match &*interface.seat.borrow() {
+        Seat::Held(holder) => {
+            let buffer = holder.buffer.as_ref().map(|granted| granted.buffer.clone());
+            Some((holder.badge, buffer))
+        }
+        Seat::Free | Seat::Stopping => None,
+    }
 }
 
-fn check(info: InterfaceInfo, setup: Setup, length: u16, input: bool) -> Result<(), TransferError> {
+fn check(info: InterfaceInfo, setup: Setup, length: u16, input: bool) -> Result<(), ControlError> {
     if setup.is_device_to_host() != input || usize::from(length) > PAGE_SIZE {
-        return Err(TransferError::InvalidRequest);
+        return Err(ControlError::InvalidRequest);
     }
 
     let host_request = setup.request_type & REQUEST_TYPE_MASK == 0
@@ -397,7 +518,7 @@ fn check(info: InterfaceInfo, setup: Setup, length: u16, input: bool) -> Result<
         .interface()
         .is_some_and(|number| number != info.number);
     if host_request || foreign {
-        return Err(TransferError::Denied);
+        return Err(ControlError::Denied);
     }
 
     Ok(())

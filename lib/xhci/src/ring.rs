@@ -21,6 +21,7 @@ const TOGGLE_CYCLE: u32 = 1 << 1;
 const TYPE_SHIFT: u32 = 10;
 const TYPE_MASK: u32 = 0x3f;
 
+pub(crate) const TYPE_NORMAL: u32 = 1;
 pub(crate) const TYPE_SETUP: u32 = 2;
 pub(crate) const TYPE_DATA: u32 = 3;
 pub(crate) const TYPE_STATUS: u32 = 4;
@@ -29,6 +30,7 @@ const TYPE_NO_OP: u32 = 8;
 pub(crate) const TYPE_ENABLE_SLOT: u32 = 9;
 pub(crate) const TYPE_DISABLE_SLOT: u32 = 10;
 pub(crate) const TYPE_ADDRESS_DEVICE: u32 = 11;
+pub(crate) const TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 pub(crate) const TYPE_EVALUATE_CONTEXT: u32 = 13;
 pub(crate) const TYPE_RESET_ENDPOINT: u32 = 14;
 pub(crate) const TYPE_STOP_ENDPOINT: u32 = 15;

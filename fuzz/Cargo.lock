@@ -86,6 +86,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hid"
+version = "0.1.0"
+dependencies = [
+ "input-abi",
+]
+
+[[package]]
+name = "input-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+]
+
+[[package]]
 name = "io"
 version = "0.1.0"
 
@@ -149,6 +163,7 @@ dependencies = [
  "fdt",
  "filesystem",
  "filesystem-abi",
+ "hid",
  "ipc",
  "ipc-test",
  "libfuzzer-sys",

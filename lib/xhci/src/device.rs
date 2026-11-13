@@ -1,22 +1,32 @@
-//! Устройство корневого порта: сброс порта, адрес, дескрипторы, выбор первой конфигурации и
-//! control-передачи нулевой конечной точки (спецификация xHCI 1.2, разделы 4.3 и 6.2,
-//! спецификация USB 2.0, глава 9).
+//! Устройство корневого порта: сброс порта, адрес, дескрипторы, выбор первой конфигурации,
+//! control-передачи нулевой конечной точки и передачи конечной точки прерываний IN интерфейса
+//! (спецификация xHCI 1.2, разделы 4.3, 4.6 и 6.2, спецификация USB 2.0, глава 9).
 
 use alloc::vec::Vec;
+use core::{
+    cell::{Cell, RefCell},
+    future::poll_fn,
+    task::{Poll, Waker},
+};
 
+use executor::Mutex;
 use io::mmio::complete_memory_writes;
 use kernel_objects::DmaBuffer;
 use runtime::{Timeout, log_fmt};
 use syscall::PAGE_SIZE;
-use usb_abi::{InterfaceInfo, Setup, TransferError};
+use usb_abi::{ControlError, InterfaceInfo, ReportError, Setup};
 
 use crate::{
-    controller::{self, CODE_SHORT_PACKET, CODE_STALL, CODE_SUCCESS, Controller, page, settle},
+    controller::{
+        self, CODE_SHORT_PACKET, CODE_STALL, CODE_STOPPED, CODE_STOPPED_LENGTH_INVALID,
+        CODE_STOPPED_SHORT_PACKET, CODE_SUCCESS, Completion, Controller, page, settle,
+    },
     registers::Registers,
     ring::{
-        Ring, TYPE_ADDRESS_DEVICE, TYPE_DATA, TYPE_DISABLE_SLOT, TYPE_ENABLE_SLOT,
-        TYPE_EVALUATE_CONTEXT, TYPE_RESET_ENDPOINT, TYPE_SET_DEQUEUE, TYPE_SETUP, TYPE_STATUS,
-        TYPE_STOP_ENDPOINT, Trb, split, trb_type, write_words,
+        Ring, TYPE_ADDRESS_DEVICE, TYPE_CONFIGURE_ENDPOINT, TYPE_DATA, TYPE_DISABLE_SLOT,
+        TYPE_ENABLE_SLOT, TYPE_EVALUATE_CONTEXT, TYPE_NORMAL, TYPE_RESET_ENDPOINT,
+        TYPE_SET_DEQUEUE, TYPE_SETUP, TYPE_STATUS, TYPE_STOP_ENDPOINT, Trb, split, trb_type,
+        write_words,
     },
 };
 
@@ -40,17 +50,30 @@ const SUPER_SPEED_PACKET: u32 = 512;
 
 const ADD_SLOT: u32 = 1 << 0;
 const ADD_CONTROL: u32 = 1 << 1;
-const ONE_CONTEXT_ENTRY: u32 = 1 << 27;
+const CONTEXT_ENTRIES_SHIFT: u32 = 27;
 const SLOT_SPEED_SHIFT: u32 = 20;
 const SLOT_PORT_SHIFT: u32 = 16;
 const ERROR_RETRIES: u32 = 3 << 1;
 const CONTROL_ENDPOINT_TYPE: u32 = 4 << 3;
+const INTERRUPT_IN_TYPE: u32 = 7 << 3;
 const PACKET_SHIFT: u32 = 16;
+const BURST_SHIFT: u32 = 8;
+const INTERVAL_SHIFT: u32 = 16;
+const PAYLOAD_HIGH_SHIFT: u32 = 24;
+const PAYLOAD_LOW_SHIFT: u32 = 16;
 const AVERAGE_TRB_BYTES: u32 = 8;
+const ENDPOINT_CONTEXT_WORDS: usize = 5;
+
+const PACKET_SIZE_MASK: u16 = 0x7ff;
+const TRANSACTIONS_SHIFT: u16 = 11;
+const TRANSACTIONS_MASK: u16 = 0b11;
+const LONGEST_INTERVAL: u8 = 16;
+const MICROFRAMES_PER_FRAME: u32 = 8;
 
 const SLOT_SHIFT: u32 = 24;
 const ENDPOINT_SHIFT: u32 = 16;
 const CONTROL_ENDPOINT: u32 = 1;
+const CONTROL_ENDPOINT_CONTEXT: u8 = 1;
 
 const SETUP_BYTES: u32 = 8;
 const IMMEDIATE: u32 = 1 << 6;
@@ -71,6 +94,13 @@ pub(crate) const SET_CONFIGURATION: u8 = 9;
 const DEVICE: u8 = 1;
 const CONFIGURATION: u8 = 2;
 const INTERFACE: u8 = 4;
+const ENDPOINT: u8 = 5;
+const SUPER_SPEED_COMPANION: u8 = 0x30;
+
+const ENDPOINT_IN: u8 = 0x80;
+const ENDPOINT_NUMBER_MASK: u8 = 0x0f;
+const TRANSFER_TYPE_MASK: u8 = 0b11;
+const TRANSFER_INTERRUPT: u8 = 3;
 
 const PACKET_PREFIX_BYTES: u16 = 8;
 const DEVICE_BYTES: u16 = 18;
@@ -78,10 +108,47 @@ const CONFIGURATION_HEADER_BYTES: u16 = 9;
 
 pub(crate) struct Device {
     slot: u8,
-    ring: Ring,
+    control: Mutex<Ring>,
     input: DmaBuffer,
     output: DmaBuffer,
-    pub(crate) interfaces: Vec<InterfaceInfo>,
+    pub(crate) interfaces: Vec<Interface>,
+}
+
+pub(crate) struct Interface {
+    pub(crate) info: InterfaceInfo,
+    pub(crate) endpoint: Option<Endpoint>,
+}
+
+pub(crate) struct Endpoint {
+    descriptor: InterruptIn,
+    ring: Mutex<Ring>,
+    pending: Pending,
+}
+
+#[derive(Default)]
+struct Pending {
+    active: Cell<bool>,
+    idle: RefCell<Option<Waker>>,
+}
+
+#[derive(Clone, Copy)]
+struct DeclaredInterface {
+    info: InterfaceInfo,
+    endpoint: Option<InterruptIn>,
+}
+
+#[derive(Clone, Copy)]
+struct InterruptIn {
+    context_index: u8,
+    packet: u16,
+    interval: u8,
+    companion: Option<Companion>,
+}
+
+#[derive(Clone, Copy)]
+struct Companion {
+    burst: u8,
+    bytes_per_interval: u16,
 }
 
 #[derive(Debug)]
@@ -89,13 +156,13 @@ pub(crate) struct Device {
 pub(crate) enum Failure {
     Port,
     Controller(controller::Failure),
-    Transfer(TransferError),
+    Transfer(ControlError),
     Descriptor,
 }
 
 impl Device {
     async fn attach(
-        controller: &mut Controller,
+        controller: &Controller,
         port: u8,
         scratch: &DmaBuffer,
     ) -> Result<Self, Failure> {
@@ -109,7 +176,7 @@ impl Device {
         let allocated = (|| {
             Ok(Self {
                 slot,
-                ring: memory(Ring::new())?,
+                control: Mutex::new(memory(Ring::new())?),
                 input: memory(page())?,
                 output: memory(page())?,
                 interfaces: Vec::new(),
@@ -131,7 +198,7 @@ impl Device {
 
     async fn configure(
         &mut self,
-        controller: &mut Controller,
+        controller: &Controller,
         port: u8,
         speed: u32,
         scratch: &DmaBuffer,
@@ -140,7 +207,8 @@ impl Device {
             .set_device_context(self.slot, self.output.physical_address())
             .map_err(Failure::Controller)?;
 
-        let packet = address(controller, self.slot, port, speed, &self.ring, &self.input).await?;
+        let dequeue = self.control.lock().await.enqueue_pointer();
+        let packet = address(controller, self.slot, port, speed, dequeue, &self.input).await?;
         self.match_packet(controller, scratch, speed, packet)
             .await?;
 
@@ -148,9 +216,15 @@ impl Device {
             .descriptor(controller, scratch, DEVICE, DEVICE_BYTES)
             .await?;
         let (vendor_id, product_id) = (word(&descriptor, 8)?, word(&descriptor, 10)?);
-        let value = self
+        let (value, declared) = self
             .read_configuration(controller, scratch, vendor_id, product_id)
             .await?;
+        self.interfaces = declared
+            .into_iter()
+            .map(Interface::new)
+            .collect::<kernel_objects::Result<_>>()
+            .map_err(|error| Failure::Controller(controller::Failure::Memory(error)))?;
+        self.configure_endpoints(controller, port, speed).await?;
 
         let select = Setup {
             request_type: STANDARD_OUT,
@@ -158,15 +232,15 @@ impl Device {
             value: u16::from(value),
             index: 0,
         };
-        self.control(controller, select, 0, 0)
+        self.control(controller, select, 0, 0, || true)
             .await
             .map(drop)
             .map_err(Failure::Transfer)
     }
 
     async fn match_packet(
-        &mut self,
-        controller: &mut Controller,
+        &self,
+        controller: &Controller,
         scratch: &DmaBuffer,
         speed: u32,
         packet: u32,
@@ -184,17 +258,17 @@ impl Device {
             return Ok(());
         }
 
-        let context = controller.registers().context_bytes();
-        self.set_packet(controller, context, declared).await
+        let context_bytes = controller.registers().context_bytes();
+        self.set_packet(controller, context_bytes, declared).await
     }
 
     async fn read_configuration(
-        &mut self,
-        controller: &mut Controller,
+        &self,
+        controller: &Controller,
         scratch: &DmaBuffer,
         vendor_id: u16,
         product_id: u16,
-    ) -> Result<u8, Failure> {
+    ) -> Result<(u8, Vec<DeclaredInterface>), Failure> {
         let header = self
             .descriptor(
                 controller,
@@ -208,105 +282,203 @@ impl Device {
             .descriptor(controller, scratch, CONFIGURATION, total)
             .await?;
         let value = *configuration.get(5).ok_or(Failure::Descriptor)?;
-        self.interfaces = interfaces(&configuration, vendor_id, product_id);
 
-        Ok(value)
+        Ok((value, interfaces(&configuration, vendor_id, product_id)))
+    }
+
+    async fn configure_endpoints(
+        &self,
+        controller: &Controller,
+        port: u8,
+        speed: u32,
+    ) -> Result<(), Failure> {
+        let endpoints = self
+            .interfaces
+            .iter()
+            .filter_map(|interface| interface.endpoint.as_ref());
+        let Some(entries) = endpoints
+            .clone()
+            .map(|endpoint| endpoint.descriptor.context_index)
+            .max()
+        else {
+            return Ok(());
+        };
+
+        let context_bytes = controller.registers().context_bytes();
+        let add_flags = endpoints.clone().fold(ADD_SLOT, |add_flags, endpoint| {
+            add_flags | 1 << endpoint.descriptor.context_index
+        });
+        memory(write_words(&self.input, 0, &[0, add_flags]))?;
+        memory(write_words(
+            &self.input,
+            context_bytes,
+            &slot_context(port, speed, entries),
+        ))?;
+        for endpoint in endpoints {
+            let dequeue = endpoint.ring.lock().await.enqueue_pointer();
+            let offset = (usize::from(endpoint.descriptor.context_index) + 1) * context_bytes;
+            let words = interrupt_context(endpoint.descriptor, speed, dequeue);
+            memory(write_words(&self.input, offset, &words))?;
+        }
+
+        let (low, high) = split(self.input.physical_address());
+        controller
+            .command([
+                low,
+                high,
+                0,
+                trb_type(TYPE_CONFIGURE_ENDPOINT) | slot_bits(self.slot),
+            ])
+            .await
+            .map(drop)
+            .map_err(Failure::Controller)
     }
 
     pub(crate) async fn control(
-        &mut self,
-        controller: &mut Controller,
+        &self,
+        controller: &Controller,
         setup: Setup,
         length: u16,
         data: u64,
-    ) -> Result<u16, TransferError> {
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<u16, ControlError> {
+        let mut ring = self.control.lock().await;
+        if !admitted() {
+            return Err(ControlError::Failed);
+        }
+
         let input = setup.is_device_to_host();
-        let stages = self
-            .stages(setup, length, data)
-            .map_err(|_| TransferError::Failed)?;
+        let stages = stages(&mut ring, setup, length, data).map_err(|_| ControlError::Failed)?;
+        let expected = controller.expect(stages);
         complete_memory_writes();
         controller
             .registers()
             .ring_doorbell(self.slot, CONTROL_ENDPOINT);
 
-        let completion = match controller.wait(&stages, TRANSFER_TIMEOUT).await {
+        let completion = match expected.wait(Some(TRANSFER_TIMEOUT)).await {
             Ok(completion) => completion,
             Err(controller::Failure::Timeout) => {
-                self.rewind(controller).await;
-                return Err(TransferError::Timeout);
+                self.rewind(controller, CONTROL_ENDPOINT, &ring).await;
+                return Err(ControlError::Timeout);
             }
-            Err(_) => return Err(TransferError::Failed),
+            Err(_) => return Err(ControlError::Failed),
         };
 
         match completion.code {
-            CODE_SUCCESS | CODE_SHORT_PACKET if input => {
-                let residual = u16::try_from(completion.residual).unwrap_or(u16::MAX);
-                Ok(length.saturating_sub(residual))
-            }
+            CODE_SUCCESS | CODE_SHORT_PACKET if input => Ok(received(length, completion)),
             CODE_SUCCESS => Ok(length),
             code => {
-                self.rewind(controller).await;
+                self.rewind(controller, CONTROL_ENDPOINT, &ring).await;
                 if code == CODE_STALL {
-                    Err(TransferError::Stalled)
+                    Err(ControlError::Stalled)
                 } else {
-                    Err(TransferError::Failed)
+                    Err(ControlError::Failed)
                 }
             }
         }
     }
 
-    fn stages(&mut self, setup: Setup, length: u16, data: u64) -> kernel_objects::Result<Vec<u64>> {
-        let input = setup.is_device_to_host();
-        let request = u32::from(setup.request_type)
-            | u32::from(setup.request) << 8
-            | u32::from(setup.value) << 16;
-        let index = u32::from(setup.index) | u32::from(length) << 16;
-        let transfer = match (length, input) {
-            (0, _) => 0,
-            (_, true) => TRANSFER_IN,
-            (_, false) => TRANSFER_OUT,
-        };
+    pub(crate) async fn interrupt_in(
+        &self,
+        controller: &Controller,
+        endpoint: &Endpoint,
+        length: u16,
+        data: u64,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<u16, ReportError> {
+        let expected = {
+            let mut ring = endpoint.ring.lock().await;
+            if !admitted() {
+                return Err(ReportError::Failed);
+            }
+            if endpoint.pending.active.get() {
+                return Err(ReportError::Busy);
+            }
 
-        let mut stages: Vec<Trb> = Vec::with_capacity(3);
-        stages.push([
-            request,
-            index,
-            SETUP_BYTES,
-            trb_type(TYPE_SETUP) | IMMEDIATE | transfer,
-        ]);
-        if length != 0 {
             let (low, high) = split(data);
-            let direction = if input {
-                DIRECTION_IN | INTERRUPT_ON_SHORT
-            } else {
-                0
-            };
-            stages.push([
-                low,
-                high,
-                u32::from(length),
-                trb_type(TYPE_DATA) | direction,
-            ]);
-        }
-        let status_direction = if length != 0 && input {
-            0
-        } else {
-            DIRECTION_IN
+            let control = trb_type(TYPE_NORMAL) | INTERRUPT_ON_COMPLETION | INTERRUPT_ON_SHORT;
+            let trb = ring
+                .push([low, high, u32::from(length), control])
+                .map_err(|_| ReportError::Failed)?;
+            let expected = controller.expect(alloc::vec![trb]);
+            endpoint.pending.active.set(true);
+            complete_memory_writes();
+            controller
+                .registers()
+                .ring_doorbell(self.slot, u32::from(endpoint.descriptor.context_index));
+            expected
         };
-        stages.push([
-            0,
-            0,
-            0,
-            trb_type(TYPE_STATUS) | INTERRUPT_ON_COMPLETION | status_direction,
-        ]);
 
-        self.ring.reserve(stages.len())?;
-        stages.into_iter().map(|trb| self.ring.push(trb)).collect()
+        let result = match expected.wait(None).await {
+            Ok(completion) => self.finish(controller, endpoint, length, completion).await,
+            Err(_) => Err(ReportError::Failed),
+        };
+        endpoint.pending.finish();
+
+        result
+    }
+
+    async fn finish(
+        &self,
+        controller: &Controller,
+        endpoint: &Endpoint,
+        length: u16,
+        completion: Completion,
+    ) -> Result<u16, ReportError> {
+        match completion.code {
+            CODE_SUCCESS | CODE_SHORT_PACKET => Ok(received(length, completion)),
+            CODE_STOPPED | CODE_STOPPED_LENGTH_INVALID | CODE_STOPPED_SHORT_PACKET => {
+                Err(ReportError::Failed)
+            }
+            code => {
+                let ring = endpoint.ring.lock().await;
+                let context_index = u32::from(endpoint.descriptor.context_index);
+                self.rewind(controller, context_index, &ring).await;
+                if code == CODE_STALL {
+                    Err(ReportError::Stalled)
+                } else {
+                    Err(ReportError::Failed)
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn stop(&self, controller: &Controller, endpoint: &Endpoint) {
+        let target =
+            slot_bits(self.slot) | u32::from(endpoint.descriptor.context_index) << ENDPOINT_SHIFT;
+        let rewound = {
+            let ring = endpoint.ring.lock().await;
+            if !endpoint.pending.active.get() {
+                return;
+            }
+
+            match controller
+                .command([0, 0, 0, trb_type(TYPE_STOP_ENDPOINT) | target])
+                .await
+            {
+                Ok(_) => set_dequeue(controller, target, &ring).await,
+                Err(failure) => Err(failure),
+            }
+        };
+        if let Err(failure) = rewound {
+            log_fmt(format_args!(
+                "slot {} endpoint not stopped: {failure:?}",
+                self.slot
+            ));
+        }
+
+        let idle = poll_fn(|cx| endpoint.pending.poll_idle(cx.waker()));
+        if executor::timeout(TRANSFER_TIMEOUT, idle).await.is_none() {
+            log_fmt(format_args!(
+                "slot {} transfer outlived its stop",
+                self.slot
+            ));
+        }
     }
 
     async fn descriptor(
-        &mut self,
-        controller: &mut Controller,
+        &self,
+        controller: &Controller,
         scratch: &DmaBuffer,
         kind: u8,
         length: u16,
@@ -318,7 +490,13 @@ impl Device {
             index: 0,
         };
         let read = self
-            .control(controller, setup, length, scratch.physical_address())
+            .control(
+                controller,
+                setup,
+                length,
+                scratch.physical_address(),
+                || true,
+            )
             .await
             .map_err(Failure::Transfer)?;
 
@@ -330,18 +508,15 @@ impl Device {
     }
 
     async fn set_packet(
-        &mut self,
-        controller: &mut Controller,
-        context: usize,
+        &self,
+        controller: &Controller,
+        context_bytes: usize,
         packet: u32,
     ) -> Result<(), Failure> {
-        let memory = |result: kernel_objects::Result<()>| {
-            result.map_err(|error| Failure::Controller(controller::Failure::Memory(error)))
-        };
         memory(write_words(&self.input, 0, &[0, ADD_CONTROL]))?;
         memory(write_words(
             &self.input,
-            2 * context + 4,
+            2 * context_bytes + 4,
             &[control_endpoint(packet)],
         ))?;
 
@@ -358,8 +533,8 @@ impl Device {
             .map_err(Failure::Controller)
     }
 
-    async fn rewind(&mut self, controller: &mut Controller) {
-        let target = slot_bits(self.slot) | CONTROL_ENDPOINT << ENDPOINT_SHIFT;
+    async fn rewind(&self, controller: &Controller, context_index: u32, ring: &Ring) {
+        let target = slot_bits(self.slot) | context_index << ENDPOINT_SHIFT;
         let command = |kind| [0, 0, 0, trb_type(kind) | target];
         // Reset Endpoint останавливает точку после ошибки, Stop Endpoint - работающую.
         let stopped = match controller.command(command(TYPE_RESET_ENDPOINT)).await {
@@ -370,12 +545,8 @@ impl Device {
                 .map(drop),
         };
 
-        let (low, high) = split(self.ring.enqueue_pointer());
         let rewound = match stopped {
-            Ok(()) => controller
-                .command([low, high, 0, trb_type(TYPE_SET_DEQUEUE) | target])
-                .await
-                .map(drop),
+            Ok(()) => set_dequeue(controller, target, ring).await,
             Err(failure) => Err(failure),
         };
         if let Err(failure) = rewound {
@@ -384,7 +555,51 @@ impl Device {
     }
 }
 
-pub(crate) async fn enumerate(controller: &mut Controller, scratch: &DmaBuffer) -> Vec<Device> {
+impl Interface {
+    fn new(declared: DeclaredInterface) -> kernel_objects::Result<Self> {
+        let endpoint = declared
+            .endpoint
+            .map(|descriptor| {
+                Ok::<_, kernel_objects::Error>(Endpoint {
+                    descriptor,
+                    ring: Mutex::new(Ring::new()?),
+                    pending: Pending::default(),
+                })
+            })
+            .transpose()?;
+
+        Ok(Self {
+            info: declared.info,
+            endpoint,
+        })
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.active.get()
+    }
+}
+
+impl Pending {
+    fn finish(&self) {
+        self.active.set(false);
+        if let Some(waker) = self.idle.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_idle(&self, waker: &Waker) -> Poll<()> {
+        if !self.active.get() {
+            return Poll::Ready(());
+        }
+
+        *self.idle.borrow_mut() = Some(waker.clone());
+        Poll::Pending
+    }
+}
+
+pub(crate) async fn enumerate(controller: &Controller, scratch: &DmaBuffer) -> Vec<Device> {
     let mut devices = Vec::new();
     for port in 1..=controller.registers().max_ports() {
         if controller.registers().port(port) & PORT_CONNECTED == 0 {
@@ -401,32 +616,29 @@ pub(crate) async fn enumerate(controller: &mut Controller, scratch: &DmaBuffer) 
 }
 
 async fn address(
-    controller: &mut Controller,
+    controller: &Controller,
     slot: u8,
     port: u8,
     speed: u32,
-    ring: &Ring,
+    dequeue: u64,
     input: &DmaBuffer,
 ) -> Result<u32, Failure> {
-    let context = controller.registers().context_bytes();
+    let context_bytes = controller.registers().context_bytes();
     let packet = match speed {
         SPEED_HIGH => HIGH_SPEED_PACKET,
         speed if speed >= SPEED_SUPER => SUPER_SPEED_PACKET,
         _ => FULL_SPEED_PACKET,
     };
-    let (low, high) = split(ring.enqueue_pointer());
+    let (low, high) = split(dequeue);
     memory(write_words(input, 0, &[0, ADD_SLOT | ADD_CONTROL]))?;
     memory(write_words(
         input,
-        context,
-        &[
-            speed << SLOT_SPEED_SHIFT | ONE_CONTEXT_ENTRY,
-            u32::from(port) << SLOT_PORT_SHIFT,
-        ],
+        context_bytes,
+        &slot_context(port, speed, CONTROL_ENDPOINT_CONTEXT),
     ))?;
     memory(write_words(
         input,
-        2 * context,
+        2 * context_bytes,
         &[0, control_endpoint(packet), low, high, AVERAGE_TRB_BYTES],
     ))?;
     let (low, high) = split(input.physical_address());
@@ -443,7 +655,19 @@ async fn address(
     Ok(packet)
 }
 
-async fn disable(controller: &mut Controller, slot: u8) {
+async fn set_dequeue(
+    controller: &Controller,
+    target: u32,
+    ring: &Ring,
+) -> Result<(), controller::Failure> {
+    let (low, high) = split(ring.enqueue_pointer());
+    controller
+        .command([low, high, 0, trb_type(TYPE_SET_DEQUEUE) | target])
+        .await
+        .map(drop)
+}
+
+async fn disable(controller: &Controller, slot: u8) {
     let disabled = controller
         .command([0, 0, 0, trb_type(TYPE_DISABLE_SLOT) | slot_bits(slot)])
         .await
@@ -451,6 +675,65 @@ async fn disable(controller: &mut Controller, slot: u8) {
     if let Err(failure) = disabled {
         log_fmt(format_args!("slot {slot} not disabled: {failure:?}"));
     }
+}
+
+fn stages(
+    ring: &mut Ring,
+    setup: Setup,
+    length: u16,
+    data: u64,
+) -> kernel_objects::Result<Vec<u64>> {
+    let input = setup.is_device_to_host();
+    let request = u32::from(setup.request_type)
+        | u32::from(setup.request) << 8
+        | u32::from(setup.value) << 16;
+    let index = u32::from(setup.index) | u32::from(length) << 16;
+    let transfer = match (length, input) {
+        (0, _) => 0,
+        (_, true) => TRANSFER_IN,
+        (_, false) => TRANSFER_OUT,
+    };
+
+    let mut stages: Vec<Trb> = Vec::with_capacity(3);
+    stages.push([
+        request,
+        index,
+        SETUP_BYTES,
+        trb_type(TYPE_SETUP) | IMMEDIATE | transfer,
+    ]);
+    if length != 0 {
+        let (low, high) = split(data);
+        let direction = if input {
+            DIRECTION_IN | INTERRUPT_ON_SHORT
+        } else {
+            0
+        };
+        stages.push([
+            low,
+            high,
+            u32::from(length),
+            trb_type(TYPE_DATA) | direction,
+        ]);
+    }
+    let status_direction = if length != 0 && input {
+        0
+    } else {
+        DIRECTION_IN
+    };
+    stages.push([
+        0,
+        0,
+        0,
+        trb_type(TYPE_STATUS) | INTERRUPT_ON_COMPLETION | status_direction,
+    ]);
+
+    ring.reserve(stages.len())?;
+    stages.into_iter().map(|trb| ring.push(trb)).collect()
+}
+
+fn received(length: u16, completion: Completion) -> u16 {
+    let residual = u16::try_from(completion.residual).unwrap_or(u16::MAX);
+    length.saturating_sub(residual)
 }
 
 fn memory<T>(result: kernel_objects::Result<T>) -> Result<T, Failure> {
@@ -478,36 +761,132 @@ const fn control_endpoint(packet: u32) -> u32 {
     ERROR_RETRIES | CONTROL_ENDPOINT_TYPE | packet << PACKET_SHIFT
 }
 
+fn slot_context(port: u8, speed: u32, entries: u8) -> [u32; 2] {
+    [
+        speed << SLOT_SPEED_SHIFT | u32::from(entries) << CONTEXT_ENTRIES_SHIFT,
+        u32::from(port) << SLOT_PORT_SHIFT,
+    ]
+}
+
+fn interrupt_context(
+    endpoint: InterruptIn,
+    speed: u32,
+    dequeue: u64,
+) -> [u32; ENDPOINT_CONTEXT_WORDS] {
+    let packet = u32::from(endpoint.packet & PACKET_SIZE_MASK);
+    let (burst, payload) = match (speed, endpoint.companion) {
+        (SPEED_SUPER.., Some(companion)) => (
+            u32::from(companion.burst),
+            u32::from(companion.bytes_per_interval),
+        ),
+        (SPEED_HIGH, _) => {
+            let transactions = u32::from(endpoint.packet >> TRANSACTIONS_SHIFT & TRANSACTIONS_MASK);
+            (transactions, packet * (transactions + 1))
+        }
+        _ => (0, packet),
+    };
+    let (low, high) = split(dequeue);
+
+    [
+        interval(speed, endpoint.interval) << INTERVAL_SHIFT
+            | (payload >> 16) << PAYLOAD_HIGH_SHIFT,
+        ERROR_RETRIES | INTERRUPT_IN_TYPE | burst << BURST_SHIFT | packet << PACKET_SHIFT,
+        low,
+        high,
+        packet | (payload & 0xffff) << PAYLOAD_LOW_SHIFT,
+    ]
+}
+
+fn interval(speed: u32, declared: u8) -> u32 {
+    if speed >= SPEED_HIGH {
+        u32::from(declared.clamp(1, LONGEST_INTERVAL) - 1)
+    } else {
+        (u32::from(declared.max(1)) * MICROFRAMES_PER_FRAME)
+            .checked_ilog2()
+            .unwrap_or(0)
+    }
+}
+
 fn slot_bits(slot: u8) -> u32 {
     u32::from(slot) << SLOT_SHIFT
 }
 
-fn interfaces(configuration: &[u8], vendor_id: u16, product_id: u16) -> Vec<InterfaceInfo> {
-    let mut found = Vec::new();
-    let mut rest = configuration;
-    while let [length, kind, ..] = rest {
-        let length = usize::from(*length);
-        if length < 2 {
-            break;
-        }
-
-        if *kind == INTERFACE
-            && let [_, _, number, 0, _, class, subclass, protocol, ..] = rest
-        {
-            found.push(InterfaceInfo {
-                number: *number,
-                class: *class,
-                subclass: *subclass,
-                protocol: *protocol,
-                vendor_id,
-                product_id,
-            });
-        }
-
-        rest = rest.get(length..).unwrap_or_default();
+fn interfaces(configuration: &[u8], vendor_id: u16, product_id: u16) -> Vec<DeclaredInterface> {
+    let mut declared: Vec<DeclaredInterface> = Vec::new();
+    let mut default_setting = false;
+    let mut follows_interrupt_in = false;
+    for descriptor in descriptors(configuration) {
+        follows_interrupt_in = match descriptor {
+            [
+                _,
+                INTERFACE,
+                number,
+                alternate,
+                _,
+                class,
+                subclass,
+                protocol,
+                ..,
+            ] => {
+                default_setting = *alternate == 0;
+                if default_setting {
+                    declared.push(DeclaredInterface {
+                        info: InterfaceInfo {
+                            number: *number,
+                            class: *class,
+                            subclass: *subclass,
+                            protocol: *protocol,
+                            vendor_id,
+                            product_id,
+                        },
+                        endpoint: None,
+                    });
+                }
+                false
+            }
+            [_, ENDPOINT, rest @ ..] if default_setting => declared
+                .last_mut()
+                .filter(|last| last.endpoint.is_none())
+                .and_then(|last| Some(last.endpoint.insert(interrupt_in(rest)?)))
+                .is_some(),
+            [_, SUPER_SPEED_COMPANION, burst, _, low, high, ..] if follows_interrupt_in => {
+                if let Some(endpoint) = declared.last_mut().and_then(|last| last.endpoint.as_mut())
+                {
+                    endpoint.companion = Some(Companion {
+                        burst: *burst,
+                        bytes_per_interval: u16::from_le_bytes([*low, *high]),
+                    });
+                }
+                false
+            }
+            _ => false,
+        };
     }
 
-    found
+    declared
+}
+
+fn descriptors(configuration: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = configuration;
+    core::iter::from_fn(move || {
+        let length = usize::from(*rest.first()?);
+        let descriptor = rest.get(..length).filter(|_| length >= 2)?;
+        rest = rest.get(length..).unwrap_or_default();
+        Some(descriptor)
+    })
+}
+
+fn interrupt_in(endpoint: &[u8]) -> Option<InterruptIn> {
+    let [address, attributes, low, high, interval, ..] = *endpoint else {
+        return None;
+    };
+    let interrupt = attributes & TRANSFER_TYPE_MASK == TRANSFER_INTERRUPT;
+    (address & ENDPOINT_IN != 0 && interrupt).then(|| InterruptIn {
+        context_index: 2 * (address & ENDPOINT_NUMBER_MASK) + 1,
+        packet: u16::from_le_bytes([low, high]),
+        interval,
+        companion: None,
+    })
 }
 
 fn word(descriptor: &[u8], offset: usize) -> Result<u16, Failure> {

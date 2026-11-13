@@ -14,6 +14,7 @@ use crate::{context::project_root, ext4_images, shell};
 const TARGETS: &[&str] = &[
     "ext4_volume_walk",
     "fdt_parse_walk",
+    "hid_report_descriptor",
     "ipc_wire_decode",
     "linux_elf_decode",
     "ramfs_ops",

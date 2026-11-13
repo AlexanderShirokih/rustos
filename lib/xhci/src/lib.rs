@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod controller;
 mod device;
+mod events;
 mod registers;
 mod ring;
 mod server;
