@@ -2,7 +2,6 @@
 //! значением [`Handler`].
 
 use alloc::{vec, vec::Vec};
-use core::arch::asm;
 
 use runtime::thread_exception_handler_set;
 use syscall::UserExceptionHandler;
@@ -50,15 +49,5 @@ impl Drop for Handler {
 }
 
 pub(crate) fn thread_pointer() -> u64 {
-    let value: u64;
-    // SAFETY: TPIDR_EL0 читается на EL0 и принадлежит текущему потоку.
-    unsafe {
-        asm!(
-            "mrs {value}, tpidr_el0",
-            value = out(reg) value,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-
-    value
+    u64::try_from(runtime::thread_pointer()).expect("thread pointer fits u64")
 }

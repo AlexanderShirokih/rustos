@@ -15,7 +15,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
-linux-elf = { workspace = true }
+linux-process = { workspace = true }
 userland-image-tool = { workspace = true }
 style-tool = { workspace = true }
 

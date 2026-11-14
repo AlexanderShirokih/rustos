@@ -46,9 +46,12 @@ pub(crate) const SQLITE_SELFTEST_BADGE: NonZeroU64 =
 pub(crate) const SLINT_SELFTEST_BADGE: NonZeroU64 =
     NonZeroU64::new(0x0400_0006).expect("badge is non-zero");
 
+pub(crate) const LINUX_PERSONALITY_BADGE: NonZeroU64 =
+    NonZeroU64::new(0x0400_0007).expect("badge is non-zero");
+
 pub(crate) const STEPS_SOURCE: &str = "child-steps";
 
-const SHARED_SOURCES: [(NonZeroU64, &str); 7] = [
+const SHARED_SOURCES: [(NonZeroU64, &str); 8] = [
     (SELFTEST_BADGE, "std-selftest"),
     (C_SELFTEST_BADGE, "c-selftest"),
     (STEPS_BADGE, STEPS_SOURCE),
@@ -56,6 +59,7 @@ const SHARED_SOURCES: [(NonZeroU64, &str); 7] = [
     (CXX_EXIT_BADGE, "cxx-exit"),
     (SQLITE_SELFTEST_BADGE, "sqlite-selftest"),
     (SLINT_SELFTEST_BADGE, "slint-selftest"),
+    (LINUX_PERSONALITY_BADGE, "linux-personality"),
 ];
 
 pub(crate) struct SharedSourceNames;

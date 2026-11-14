@@ -5,7 +5,7 @@ use elf::{
     ElfError, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR,
 };
 use io::MemoryRange;
-use linux_elf::{Access, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode};
+use linux_process::{Access, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode};
 use syscall::PageAlignedU64;
 
 const PAGE: u64 = 0x1000;

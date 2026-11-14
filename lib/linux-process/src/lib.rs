@@ -1,0 +1,27 @@
+//! ABI Linux-гостя на AArch64, по которому обработчик персональности размещает и исполняет
+//! программу.
+//!
+//! [`decode`] проверяет программу без аллокации и отдаёт [`LinuxProgram`] с размещением,
+//! протяжённостью, точкой входа, адресом таблицы программных заголовков и сегментами с байтами и
+//! правами. Модель хранит адреса файла. При размещении [`Placement::Relocatable`] обработчик
+//! выбирает базу через [`aligned_load`] и прибавляет её к ним. Программу с интерпретатором
+//! `PT_INTERP`, сегмент с записью и исполнением, исполняемый стек и сегменты на общей странице
+//! разбор отвергает.
+//!
+//! [`write_initial_stack`] собирает начальный стек с `argv`, `envp` и auxv. Номера вызовов,
+//! `errno` и сигналы синхронных исключений задают [`Call`], [`ENOSYS`] и [`Fault`].
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+mod abi;
+mod load;
+mod program;
+mod stack;
+
+pub use abi::{Call, ENOSYS, Fault, auxv};
+pub use load::{AlignedLoad, aligned_load};
+pub use program::{
+    Access, LinuxProgram, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode,
+};
+pub use stack::{StackError, StackInput, write_initial_stack};

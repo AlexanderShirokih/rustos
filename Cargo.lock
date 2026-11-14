@@ -346,7 +346,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-elf"
+name = "linux-personality-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "syscall",
+]
+
+[[package]]
+name = "linux-process"
 version = "0.1.0"
 dependencies = [
  "elf",

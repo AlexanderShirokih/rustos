@@ -367,6 +367,14 @@ package = "cxx-exit"
 path = "/cxx-exit"
 
 [[programs]]
+package = "linux-personality"
+path = "/linux-personality"
+
+[[programs]]
+package = "linux-handler"
+path = "/linux-handler"
+
+[[programs]]
 package = "slint-selftest"
 bin = "slint-selftest"
 path = "/slint-selftest"

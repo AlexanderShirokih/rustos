@@ -3,7 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(program) = linux_elf::decode(data) else {
+    let Ok(program) = linux_process::decode(data) else {
         return;
     };
 

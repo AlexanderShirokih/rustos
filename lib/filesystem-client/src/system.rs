@@ -1,6 +1,8 @@
 //! Окружение фасада поверх объектов ядра. Сессия становится транспортом её клиента, а
 //! capability региона - отображением данных сессии.
 
+use alloc::boxed::Box;
+
 use filesystem_abi::{
     FileSystemError, IO_FRAME_BYTES, IoRecord, file_system, namespace, node_slot,
 };
@@ -28,10 +30,11 @@ pub struct SessionRegion {
     writable: bool,
 }
 
-/// Пара колец, уведомлений и scratch одной файловой сессии.
+/// Пара колец, уведомлений и scratch одной файловой сессии. Буфер исходящего кадра лежит в
+/// куче, и узел с сессией перемещается по стеку без копии кадра.
 pub struct SessionIo {
     exchange: Option<Exchange>,
-    outgoing: MessageBuf,
+    outgoing: Box<MessageBuf>,
     incoming: [u8; IO_FRAME_BYTES],
 }
 
@@ -79,7 +82,7 @@ impl Environment for FileSystemEnvironment {
     fn io(&self) -> SessionIo {
         SessionIo {
             exchange: None,
-            outgoing: MessageBuf::new(),
+            outgoing: Box::new(MessageBuf::new()),
             incoming: [0; IO_FRAME_BYTES],
         }
     }

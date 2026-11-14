@@ -1,0 +1,32 @@
+[package]
+license = "GPL-3.0-only"
+name = "linux-handler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[package.metadata.userland]
+stack_size = 65536
+
+[[bin]]
+name = "linux-handler"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+io = { workspace = true }
+kernel-objects = { workspace = true }
+linux-personality-abi = { workspace = true }
+linux-process = { workspace = true }
+program-entry = { workspace = true }
+runtime = { workspace = true }
+spin = { workspace = true }
+syscall = { workspace = true }
+
+[build-dependencies]
+userland-build = { workspace = true }
+
+[lints]
+workspace = true

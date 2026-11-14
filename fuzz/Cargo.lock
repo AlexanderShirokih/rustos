@@ -146,7 +146,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-elf"
+name = "linux-process"
 version = "0.1.0"
 dependencies = [
  "elf",
@@ -167,7 +167,7 @@ dependencies = [
  "ipc",
  "ipc-test",
  "libfuzzer-sys",
- "linux-elf",
+ "linux-process",
  "syscall",
  "userland",
  "userland-image",

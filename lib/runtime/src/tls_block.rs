@@ -150,8 +150,9 @@ fn template() -> Template {
     }
 }
 
+/// Указатель локальных данных текущего потока.
 #[cfg(all(target_os = "molecular", target_arch = "aarch64"))]
-fn thread_pointer() -> usize {
+pub fn thread_pointer() -> usize {
     let value: usize;
     // SAFETY: указатель потока читается на EL0 и принадлежит текущему потоку.
     unsafe {
@@ -178,8 +179,9 @@ fn set_thread_pointer(value: usize) {
     }
 }
 
+/// Указатель локальных данных текущего потока.
 #[cfg(not(all(target_os = "molecular", target_arch = "aarch64")))]
-fn thread_pointer() -> usize {
+pub fn thread_pointer() -> usize {
     0
 }
 

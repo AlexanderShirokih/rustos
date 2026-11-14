@@ -18,7 +18,8 @@ members = [
     "lib/io",
     "lib/ipc",
     "lib/kernel-objects",
-    "lib/linux-elf",
+    "lib/linux-personality-abi",
+    "lib/linux-process",
     "lib/mmio",
     "lib/log-abi",
     "lib/pci-abi",
@@ -133,7 +134,8 @@ filesystem = { path = "lib/filesystem" }
 filesystem-abi = { path = "lib/filesystem-abi" }
 filesystem-client = { path = "lib/filesystem-client" }
 kernel-objects = { path = "lib/kernel-objects" }
-linux-elf = { path = "lib/linux-elf" }
+linux-personality-abi = { path = "lib/linux-personality-abi" }
+linux-process = { path = "lib/linux-process" }
 mmio = { path = "lib/mmio" }
 memory = { path = "kernel/memory" }
 hal-common = { path = "kernel/hal-common" }

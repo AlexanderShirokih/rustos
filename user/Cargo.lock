@@ -2937,6 +2937,60 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
+name = "linux-handler"
+version = "0.1.0"
+dependencies = [
+ "io",
+ "kernel-objects",
+ "linux-personality-abi",
+ "linux-process",
+ "program-entry",
+ "runtime",
+ "spin",
+ "syscall",
+ "userland-build",
+]
+
+[[package]]
+name = "linux-personality"
+version = "0.1.0"
+dependencies = [
+ "bootstrap-abi",
+ "component-startup",
+ "executor",
+ "filesystem-abi",
+ "filesystem-client",
+ "ipc",
+ "kernel-objects",
+ "linux-personality-abi",
+ "linux-process",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "userland",
+ "userland-build",
+ "userland-image",
+ "userland-loader",
+]
+
+[[package]]
+name = "linux-personality-abi"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "syscall",
+]
+
+[[package]]
+name = "linux-process"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "io",
+ "syscall",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5105,6 +5159,7 @@ dependencies = [
  "io",
  "ipc",
  "kernel-objects",
+ "linux-personality-abi",
  "log-abi",
  "log-relay",
  "managed-component",

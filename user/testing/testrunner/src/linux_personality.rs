@@ -1,0 +1,280 @@
+//! Прогон сервера персональности Linux с гостем `start`.
+//!
+//! Тестовый родитель запускает сервер, как любого ребёнка, с журналом, корнем пространства имён
+//! и сессией `Image`, которую обслуживает поток теста. Тест вызывает экспорт `Linux` сервера и
+//! читает строки, которые сервер пишет в журнал. Бюджет сервера вмещает одного гостя.
+//! Завершение процесса тест наблюдает по возврату бюджета, после которого следующий `spawn`
+//! перестаёт отказывать `NoSpace`.
+
+use alloc::{format, string::String, vec, vec::Vec};
+
+use bootstrap_abi::{ImageError, bootstrap, image};
+use component_startup::Attributes;
+use filesystem_abi::namespace;
+use ipc::{CallError, IntoWireValue, Listener as _, Protocol as _, wire::Cap};
+use kernel_objects::{Delivery, Mapping, MemoryRegion, Port, Resource, Session};
+use linux_personality_abi::{SpawnError, WaitError, encode_request, linux};
+use rootkeeper::relay::LogSessions as _;
+use runtime::{JoinHandle, MemoryAccess, PortTransport, Timeout, UserMemFlags, spawn_owned};
+use syscall::{Rights, kind};
+
+use crate::{
+    composition::pause,
+    filesystem::root_view,
+    fixture::{process_bytes, program},
+    log_relay::{
+        LINUX_PERSONALITY_BADGE, ScenarioLogSessions, SharedSourceNames,
+        await_component_lines_with_prefix, start_component_relay, stop_component_relay,
+    },
+    parent::{Answer, Child, Parent},
+};
+
+const SERVER: &str = "/linux-personality/exec";
+const SERVER_NAME: &str = "linux-personality";
+const GUEST: &str = "/boot/testrunner/guests/start";
+const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
+const MISSING: &str = "/boot/testrunner/guests/missing";
+
+const GUEST_ENVIRONMENT: &str = "GUEST_NAME=start";
+const UNKNOWN_CALL_NUMBER: u64 = 4095;
+const PASSED_EXIT_CODE: i32 = 42;
+const SEGV_EXIT_CODE: i32 = 139;
+
+const GUEST_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const SERVER_SLACK_BYTES: u64 = 4 * 1024 * 1024;
+
+const SERVER_REPLY_TIMEOUT: Timeout = Timeout::from_secs(10);
+const IMAGE_REQUEST_TIMEOUT: Timeout = Timeout::from_secs(10);
+const BUDGET_RETURN_TIMEOUT: Timeout = Timeout::from_secs(5);
+const BUDGET_POLL_PAUSE: Timeout = Timeout::from_millis(20);
+
+struct ImageService;
+
+struct Stand {
+    _parent: Parent,
+    importer: Option<Port>,
+    session: Option<Session<linux::Protocol>>,
+    image: Option<JoinHandle>,
+}
+
+impl image::Service<Delivery> for ImageService {
+    fn region(
+        &self,
+        _frame: &Delivery,
+    ) -> impl IntoWireValue<Delivery, Read = Result<Cap<kind::MemoryRegion>, ImageError>> {
+        bootstrap::Client::new(PortTransport::new(crate::bootstrap_handle()))
+            .acquire_userland_image()
+            .wait()
+            .map(MemoryRegion::from)
+            .map_err(|_| ImageError::NoSpace)
+    }
+}
+
+impl Stand {
+    fn start() -> Self {
+        start_component_relay(SharedSourceNames);
+        let log = ScenarioLogSessions
+            .session(LINUX_PERSONALITY_BADGE)
+            .expect("server log session");
+        let (image_port, image) = serve_image();
+        let budget = process_bytes(&program(SERVER)) + GUEST_RESOURCE_BYTES + SERVER_SLACK_BYTES;
+        let parent = Parent::start();
+        let server = parent.add(
+            Child::new(SERVER, SERVER_NAME)
+                .log(Answer::log(log))
+                .requirement(
+                    "namespace",
+                    Answer::Transfer {
+                        protocol: namespace::Protocol::ID,
+                        source: Some(root_view()),
+                    },
+                )
+                .requirement(
+                    "image",
+                    Answer::Transfer {
+                        protocol: image::Protocol::ID,
+                        source: Some(image_port),
+                    },
+                )
+                .export::<linux::Protocol>()
+                .budget(budget),
+        );
+        let importer = parent.importer(vec![("linux", Answer::export::<linux::Protocol>(server))]);
+        let session = Self::open(&importer);
+
+        Self {
+            _parent: parent,
+            importer: Some(importer),
+            session: Some(session),
+            image: Some(image),
+        }
+    }
+
+    fn open(importer: &Port) -> Session<linux::Protocol> {
+        component_startup::session::<linux::Protocol>(
+            importer.as_raw(),
+            "linux",
+            Attributes::empty(),
+            SERVER_REPLY_TIMEOUT,
+        )
+        .expect("open the Linux session")
+    }
+
+    fn client(session: &Session<linux::Protocol>) -> linux::Client<PortTransport> {
+        linux::Client::new(PortTransport::new(session.handle().as_raw()))
+            .with_wait(SERVER_REPLY_TIMEOUT)
+    }
+
+    fn spawn(&self, path: &str, arguments: &[&str]) -> Result<i32, CallError<SpawnError>> {
+        spawn_with(self.session(), path, arguments)
+    }
+
+    fn wait(&self, pid: i32) -> Result<i32, CallError<WaitError>> {
+        Self::client(self.session()).wait(pid).wait()
+    }
+
+    fn session(&self) -> &Session<linux::Protocol> {
+        self.session.as_ref().expect("the Linux session is open")
+    }
+
+    fn server_lines(prefix: &str) -> Vec<String> {
+        await_component_lines_with_prefix(SERVER_NAME, prefix, 1)
+            .into_iter()
+            .filter(|line| line.starts_with(prefix))
+            .collect()
+    }
+}
+
+impl Drop for Stand {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        drop(self.importer.take());
+        if let Some(image) = self.image.take() {
+            let _ = image.join(IMAGE_REQUEST_TIMEOUT);
+        }
+        stop_component_relay();
+    }
+}
+
+fn spawn_with(
+    session: &Session<linux::Protocol>,
+    path: &str,
+    arguments: &[&str],
+) -> Result<i32, CallError<SpawnError>> {
+    let arguments: Vec<&[u8]> = arguments
+        .iter()
+        .map(|argument| argument.as_bytes())
+        .collect();
+    let block = encode_request(path.as_bytes(), &arguments, &[GUEST_ENVIRONMENT.as_bytes()])
+        .expect("launch request encodes");
+
+    Stand::client(session).spawn(launch_region(&block)).wait()
+}
+
+fn launch_region(block: &[u8]) -> MemoryRegion {
+    let resource = Resource::self_resource().expect("self metering resource");
+    let size = u64::try_from(block.len())
+        .expect("block length fits u64")
+        .next_multiple_of(userland::USERLAND_PAGE_SIZE);
+    let region = resource
+        .create_virtual(size, MemoryAccess::RW)
+        .expect("launch region");
+    Mapping::new(&region, size, UserMemFlags::ReadWrite)
+        .expect("map launch region")
+        .copy_in(block)
+        .expect("write launch block");
+
+    region
+}
+
+fn serve_image() -> (Port, JoinHandle) {
+    let port = Port::create().expect("image port");
+    let client = port
+        .duplicate(Rights::WRITE | Rights::TRANSFER, None)
+        .expect("image session");
+    let thread = spawn_owned(move || {
+        let mut bytes = [0; ipc::wire::MESSAGE_INLINE_MAX];
+        let served = PortTransport::new(port.as_raw())
+            .recv(&mut bytes, IMAGE_REQUEST_TIMEOUT)
+            .map_err(drop)
+            .and_then(|frame| image::dispatch(&ImageService, frame).map_err(drop));
+
+        u32::from(served.is_err())
+    })
+    .expect("image thread");
+
+    (client, thread)
+}
+
+#[test_harness::test]
+fn linux_guest_sees_its_arguments_and_exits_with_its_code() {
+    let stand = Stand::start();
+    let pid = stand
+        .spawn(GUEST, &["first", "second"])
+        .expect("spawn the guest");
+
+    test_harness::check!(pid > 0);
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    test_harness::check_eq!(stand.wait(pid), Err(CallError::Remote(WaitError::NotFound)));
+    // Стартовый код musl обходится без вызовов сверх исполняемых обработчиком.
+    test_harness::check_eq!(
+        Stand::server_lines(&format!("pid {pid}: unknown call")),
+        [format!("pid {pid}: unknown call {UNKNOWN_CALL_NUMBER}")]
+    );
+}
+
+#[test_harness::test]
+fn linux_guest_reading_address_zero_exits_by_segmentation_fault() {
+    let stand = Stand::start();
+    let pid = stand.spawn(GUEST, &["fault"]).expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(SEGV_EXIT_CODE));
+    let prefix = format!("pid {pid}: signal 11 at pc ");
+    test_harness::check!(
+        Stand::server_lines(&prefix)
+            .iter()
+            .any(|line| line.ends_with(", address 0x0"))
+    );
+}
+
+#[test_harness::test]
+fn linux_spawn_refuses_a_missing_file_and_a_native_program() {
+    let stand = Stand::start();
+
+    test_harness::check_eq!(
+        stand.spawn(MISSING, &[]),
+        Err(CallError::Remote(SpawnError::NotFound))
+    );
+    test_harness::check_eq!(
+        stand.spawn(NATIVE_PROGRAM, &[]),
+        Err(CallError::Remote(SpawnError::NotExecutable))
+    );
+}
+
+#[test_harness::test]
+fn linux_process_ends_when_its_client_leaves() {
+    let stand = Stand::start();
+    let importer = stand.importer.as_ref().expect("importer is open");
+    let leaving = Stand::open(importer);
+    spawn_with(&leaving, GUEST, &["spin"]).expect("spawn the spinning guest");
+
+    test_harness::check_eq!(
+        stand.spawn(GUEST, &["spin"]),
+        Err(CallError::Remote(SpawnError::NoSpace))
+    );
+    drop(leaving);
+
+    let mut waited = Timeout::POLL;
+    let respawned = loop {
+        match stand.spawn(GUEST, &["first", "second"]) {
+            Err(CallError::Remote(SpawnError::NoSpace)) if waited < BUDGET_RETURN_TIMEOUT => {
+                pause(BUDGET_POLL_PAUSE);
+                waited = waited.saturating_add(BUDGET_POLL_PAUSE);
+            }
+            other => break other,
+        }
+    };
+    let pid = respawned.expect("the budget of the ended guest returns");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+}

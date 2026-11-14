@@ -1,6 +1,6 @@
 [package]
 license.workspace = true
-name = "linux-elf"
+name = "linux-process"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

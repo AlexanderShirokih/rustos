@@ -61,3 +61,4 @@ pub use syscall_user::{
     thread_exit, thread_exit_code, thread_interrupt, thread_self, thread_terminate, thread_yield,
 };
 pub use thread::{JoinHandle, sleep, spawn, spawn_bound, spawn_owned};
+pub use tls_block::thread_pointer;

@@ -1,7 +1,7 @@
 //! Гостевые программы Linux, которые сборка кладёт в образ userland файлами.
 //!
 //! Запись реестра называет манифест образа, путь файла в образе и C-исходники от корня
-//! проекта. Программу, которую отвергает `linux_elf::decode`, сборка не принимает.
+//! проекта. Программу, которую отвергает `linux_process::decode`, сборка не принимает.
 
 use std::{ffi::OsString, fs, path::Path, process::Command};
 
@@ -33,11 +33,18 @@ struct GuestProgram {
     sources: &'static [&'static str],
 }
 
-const PROGRAMS: &[GuestProgram] = &[GuestProgram {
-    image: "user/testing/testrunner/image.toml",
-    path: "/testrunner/guests/hello",
-    sources: &["user/testing/guests/hello.c"],
-}];
+const PROGRAMS: &[GuestProgram] = &[
+    GuestProgram {
+        image: "user/testing/testrunner/image.toml",
+        path: "/testrunner/guests/hello",
+        sources: &["user/testing/guests/hello.c"],
+    },
+    GuestProgram {
+        image: "user/testing/testrunner/image.toml",
+        path: "/testrunner/guests/start",
+        sources: &["user/testing/guests/start.c"],
+    },
+];
 
 pub(crate) fn image_files(root: &Path, manifest: &Path, arch: &str) -> Result<Vec<ExtraFile>> {
     let programs = programs_of(root, manifest);
@@ -121,7 +128,7 @@ fn object_path(output: &Path, index: usize) -> OsString {
 }
 
 fn check_program(path: &str, bytes: &[u8]) -> Result<()> {
-    linux_elf::decode(bytes)
+    linux_process::decode(bytes)
         .map(drop)
         .map_err(|error| anyhow!("guest '{path}' is not a Linux program: {error:?}"))
 }
@@ -143,7 +150,7 @@ mod tests {
     fn only_the_image_named_by_the_registry_gets_its_guests() {
         assert_eq!(
             guest_paths("user/testing/testrunner/image.toml"),
-            ["/testrunner/guests/hello"]
+            ["/testrunner/guests/hello", "/testrunner/guests/start"]
         );
         assert!(guest_paths("user/system/rootkeeper/image.toml").is_empty());
     }
