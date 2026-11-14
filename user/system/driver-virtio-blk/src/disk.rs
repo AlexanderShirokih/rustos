@@ -73,6 +73,7 @@ impl<C: Channel> Disk<C> {
     /// - `NoBuffer` - у сессии нет буфера;
     /// - `BufferTooSmall` - блоки длиннее буфера;
     /// - `OutOfRange` - `lba + count` больше числа блоков либо не помещается в `u64`;
+    /// - `ReadOnly` - запись ненулевого `count` на диск только для чтения;
     /// - `Device` - устройство ответило ошибкой, не ответило либо диск в отказе.
     pub async fn serve(
         &mut self,
@@ -82,17 +83,13 @@ impl<C: Channel> Disk<C> {
         buffer: Option<&SessionBuffer<C::Region>>,
     ) -> Result<(), BlockError> {
         let SessionBuffer { region, size } = buffer.ok_or(BlockError::NoBuffer)?;
-        let bytes = u32::try_from(u64::from(count) * u64::from(self.info.block_size))
-            .ok()
-            .filter(|bytes| bytes <= size)
-            .ok_or(BlockError::BufferTooSmall)?;
-        let end = lba.checked_add(u64::from(count));
-        if end.is_none_or(|end| end > self.info.blocks) {
-            return Err(BlockError::OutOfRange);
-        }
-
+        let bytes = self.span(lba, count, *size)?;
         if count == 0 {
             return Ok(());
+        }
+
+        if kind == RequestKind::Write && self.info.read_only {
+            return Err(BlockError::ReadOnly);
         }
 
         if self.health != Health::Working {
@@ -101,31 +98,43 @@ impl<C: Channel> Disk<C> {
 
         // Блок `lba` лежит на диске, поэтому его сектор не превышает ёмкость устройства.
         let sector = lba * u64::from(self.info.block_size / SECTOR_BYTES);
-        match self.channel.transfer(kind, sector, region, bytes).await {
+        let reply = self.channel.transfer(kind, sector, region, bytes).await;
+
+        self.settle(reply).await
+    }
+
+    async fn settle(&mut self, reply: Option<u8>) -> Result<(), BlockError> {
+        match reply {
             Some(byte) if Status::parse(byte) == Ok(Status::Ok) => Ok(()),
             Some(_) => Err(BlockError::Device),
             None => {
-                self.health = if self.channel.reset().await {
-                    Health::Failed
-                } else {
-                    Health::Unreset
-                };
+                self.stop().await;
 
                 Err(BlockError::Device)
             }
         }
     }
 
+    fn span(&self, lba: u64, count: u32, size: u32) -> Result<u32, BlockError> {
+        let bytes = u32::try_from(u64::from(count) * u64::from(self.info.block_size))
+            .ok()
+            .filter(|&bytes| bytes <= size)
+            .ok_or(BlockError::BufferTooSmall)?;
+        let end = lba.checked_add(u64::from(count));
+        if end.is_none_or(|end| end > self.info.blocks) {
+            return Err(BlockError::OutOfRange);
+        }
+
+        Ok(bytes)
+    }
+
     /// Прекращает обращения устройства к очередям перед остановкой обслуживания.
-    /// При отказе владелец сохраняет диск и его DMA-регионы занятыми.
-    pub async fn stop(&mut self) -> bool {
-        let stopped = self.channel.reset().await;
-        self.health = if stopped {
+    pub async fn stop(&mut self) {
+        self.health = if self.channel.reset().await {
             Health::Failed
         } else {
             Health::Unreset
         };
-        stopped
     }
 
     /// Освобождает регион буфера ушедшей сессии. Если устройство не удалось сбросить после

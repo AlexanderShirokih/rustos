@@ -1,18 +1,23 @@
-//! Обслуживание диска и его сессии задачами одного executor.
+//! Обслуживание дисков и их сессий задачами одного executor.
 //!
-//! Первая заявка подключает диск. Новая заявка ждёт ухода прежней сессии до
-//! [`SESSION_WAIT`]. Уход сессии отзывает её буфер, а активная DMA-операция завершает очистку.
+//! Первая заявка подключает каждый транспорт virtio-blk, который выдаёт шина. Атрибут заявки
+//! `serial` выбирает диск по серийному номеру, заявка без него получает единственный диск.
+//! Заявка ждёт ухода прежней сессии своего диска до [`SESSION_WAIT`]. Уход сессии отзывает её
+//! буфер, а активная DMA-операция завершает очистку.
 
 use alloc::{
     rc::{Rc, Weak},
     vec::Vec,
 };
-use core::{cell::RefCell, fmt};
+use core::{
+    cell::{OnceCell, RefCell},
+    fmt,
+};
 
 use block_abi::{BlockError, BlockInfo, SESSION_WAIT, block_device};
 use component_startup::{
-    AsyncStartup, MintedSession, Requirements as _, SessionError, SessionPort, StartupError,
-    component_manifest, serve_component,
+    AsyncStartup, Attributes, MintedSession, Requirements as _, SessionError, SessionPort,
+    StartupError, component_manifest, serve_component,
 };
 use driver_virtio_blk::{Disk, SessionBuffer};
 use executor::{Executor, JoinHandle, Mutex, PortChannel};
@@ -20,14 +25,19 @@ use ipc::{IntoWireValue, ServiceOwner, wire::Cap};
 use kernel_objects::{Delivery, MemoryRegion, Port, SessionTransport};
 use runtime::{Instant, Timeout, log_fmt};
 use syscall::{Handle, Rights, kind};
-use virtio::block::RequestKind;
-use virtio_driver::DmaRegion;
+use virtio::{
+    DeviceType,
+    block::{RequestKind, Serial},
+};
+use virtio_driver::{DmaRegion, open_slot};
 use virtio_mmio_abi::virtio_mmio;
 
-use crate::device::Device;
+use crate::device::{Connected, Device};
 
 const BUS_CALL_TIMEOUT: Timeout = Timeout::from_secs(2);
 const BUSY_PAUSE: Timeout = Timeout::from_millis(5);
+
+const SERIAL_ATTRIBUTE: &[u8] = b"serial";
 
 component_manifest! {
     struct VirtioBlockStartup {
@@ -46,8 +56,8 @@ enum Stopped {
 
 struct Shared {
     service: Rc<SessionPort>,
-    bound: Mutex<Option<Rc<Bound>>>,
-    session: RefCell<Option<Rc<Session>>>,
+    attaching: Mutex<()>,
+    disks: OnceCell<Vec<Rc<Bound>>>,
     executor: Weak<Executor>,
     cleanups: RefCell<Vec<JoinHandle<()>>>,
     bus: virtio_mmio::Client<PortChannel<SessionTransport>>,
@@ -56,11 +66,12 @@ struct Shared {
 struct Bound {
     disk: Mutex<Disk<Device>>,
     info: BlockInfo,
+    serial: Option<Serial>,
+    session: RefCell<Option<Rc<Session>>>,
 }
 
 struct Session {
     badge: u64,
-    bound: Rc<Bound>,
     buffer: RefCell<Option<Granted>>,
 }
 
@@ -71,6 +82,7 @@ struct Granted {
 
 #[derive(Clone)]
 struct Served {
+    bound: Rc<Bound>,
     session: Rc<Session>,
     executor: Weak<Executor>,
 }
@@ -94,9 +106,12 @@ impl fmt::Display for Stopped {
 }
 
 impl Shared {
-    async fn open(self: &Rc<Self>) -> Result<Port, SessionError> {
+    async fn open(self: &Rc<Self>, serial: Option<&[u8]>) -> Result<Port, SessionError> {
+        let disks = self.attached().await?;
+        let bound = select(disks, serial).ok_or(SessionError::Refused)?.clone();
+
         let start = Instant::now();
-        while self.session.borrow().is_some() {
+        while bound.session.borrow().is_some() {
             if Instant::now().since(start) >= SESSION_WAIT {
                 return Err(SessionError::Refused);
             }
@@ -104,56 +119,115 @@ impl Shared {
             executor::sleep(BUSY_PAUSE).await;
         }
 
-        let task = {
-            let executor = self.executor.upgrade().ok_or(SessionError::Unavailable)?;
-            let shared = self.clone();
-            executor.spawn(async move {
-                let mut bound = shared.bound.lock().await;
-                if bound.is_none() {
-                    let (device, info) = Device::connect(&shared.bus).await.map_err(|refusal| {
-                        log_fmt(format_args!("block device refused: {refusal:?}"));
-                        SessionError::Refused
-                    })?;
-                    let BlockInfo {
-                        block_size, blocks, ..
-                    } = info;
-                    log_fmt(format_args!(
-                        "block device attached: {blocks} blocks of {block_size} bytes"
-                    ));
-                    *bound = Some(Rc::new(Bound {
-                        disk: Mutex::new(Disk::new(device, info)),
-                        info,
-                    }));
-                }
-
-                bound.clone().ok_or(SessionError::Unavailable)
-            })
-        };
-
-        let bound = task.await.ok_or(SessionError::Unavailable)??;
         let MintedSession { badge, port } = self
             .service
             .create_session()
             .map_err(|_| SessionError::NoSpace)?;
-        *self.session.borrow_mut() = Some(Rc::new(Session {
+        *bound.session.borrow_mut() = Some(Rc::new(Session {
             badge: badge.get(),
-            bound,
             buffer: RefCell::new(None),
         }));
         Ok(port)
     }
 
+    async fn attached(self: &Rc<Self>) -> Result<&[Rc<Bound>], SessionError> {
+        let task = {
+            let executor = self.executor.upgrade().ok_or(SessionError::Unavailable)?;
+            let shared = self.clone();
+            executor.spawn(async move {
+                let _attaching = shared.attaching.lock().await;
+                if shared.disks.get().is_none() {
+                    let disks = shared.connect().await;
+                    if disks.is_empty() {
+                        return Err(SessionError::Refused);
+                    }
+
+                    shared.disks.get_or_init(|| disks);
+                }
+
+                Ok(())
+            })
+        };
+
+        task.await.ok_or(SessionError::Unavailable)??;
+        self.disks
+            .get()
+            .map(Vec::as_slice)
+            .ok_or(SessionError::Unavailable)
+    }
+
+    async fn connect(&self) -> Vec<Rc<Bound>> {
+        let mut slots = Vec::new();
+        while let Ok(slot) = open_slot(&self.bus, DeviceType::Block).await {
+            slots.push(slot);
+        }
+
+        let mut disks = Vec::new();
+        for slot in slots {
+            let Connected {
+                device,
+                info,
+                serial,
+            } = match Device::connect(slot).await {
+                Ok(connected) => connected,
+                Err(refusal) => {
+                    log_fmt(format_args!("block device refused: {refusal:?}"));
+                    continue;
+                }
+            };
+
+            let BlockInfo {
+                block_size, blocks, ..
+            } = info;
+            let name = serial
+                .as_ref()
+                .map(Serial::as_bytes)
+                .unwrap_or_default()
+                .escape_ascii();
+            log_fmt(format_args!(
+                "block device '{name}' attached: {blocks} blocks of {block_size} bytes"
+            ));
+            disks.push(Rc::new(Bound {
+                disk: Mutex::new(Disk::new(device, info)),
+                info,
+                serial,
+                session: RefCell::new(None),
+            }));
+        }
+
+        disks
+    }
+
+    fn served(&self, badge: u64) -> Option<Served> {
+        self.disks.get()?.iter().find_map(|bound| {
+            let session = bound
+                .session
+                .borrow()
+                .as_ref()
+                .filter(|session| session.badge == badge)
+                .cloned()?;
+
+            Some(Served {
+                bound: bound.clone(),
+                session,
+                executor: self.executor.clone(),
+            })
+        })
+    }
+
     fn gone(&self, badge: u64) {
-        let session = self
-            .session
-            .borrow_mut()
-            .take_if(|session| session.badge == badge);
-        if let Some(session) = session {
-            self.release(&session);
+        for bound in self.disks.get().map(Vec::as_slice).unwrap_or_default() {
+            let session = bound
+                .session
+                .borrow_mut()
+                .take_if(|session| session.badge == badge);
+            if let Some(session) = session {
+                self.release(bound, &session);
+            }
         }
     }
 
-    fn release(&self, session: &Session) {
+    fn release(&self, bound: &Rc<Bound>, session: &Session) {
         let buffer = session
             .buffer
             .borrow_mut()
@@ -162,7 +236,7 @@ impl Shared {
         if let Some(buffer) = buffer
             && let Some(executor) = self.executor.upgrade()
         {
-            let bound = session.bound.clone();
+            let bound = bound.clone();
             let task = executor.spawn(async move {
                 bound.disk.lock().await.release(buffer);
             });
@@ -173,8 +247,15 @@ impl Shared {
     }
 
     async fn stop(&self) {
-        if let Some(session) = self.session.borrow_mut().take() {
-            self.release(&session);
+        // Задача подключения держит замок до конца, поэтому остановка сбрасывает и диски,
+        // подключённые после её начала.
+        let _attaching = self.attaching.lock().await;
+        let disks = self.disks.get().map(Vec::as_slice).unwrap_or_default();
+        for bound in disks {
+            let session = bound.session.borrow_mut().take();
+            if let Some(session) = session {
+                self.release(bound, &session);
+            }
         }
 
         let cleanups = core::mem::take(&mut *self.cleanups.borrow_mut());
@@ -182,11 +263,8 @@ impl Shared {
             let _ = cleanup.await;
         }
 
-        if let Some(bound) = self.bound.lock().await.take() {
-            let stopped = bound.disk.lock().await.stop().await;
-            if !stopped {
-                core::mem::forget(bound);
-            }
+        for bound in disks {
+            bound.disk.lock().await.stop().await;
         }
     }
 }
@@ -198,7 +276,7 @@ impl Served {
             return Err(BlockError::AlreadyExists);
         }
 
-        if size == 0 || size > self.session.bound.info.transfer_max {
+        if size == 0 || size > self.bound.info.transfer_max {
             return Err(BlockError::NoSpace);
         }
 
@@ -221,7 +299,7 @@ impl Served {
         let task = {
             let executor = self.executor.upgrade().ok_or(BlockError::Device)?;
             let session = Rc::downgrade(&self.session);
-            let bound = self.session.bound.clone();
+            let bound = self.bound.clone();
             let buffer = self
                 .session
                 .buffer
@@ -247,7 +325,7 @@ impl Served {
 #[allow(clippy::unused_async_trait_impl)]
 impl block_device::Service<Delivery> for Served {
     fn info(&self, _frame: &Delivery) -> BlockInfo {
-        self.session.bound.info
+        self.bound.info
     }
 
     fn acquire_buffer(
@@ -267,6 +345,17 @@ impl block_device::Service<Delivery> for Served {
     }
 }
 
+fn select<'a>(disks: &'a [Rc<Bound>], serial: Option<&[u8]>) -> Option<&'a Rc<Bound>> {
+    let mut matching = disks.iter().filter(|disk| {
+        serial.is_none_or(|serial| disk.serial.as_ref().map(Serial::as_bytes) == Some(serial))
+    });
+
+    match (matching.next(), matching.next()) {
+        (Some(disk), None) => Some(disk),
+        _ => None,
+    }
+}
+
 #[program_entry::component]
 fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
     let requirements = VirtioBlockStartup::from_parent(parent);
@@ -276,8 +365,8 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
     let service = Rc::new(SessionPort::create().map_err(Stopped::Kernel)?);
     let shared = Rc::new(Shared {
         service: service.clone(),
-        bound: Mutex::new(None),
-        session: RefCell::new(None),
+        attaching: Mutex::new(()),
+        disks: OnceCell::new(),
         executor: Rc::downgrade(&executor),
         cleanups: RefCell::new(Vec::new()),
         bus: PortChannel::client(bus).with_wait(BUS_CALL_TIMEOUT),
@@ -292,20 +381,14 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
         AsyncStartup::new(PortChannel::new(parent)),
         service,
         move |frame| {
-            let session = dispatch
-                .session
-                .borrow()
-                .as_ref()
-                .filter(|session| session.badge == frame.resources.badge)
-                .cloned();
-            let session = session.ok_or(ipc::wire::IpcError::PeerClosed)?;
-            let served = Served {
-                session,
-                executor: dispatch.executor.clone(),
-            };
+            let served = dispatch
+                .served(frame.resources.badge)
+                .ok_or(ipc::wire::IpcError::PeerClosed)?;
             block_device::serve(&served, frame)
         },
-        async move |_| opener.open().await,
+        async move |attributes: Attributes<'_>| {
+            opener.open(attributes.value(SERIAL_ATTRIBUTE)).await
+        },
         move |badge| closer.gone(badge),
     );
 

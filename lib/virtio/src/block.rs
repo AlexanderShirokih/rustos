@@ -1,4 +1,5 @@
-//! Формат устройства virtio-blk: признаки, конфигурация, заголовок запроса и байт статуса.
+//! Формат устройства virtio-blk: признаки, конфигурация, заголовок запроса, байт статуса и
+//! серийный номер.
 //!
 //! Запрос - цепочка из заголовка [`HEADER_BYTES`] байт, буфера данных и байта статуса.
 //! Устройство читает заголовок и данные записи, пишет данные чтения и статус. Сектор
@@ -26,10 +27,15 @@ pub const HEADER_BYTES: usize = 16;
 /// Номер очереди запросов устройства.
 pub const REQUEST_QUEUE: u16 = 0;
 
+/// Длина ответа на запрос [`RequestKind::GetId`].
+pub const ID_BYTES: usize = 20;
+
 /// Признаки устройства.
 pub mod feature {
     /// Поле `size_max` ограничивает длину одного буфера запроса.
     pub const SIZE_MAX: u64 = 1 << 1;
+    /// Устройство не принимает запись.
+    pub const RO: u64 = 1 << 5;
     /// Поле `blk_size` задаёт размер блока устройства.
     pub const BLK_SIZE: u64 = 1 << 6;
 }
@@ -42,6 +48,8 @@ pub enum RequestKind {
     Read = 0,
     /// Запись секторов из буфера данных.
     Write = 1,
+    /// Чтение серийного номера в буфер данных длиной [`ID_BYTES`].
+    GetId = 8,
 }
 
 /// Исход запроса, записанный устройством в байт статуса.
@@ -70,6 +78,10 @@ pub struct Config {
     /// Размер блока в байтах. Значим при признаке [`feature::BLK_SIZE`].
     pub blk_size: u32,
 }
+
+/// Серийный номер устройства из ответа на запрос [`RequestKind::GetId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Serial([u8; ID_BYTES]);
 
 impl Status {
     /// Разбирает байт статуса.
@@ -105,6 +117,18 @@ impl Config {
     }
 }
 
+impl Serial {
+    /// Серийный номер из ответа `id`.
+    pub fn new(id: [u8; ID_BYTES]) -> Self {
+        Self(id)
+    }
+
+    /// Байты номера до первого нулевого, а без нулевого байта - весь ответ.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.split(|&byte| byte == 0).next().unwrap_or(&self.0)
+    }
+}
+
 /// Возвращает заголовок запроса `kind` к сектору `sector`.
 pub fn encode_header(kind: RequestKind, sector: u64) -> [u8; HEADER_BYTES] {
     let mut header = [0; HEADER_BYTES];
@@ -135,6 +159,21 @@ mod tests {
             encode_header(RequestKind::Read, 24),
             [0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn a_serial_shorter_than_the_field_ends_at_the_first_zero() {
+        let mut id = [0; ID_BYTES];
+        id[..6].copy_from_slice(b"sealed");
+
+        assert_eq!(Serial::new(id).as_bytes(), b"sealed");
+    }
+
+    #[test]
+    fn a_serial_without_zero_takes_the_whole_field() {
+        let id = [b'7'; ID_BYTES];
+
+        assert_eq!(Serial::new(id).as_bytes(), &id);
     }
 
     #[test]
