@@ -51,6 +51,11 @@ const PROGRAMS: &[GuestProgram] = &[
     },
     GuestProgram {
         image: "user/testing/testrunner/image.toml",
+        path: "/testrunner/guests/memory",
+        sources: &["user/testing/guests/memory.c"],
+    },
+    GuestProgram {
+        image: "user/testing/testrunner/image.toml",
         path: "/testrunner/guests/time",
         sources: &["user/testing/guests/time.c"],
     },
@@ -164,6 +169,7 @@ mod tests {
                 "/testrunner/guests/hello",
                 "/testrunner/guests/start",
                 "/testrunner/guests/stdio",
+                "/testrunner/guests/memory",
                 "/testrunner/guests/time"
             ]
         );

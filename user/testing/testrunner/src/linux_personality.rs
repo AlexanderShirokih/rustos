@@ -36,6 +36,7 @@ const SERVER_NAME: &str = "linux-personality";
 const GUEST: &str = "/boot/testrunner/guests/start";
 const HELLO: &str = "/boot/testrunner/guests/hello";
 const STDIO: &str = "/boot/testrunner/guests/stdio";
+const MEMORY: &str = "/boot/testrunner/guests/memory";
 const TIME: &str = "/boot/testrunner/guests/time";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
@@ -46,6 +47,7 @@ const PASSED_EXIT_CODE: i32 = 42;
 const SEGV_EXIT_CODE: i32 = 139;
 const HELLO_LINE: &str = "hello from a Linux guest";
 const STDERR_TAIL: &str = "stderr tail without a newline";
+const KEPT_LINE: &str = "accessible pages kept";
 
 const GUEST_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const SERVER_SLACK_BYTES: u64 = 4 * 1024 * 1024;
@@ -336,6 +338,39 @@ fn linux_unterminated_stderr_line_reaches_the_log_at_exit() {
         Stand::server_lines(&prefix),
         [format!("{prefix}{STDERR_TAIL}")]
     );
+}
+
+#[test_harness::test]
+fn linux_memory_calls_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in [
+        "heap",
+        "heap-regrowth",
+        "heap-limit",
+        "malloc",
+        "file",
+        "fixed",
+        "no-access",
+        "protect-two",
+        "write-unmapped",
+    ] {
+        let pid = stand.spawn_when_free(MEMORY, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+}
+
+#[test_harness::test]
+fn linux_access_to_a_page_without_rights_exits_by_segmentation_fault() {
+    let stand = Stand::start();
+    for mode in ["guard", "unmap-middle"] {
+        let pid = stand.spawn_when_free(MEMORY, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(SEGV_EXIT_CODE)));
+        let prefix = format!("pid {pid} stdout: ");
+        test_harness::check_eq!(
+            (mode, Stand::server_lines(&prefix)),
+            (mode, vec![format!("{prefix}{KEPT_LINE}")])
+        );
+    }
 }
 
 #[test_harness::test]

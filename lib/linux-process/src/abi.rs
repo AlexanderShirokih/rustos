@@ -32,6 +32,10 @@ const AARCH64_CLOCK_GETTIME: u64 = 113;
 const AARCH64_CLOCK_GETRES: u64 = 114;
 const AARCH64_CLOCK_NANOSLEEP: u64 = 115;
 const AARCH64_GETTIMEOFDAY: u64 = 169;
+const AARCH64_BRK: u64 = 214;
+const AARCH64_MUNMAP: u64 = 215;
+const AARCH64_MMAP: u64 = 222;
+const AARCH64_MPROTECT: u64 = 226;
 const AARCH64_GETRANDOM: u64 = 278;
 
 /// Теги вектора auxv.
@@ -75,6 +79,10 @@ pub enum Call {
     ClockNanosleep,
     Gettimeofday,
     Getrandom,
+    Brk,
+    Munmap,
+    Mmap,
+    Mprotect,
 }
 
 /// Элемент `iovec` с адресом и длиной буфера гостя.
@@ -113,6 +121,10 @@ impl Call {
             AARCH64_CLOCK_GETRES => Some(Self::ClockGetres),
             AARCH64_CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
             AARCH64_GETTIMEOFDAY => Some(Self::Gettimeofday),
+            AARCH64_BRK => Some(Self::Brk),
+            AARCH64_MUNMAP => Some(Self::Munmap),
+            AARCH64_MMAP => Some(Self::Mmap),
+            AARCH64_MPROTECT => Some(Self::Mprotect),
             AARCH64_GETRANDOM => Some(Self::Getrandom),
             _ => None,
         }
@@ -203,6 +215,10 @@ mod tests {
         assert_eq!(Call::from_number(114), Some(Call::ClockGetres));
         assert_eq!(Call::from_number(115), Some(Call::ClockNanosleep));
         assert_eq!(Call::from_number(169), Some(Call::Gettimeofday));
+        assert_eq!(Call::from_number(214), Some(Call::Brk));
+        assert_eq!(Call::from_number(215), Some(Call::Munmap));
+        assert_eq!(Call::from_number(222), Some(Call::Mmap));
+        assert_eq!(Call::from_number(226), Some(Call::Mprotect));
         assert_eq!(Call::from_number(278), Some(Call::Getrandom));
         assert_eq!(Call::from_number(172), None);
     }

@@ -1,6 +1,7 @@
 //! Вызовы Linux по областям. Вызов возвращает результат либо номер `errno` отказа.
 
 mod io;
+mod memory;
 mod process;
 mod time;
 
@@ -9,7 +10,7 @@ use ::linux_process::Call;
 use crate::guest::{Arguments, Guest};
 
 pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result<u64, u64> {
-    let [first, second, third, ..] = arguments;
+    let [first, second, third, fourth, ..] = arguments;
 
     match call {
         Call::Exit | Call::ExitGroup => process::exit(first),
@@ -20,6 +21,10 @@ pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result
         Call::Writev => io::writev(guest, first, second, third),
         Call::Ioctl => io::ioctl(first),
         Call::Close => io::close(first),
+        Call::Brk => Ok(memory::brk(first)),
+        Call::Mmap => memory::mmap(first, second, third, fourth),
+        Call::Munmap => memory::munmap(first, second),
+        Call::Mprotect => memory::mprotect(first, second, third),
         Call::ClockGettime => time::clock_gettime(guest, first, second),
         Call::ClockGetres => time::clock_getres(first, second),
         Call::Gettimeofday => time::gettimeofday(guest, first, second),

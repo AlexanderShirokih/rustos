@@ -17,12 +17,16 @@ extern crate alloc;
 
 mod abi;
 mod load;
+mod mapping;
+mod mmap;
 mod program;
 mod stack;
 mod time;
 
 pub use abi::{Call, EFAULT, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno};
 pub use load::{AlignedLoad, aligned_load};
+pub use mapping::{Mapping, MappingError, MappingTable};
+pub use mmap::{EACCES, ENODEV, MapFlags, ProtectionError};
 pub use program::{
     Access, LinuxProgram, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode,
 };

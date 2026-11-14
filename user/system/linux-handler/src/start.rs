@@ -1,11 +1,11 @@
 //! Размещение гостя по блоку запуска, его стеки и первый вход в программу.
 #![allow(unsafe_code)]
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU64;
 
 use ::linux_process::{
-    Access, LinuxProgram, LoadSegment, Placement, StackInput, aligned_load, auxv,
+    Access, LinuxProgram, LoadSegment, Mapping, Placement, StackInput, aligned_load, auxv,
     write_initial_stack,
 };
 use io::MemoryRange;
@@ -15,12 +15,16 @@ use runtime::{
     MemoryAccess, PortTransport, UserMemFlags, memory_allocate_at, memory_create_virtual,
     memory_free, memory_map_at, memory_remap, memory_reserve, random,
 };
-use syscall::{PAGE_SIZE, PageAlignedU64, UserExceptionFrame, UserExceptionHandler};
+use syscall::{PageAlignedU64, UserExceptionFrame, UserExceptionHandler};
 
-use crate::{arch, descriptors, guest};
+use crate::{
+    arch, descriptors, guest,
+    layout::{self, Areas, Backing, PAGE_BYTES, Pages},
+};
 
-const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 const GUEST_STACK_BYTES: u64 = 1024 * 1024;
+const BRK_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+const MMAP_RESERVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const HANDLER_STACK_BYTES: u64 = 64 * 1024;
 const CLOCK_TICKS_PER_SECOND: u64 = 100;
 
@@ -47,11 +51,23 @@ fn launch(server: &Port) -> Result<UserExceptionFrame, Failed> {
     let block = LaunchBlock::decode(mapping.as_bytes()).ok_or(Failed)?;
     let program = ::linux_process::decode(block.program()).map_err(|_| Failed)?;
 
-    let base = place(&resource, &program)?;
-    let sp = guest_stack(&resource, &block, &program, base)?;
+    let (base, mut placed) = place(&resource, &program)?;
+    let (sp, stack) = guest_stack(&resource, &block, &program, base)?;
+    placed.push(Mapping {
+        pages: stack,
+        access: Access::ReadWrite,
+        backing: Backing::Allocated,
+    });
+    let areas = Areas {
+        program: shifted(program.span(), base)?,
+        stack,
+        heap: reserve(BRK_RESERVE_BYTES)?,
+        mappings: reserve(MMAP_RESERVE_BYTES)?,
+    };
     descriptors::open_standard().map_err(|_| Failed)?;
     guest::install(server.as_raw(), block.pid());
     register(&resource)?;
+    layout::install(resource, areas, placed).map_err(|_| Failed)?;
 
     let mut frame = UserExceptionFrame::zeroed();
     frame.pc = base.checked_add(program.entry()).ok_or(Failed)?;
@@ -60,23 +76,23 @@ fn launch(server: &Port) -> Result<UserExceptionFrame, Failed> {
     Ok(frame)
 }
 
-fn place(resource: &Resource, program: &LinuxProgram<'_>) -> Result<u64, Failed> {
+fn place(
+    resource: &Resource,
+    program: &LinuxProgram<'_>,
+) -> Result<(u64, Vec<Mapping<Backing>>), Failed> {
     let Placement::Relocatable { align } = program.placement() else {
         return Err(Failed);
     };
     let base = reserve_at_aligned_base(program.span(), align)?;
-    let mut regions = Vec::new();
+    let mut placed = Vec::new();
     for segment in program.segments() {
-        regions.extend(map_segment(resource, &segment, base)?);
+        placed.extend(map_segment(resource, &segment, base)?);
     }
-    // Закрытие региона снимает его отображение, поэтому регионы остаются открытыми до конца
-    // процесса.
-    core::mem::forget(regions);
 
-    Ok(base)
+    Ok((base, placed))
 }
 
-fn reserve_at_aligned_base(span: MemoryRange<PageAlignedU64>, align: u64) -> Result<u64, Failed> {
+fn reserve_at_aligned_base(span: Pages, align: u64) -> Result<u64, Failed> {
     let size = span.size().get();
     let reserved_bytes = size
         .checked_add(align.checked_sub(PAGE_BYTES).ok_or(Failed)?)
@@ -100,8 +116,8 @@ fn map_segment(
     resource: &Resource,
     segment: &LoadSegment<'_>,
     base: u64,
-) -> Result<Option<MemoryRegion>, Failed> {
-    let (Some(pages), Some(flags)) = (segment.pages, final_flags(segment.access)) else {
+) -> Result<Option<Mapping<Backing>>, Failed> {
+    let (Some(pages), Some(flags)) = (segment.pages, layout::user_flags(segment.access)) else {
         return Ok(None);
     };
     let pages = shifted(pages, base)?;
@@ -130,7 +146,13 @@ fn map_segment(
         return Err(Failed);
     }
 
-    Ok(Some(region))
+    Ok(Some(Mapping {
+        pages,
+        access: segment.access,
+        backing: Backing::Region {
+            _handle: Arc::new(region),
+        },
+    }))
 }
 
 fn guest_stack(
@@ -138,7 +160,7 @@ fn guest_stack(
     block: &LaunchBlock<'_>,
     program: &LinuxProgram<'_>,
     base: u64,
-) -> Result<u64, Failed> {
+) -> Result<(u64, Pages), Failed> {
     let stack = guarded_stack_bottom(resource, GUEST_STACK_BYTES)?;
     // `argv[0]` - путь программы, за ним аргументы блока.
     let arguments: Vec<&[u8]> = core::iter::once(block.path())
@@ -183,7 +205,9 @@ fn guest_stack(
         path: block.path(),
     };
 
-    write_initial_stack(memory, stack, &input).map_err(|_| Failed)
+    let sp = write_initial_stack(memory, stack, &input).map_err(|_| Failed)?;
+
+    Ok((sp, pages(stack, GUEST_STACK_BYTES)?))
 }
 
 fn register(resource: &Resource) -> Result<(), Failed> {
@@ -218,7 +242,7 @@ fn guarded_stack_bottom(resource: &Resource, bytes: u64) -> Result<u64, Failed> 
     Ok(bottom)
 }
 
-fn reserve(bytes: u64) -> Result<MemoryRange<PageAlignedU64>, Failed> {
+fn reserve(bytes: u64) -> Result<Pages, Failed> {
     let start = memory_reserve(pages(0, bytes)?);
     let start = u64::try_from(start).map_err(|_| Failed)?;
 
@@ -231,30 +255,18 @@ fn release(start: u64, bytes: u64) {
     }
 }
 
-fn pages(start: u64, bytes: u64) -> Result<MemoryRange<PageAlignedU64>, Failed> {
+fn pages(start: u64, bytes: u64) -> Result<Pages, Failed> {
     let start = PageAlignedU64::new(start).ok_or(Failed)?;
     let size = NonZeroU64::new(bytes).ok_or(Failed)?;
 
     MemoryRange::new(start, size).ok_or(Failed)
 }
 
-fn shifted(
-    pages: MemoryRange<PageAlignedU64>,
-    base: u64,
-) -> Result<MemoryRange<PageAlignedU64>, Failed> {
+fn shifted(pages: Pages, base: u64) -> Result<Pages, Failed> {
     self::pages(
         pages.start().get().checked_add(base).ok_or(Failed)?,
         pages.size().get(),
     )
-}
-
-fn final_flags(access: Access) -> Option<UserMemFlags> {
-    match access {
-        Access::None => None,
-        Access::Read => Some(UserMemFlags::ReadOnly),
-        Access::ReadWrite => Some(UserMemFlags::ReadWrite),
-        Access::ReadExecute => Some(UserMemFlags::ReadExecute),
-    }
 }
 
 fn region_mask(flags: UserMemFlags) -> MemoryAccess {

@@ -15,6 +15,7 @@ mod aarch64;
 mod calls;
 mod descriptors;
 mod guest;
+mod layout;
 mod memory;
 mod start;
 
