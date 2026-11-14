@@ -9,8 +9,8 @@
 //! разбор отвергает.
 //!
 //! [`write_initial_stack`] собирает начальный стек с `argv`, `envp` и auxv. Номера вызовов,
-//! `errno` и сигналы синхронных исключений задают [`Call`], [`errno`] и [`Fault`], раскладку
-//! `iovec` - [`IoVector`].
+//! `errno` и сигналы синхронных исключений задают [`Call`], [`errno`] и [`Fault`]. Структуры
+//! аргументов вызовов крейт переводит из байтов памяти гостя и обратно.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
@@ -19,6 +19,7 @@ mod abi;
 mod load;
 mod program;
 mod stack;
+mod time;
 
 pub use abi::{Call, EFAULT, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno};
 pub use load::{AlignedLoad, aligned_load};
@@ -26,3 +27,7 @@ pub use program::{
     Access, LinuxProgram, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode,
 };
 pub use stack::{StackError, StackInput, write_initial_stack};
+pub use time::{
+    Clock, GETRANDOM_BYTES_MAX, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME, Timespec,
+    Timeval,
+};

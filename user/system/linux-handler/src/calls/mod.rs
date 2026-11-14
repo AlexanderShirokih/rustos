@@ -2,6 +2,7 @@
 
 mod io;
 mod process;
+mod time;
 
 use ::linux_process::Call;
 
@@ -19,5 +20,11 @@ pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result
         Call::Writev => io::writev(guest, first, second, third),
         Call::Ioctl => io::ioctl(first),
         Call::Close => io::close(first),
+        Call::ClockGettime => time::clock_gettime(guest, first, second),
+        Call::ClockGetres => time::clock_getres(first, second),
+        Call::Gettimeofday => time::gettimeofday(guest, first, second),
+        Call::Nanosleep => time::nanosleep(first),
+        Call::ClockNanosleep => time::clock_nanosleep(guest, first, second, third),
+        Call::Getrandom => time::getrandom(first, second, third),
     }
 }

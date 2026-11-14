@@ -1,5 +1,4 @@
-//! Таблица pid, запуск процессов, журнал вывода гостей и обслуживание контрактов `Linux` и
-//! `LinuxProcess`.
+//! Таблица pid, запуск процессов и обслуживание контрактов `Linux` и `LinuxProcess`.
 
 use alloc::{
     boxed::Box,
@@ -11,17 +10,20 @@ use alloc::{
 use core::cell::RefCell;
 
 use ::linux_process::Placement;
-use component_startup::{MintedSession, SessionError, SessionPort};
+use component_startup::{Import, MintedSession, SessionError, SessionPort};
+use executor::PortChannel;
 use filesystem_abi::{AccessMode, FileSystemError, OpenFlags, Path};
 use filesystem_client::{Failure, FileSystem, FileSystemEnvironment, OpenNode};
 use ipc::{IntoWireValue, wire::Cap};
 use kernel_objects::{
     Delivery, IssuedHandle, Mapping, MemoryRegion, Port, Process, ReadOnlyMapping, Resource,
+    SessionTransport,
 };
 use linux_personality_abi::{
     LaunchBlock, OutputStream, SpawnError, StartError, WaitError, linux, linux_process,
 };
 use log_abi::{LOG_MESSAGE_MAX, LineAssembler, Utf8Assembler};
+use rtc_abi::rtc;
 use runtime::{MemoryAccess, UserMemFlags, log_fmt};
 use syscall::{MAX_PROCESS_NAME_LEN, ProcessName, SIGNALED, WaitItem, kind};
 use userland::{DecodedProgram, USERLAND_PAGE_SIZE, decode_program};
@@ -29,6 +31,8 @@ use userland_image::{COMPONENT_PROGRAM_NAME, entry_name};
 use userland_loader::{ImagePages, load_program};
 
 type Files = FileSystem<FileSystemEnvironment>;
+
+type Clock = rtc::Client<PortChannel<SessionTransport>>;
 
 const HANDLER_DIRECTORY: &str = "/linux-handler";
 
@@ -54,6 +58,8 @@ pub(crate) struct Server {
     processes: Rc<SessionPort>,
     resource: Resource,
     table: RefCell<BTreeMap<u64, Entry>>,
+    rtc: Import<rtc::Protocol>,
+    clock: RefCell<Option<Rc<Clock>>>,
 }
 
 struct Entry {
@@ -130,6 +136,7 @@ impl Server {
         clients: Rc<SessionPort>,
         processes: Rc<SessionPort>,
         resource: Resource,
+        rtc: Import<rtc::Protocol>,
     ) -> Self {
         Self {
             handler,
@@ -138,6 +145,8 @@ impl Server {
             processes,
             resource,
             table: RefCell::new(BTreeMap::new()),
+            rtc,
+            clock: RefCell::new(None),
         }
     }
 
@@ -231,6 +240,16 @@ impl Server {
         Ok(ProgramFile { bytes })
     }
 
+    async fn clock(&self) -> Option<Rc<Clock>> {
+        if let Some(clock) = self.clock.borrow().clone() {
+            return Some(clock);
+        }
+
+        let clock = Rc::new(PortChannel::client(self.rtc.open_async().await.ok()?));
+        // Пока этот запрос ждал сессию, её мог открыть и записать другой.
+        Some(self.clock.borrow_mut().get_or_insert(clock).clone())
+    }
+
     fn process_of(&self, client: u64, pid: u64) -> Option<Rc<Process>> {
         self.table
             .borrow()
@@ -306,6 +325,10 @@ impl linux_process::Service<Delivery> for Server {
                 .output(stream)
                 .push(bytes, |line| log_output(frame.badge, stream, line));
         }
+    }
+
+    async fn realtime(&self, _frame: &Delivery) -> Option<u64> {
+        self.clock().await?.now().await.ok()
     }
 }
 

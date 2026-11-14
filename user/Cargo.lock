@@ -2991,6 +2991,7 @@ dependencies = [
  "linux-process",
  "log-abi",
  "program-entry",
+ "rtc-abi",
  "runtime",
  "syscall",
  "userland",

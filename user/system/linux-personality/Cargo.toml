@@ -27,6 +27,7 @@ linux-personality-abi = { workspace = true }
 linux-process = { workspace = true }
 log-abi = { workspace = true }
 program-entry = { workspace = true }
+rtc-abi = { workspace = true }
 runtime = { workspace = true }
 syscall = { workspace = true }
 userland = { workspace = true }

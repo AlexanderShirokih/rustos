@@ -84,5 +84,8 @@ ipc::protocol! {
         /// Байты, которые гость записал в поток `stream`, не длиннее
         /// [`crate::OUTPUT_FRAME_MAX`].
         cast fn output(stream: crate::OutputStream, bytes: &[u8]);
+
+        /// Секунды эпохи Unix по часам машины. `None` - службы часов нет.
+        call async fn realtime() -> Option<u64>;
     }
 }

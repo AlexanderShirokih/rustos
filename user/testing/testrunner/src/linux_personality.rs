@@ -4,7 +4,8 @@
 //! и сессией `Image`, которую обслуживает поток теста. Тест вызывает экспорт `Linux` сервера и
 //! читает строки, которые сервер пишет в журнал. Бюджет сервера вмещает одного гостя.
 //! Завершение процесса тест наблюдает по возврату бюджета, после которого следующий `spawn`
-//! перестаёт отказывать `NoSpace`.
+//! перестаёт отказывать `NoSpace`. На требование `rtc` сервера стенд отвечает, только когда тест
+//! запускает часы стенда.
 
 use alloc::{format, string::String, vec, vec::Vec};
 
@@ -27,6 +28,7 @@ use crate::{
         await_component_lines_with_prefix, start_component_relay, stop_component_relay,
     },
     parent::{Answer, Child, Parent},
+    selftest_clock::{RTC_REQUIREMENT, SelftestClock},
 };
 
 const SERVER: &str = "/linux-personality/exec";
@@ -34,6 +36,7 @@ const SERVER_NAME: &str = "linux-personality";
 const GUEST: &str = "/boot/testrunner/guests/start";
 const HELLO: &str = "/boot/testrunner/guests/hello";
 const STDIO: &str = "/boot/testrunner/guests/stdio";
+const TIME: &str = "/boot/testrunner/guests/time";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
 
@@ -76,6 +79,10 @@ impl image::Service<Delivery> for ImageService {
 
 impl Stand {
     fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    fn start_with(rtc: Option<Answer>) -> Self {
         start_component_relay(SharedSourceNames);
         let log = ScenarioLogSessions
             .session(LINUX_PERSONALITY_BADGE)
@@ -83,8 +90,12 @@ impl Stand {
         let (image_port, image) = serve_image();
         let budget = process_bytes(&program(SERVER)) + GUEST_RESOURCE_BYTES + SERVER_SLACK_BYTES;
         let parent = Parent::start();
+        let mut server = Child::new(SERVER, SERVER_NAME);
+        if let Some(rtc) = rtc {
+            server = server.requirement(RTC_REQUIREMENT, rtc);
+        }
         let server = parent.add(
-            Child::new(SERVER, SERVER_NAME)
+            server
                 .log(Answer::log(log))
                 .requirement(
                     "namespace",
@@ -325,4 +336,31 @@ fn linux_unterminated_stderr_line_reaches_the_log_at_exit() {
         Stand::server_lines(&prefix),
         [format!("{prefix}{STDERR_TAIL}")]
     );
+}
+
+#[test_harness::test]
+fn linux_clocks_sleep_and_random_bytes_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in [
+        "monotonic",
+        "unknown",
+        "epoch",
+        "sleep",
+        "invalid",
+        "random",
+    ] {
+        let pid = stand.spawn_when_free(TIME, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+}
+
+#[test_harness::test]
+fn linux_realtime_follows_the_machine_clock() {
+    let clock = SelftestClock::start(SERVER_REPLY_TIMEOUT);
+    let stand = Stand::start_with(Some(clock.answer()));
+    let pid = stand.spawn(TIME, &["realtime"]).expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    drop(stand);
+    clock.finish();
 }

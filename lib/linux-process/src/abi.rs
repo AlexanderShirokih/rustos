@@ -27,6 +27,12 @@ const AARCH64_WRITEV: u64 = 66;
 const AARCH64_EXIT: u64 = 93;
 const AARCH64_EXIT_GROUP: u64 = 94;
 const AARCH64_SET_TID_ADDRESS: u64 = 96;
+const AARCH64_NANOSLEEP: u64 = 101;
+const AARCH64_CLOCK_GETTIME: u64 = 113;
+const AARCH64_CLOCK_GETRES: u64 = 114;
+const AARCH64_CLOCK_NANOSLEEP: u64 = 115;
+const AARCH64_GETTIMEOFDAY: u64 = 169;
+const AARCH64_GETRANDOM: u64 = 278;
 
 /// Теги вектора auxv.
 pub mod auxv {
@@ -63,6 +69,12 @@ pub enum Call {
     Exit,
     ExitGroup,
     SetTidAddress,
+    Nanosleep,
+    ClockGettime,
+    ClockGetres,
+    ClockNanosleep,
+    Gettimeofday,
+    Getrandom,
 }
 
 /// Элемент `iovec` с адресом и длиной буфера гостя.
@@ -96,6 +108,12 @@ impl Call {
             AARCH64_EXIT => Some(Self::Exit),
             AARCH64_EXIT_GROUP => Some(Self::ExitGroup),
             AARCH64_SET_TID_ADDRESS => Some(Self::SetTidAddress),
+            AARCH64_NANOSLEEP => Some(Self::Nanosleep),
+            AARCH64_CLOCK_GETTIME => Some(Self::ClockGettime),
+            AARCH64_CLOCK_GETRES => Some(Self::ClockGetres),
+            AARCH64_CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
+            AARCH64_GETTIMEOFDAY => Some(Self::Gettimeofday),
+            AARCH64_GETRANDOM => Some(Self::Getrandom),
             _ => None,
         }
     }
@@ -180,6 +198,12 @@ mod tests {
         assert_eq!(Call::from_number(64), Some(Call::Write));
         assert_eq!(Call::from_number(65), Some(Call::Readv));
         assert_eq!(Call::from_number(66), Some(Call::Writev));
+        assert_eq!(Call::from_number(101), Some(Call::Nanosleep));
+        assert_eq!(Call::from_number(113), Some(Call::ClockGettime));
+        assert_eq!(Call::from_number(114), Some(Call::ClockGetres));
+        assert_eq!(Call::from_number(115), Some(Call::ClockNanosleep));
+        assert_eq!(Call::from_number(169), Some(Call::Gettimeofday));
+        assert_eq!(Call::from_number(278), Some(Call::Getrandom));
         assert_eq!(Call::from_number(172), None);
     }
 

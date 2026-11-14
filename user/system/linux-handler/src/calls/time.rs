@@ -1,0 +1,127 @@
+//! Часы, сон и случайные байты.
+//!
+//! Часы реального времени идут от снимка `runtime`, который ставит первое их чтение по ответу
+//! сервера. Без службы часов снимок берёт целые секунды монотонных часов. Сон не прерывается, и
+//! остаток сна не записывается.
+
+use core::time::Duration;
+
+use ::linux_process::{
+    Clock, GETRANDOM_BYTES_MAX, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME, Timespec,
+    Timeval, errno,
+};
+use posix::Errno;
+use runtime::Instant;
+
+use crate::{guest::Guest, memory};
+
+const GRND_KNOWN: u64 = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
+
+const TIMEZONE_BYTES: usize = 2 * size_of::<core::ffi::c_int>();
+
+pub(super) fn clock_gettime(guest: &Guest, id: u64, address: u64) -> Result<u64, u64> {
+    let clock = clock(id)?;
+    memory::write_bytes(
+        address,
+        &Timespec::from_duration(now(guest, clock)).encode(),
+    )?;
+
+    Ok(0)
+}
+
+pub(super) fn clock_getres(id: u64, address: u64) -> Result<u64, u64> {
+    clock(id)?;
+    if address != 0 {
+        memory::write_bytes(
+            address,
+            &Timespec::from_duration(Instant::resolution()).encode(),
+        )?;
+    }
+
+    Ok(0)
+}
+
+pub(super) fn gettimeofday(guest: &Guest, time: u64, timezone: u64) -> Result<u64, u64> {
+    if time != 0 {
+        memory::write_bytes(time, &Timeval::from_duration(realtime(guest)).encode())?;
+    }
+    if timezone != 0 {
+        memory::write_bytes(timezone, &[0; TIMEZONE_BYTES])?;
+    }
+
+    Ok(0)
+}
+
+pub(super) fn nanosleep(request: u64) -> Result<u64, u64> {
+    runtime::sleep(sleep_term(request)?);
+
+    Ok(0)
+}
+
+pub(super) fn clock_nanosleep(
+    guest: &Guest,
+    id: u64,
+    flags: u64,
+    request: u64,
+) -> Result<u64, u64> {
+    let clock = clock(id)?;
+    let term = sleep_term(request)?;
+    let duration = if flags & TIMER_ABSTIME == 0 {
+        term
+    } else {
+        term.saturating_sub(now(guest, clock))
+    };
+    runtime::sleep(duration);
+
+    Ok(0)
+}
+
+pub(super) fn getrandom(address: u64, length: u64, flags: u64) -> Result<u64, u64> {
+    if flags & !GRND_KNOWN != 0 {
+        return Err(errno(Errno::InvalidArgument));
+    }
+    let length = length.min(GETRANDOM_BYTES_MAX);
+    runtime::random::fill_bytes(memory::writable(address, length)?);
+
+    Ok(length)
+}
+
+fn clock(id: u64) -> Result<Clock, u64> {
+    Clock::from_id(id).ok_or(errno(Errno::InvalidArgument))
+}
+
+fn sleep_term(request: u64) -> Result<Duration, u64> {
+    Timespec::decode(&memory::read_array(request)?)
+        .to_duration()
+        .ok_or(errno(Errno::InvalidArgument))
+}
+
+fn now(guest: &Guest, clock: Clock) -> Duration {
+    match clock {
+        Clock::Monotonic => monotonic(),
+        Clock::Realtime => realtime(guest),
+    }
+}
+
+fn monotonic() -> Duration {
+    Duration::from_nanos(Instant::now().as_nanos())
+}
+
+fn realtime(guest: &Guest) -> Duration {
+    if let Some(time) = runtime::realtime() {
+        return time;
+    }
+
+    // Снимок привязан к моменту установки, и без службы часов секунды монотонных часов
+    // сохраняют отсчёт от загрузки системы, а не от первого чтения.
+    let seconds = guest
+        .server()
+        .realtime()
+        .wait()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| monotonic().as_secs());
+    runtime::install_realtime(seconds);
+
+    runtime::realtime().unwrap_or_else(monotonic)
+}

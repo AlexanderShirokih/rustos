@@ -2,8 +2,7 @@
 //!
 //! Сервер читает файл программы, собирает регион с блоком запуска и программой и создаёт
 //! процесс с обработчиком `linux-handler`, который получает регион сессией `LinuxProcess` под
-//! значком, равным pid. Вывод гостя, вызовы без реализации и сбои гостя, о которых сообщает
-//! обработчик, сервер пишет в журнал.
+//! значком, равным pid.
 #![no_std]
 #![no_main]
 
@@ -24,6 +23,7 @@ use filesystem_abi::namespace;
 use filesystem_client::FileSystem;
 use kernel_objects::{MemoryRegion, ReadOnlyMapping, Resource};
 use linux_personality_abi::{linux, linux_process};
+use rtc_abi::rtc;
 use syscall::{Handle, kind};
 
 use crate::server::{Handler, Server};
@@ -33,6 +33,7 @@ component_manifest! {
         requirements: {
             namespace: session(namespace::Protocol),
             image: session(image::Protocol),
+            rtc: session(rtc::Protocol),
         },
         exports: [linux::Protocol],
     }
@@ -101,6 +102,7 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
             clients.clone(),
             processes.clone(),
             Resource::self_resource()?,
+            requirements.rtc,
         ));
 
         let dispatch = server.clone();

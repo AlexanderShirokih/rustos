@@ -31,6 +31,22 @@ pub(crate) fn writable(address: u64, length: u64) -> Result<&'static mut [u8], u
     Ok(unsafe { core::slice::from_raw_parts_mut(start as *mut u8, length) })
 }
 
+pub(crate) fn read_array<const N: usize>(address: u64) -> Result<[u8; N], u64> {
+    let length = u64::try_from(N).map_err(|_| EFAULT)?;
+
+    readable(address, length)?
+        .first_chunk()
+        .copied()
+        .ok_or(EFAULT)
+}
+
+pub(crate) fn write_bytes(address: u64, bytes: &[u8]) -> Result<(), u64> {
+    let length = u64::try_from(bytes.len()).map_err(|_| EFAULT)?;
+    writable(address, length)?.copy_from_slice(bytes);
+
+    Ok(())
+}
+
 fn checked(address: u64, length: u64) -> Result<Option<(usize, usize)>, u64> {
     if length == 0 {
         return Ok(None);
