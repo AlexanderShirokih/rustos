@@ -44,6 +44,11 @@ const PROGRAMS: &[GuestProgram] = &[
         path: "/testrunner/guests/start",
         sources: &["user/testing/guests/start.c"],
     },
+    GuestProgram {
+        image: "user/testing/testrunner/image.toml",
+        path: "/testrunner/guests/stdio",
+        sources: &["user/testing/guests/stdio.c"],
+    },
 ];
 
 pub(crate) fn image_files(root: &Path, manifest: &Path, arch: &str) -> Result<Vec<ExtraFile>> {
@@ -150,7 +155,11 @@ mod tests {
     fn only_the_image_named_by_the_registry_gets_its_guests() {
         assert_eq!(
             guest_paths("user/testing/testrunner/image.toml"),
-            ["/testrunner/guests/hello", "/testrunner/guests/start"]
+            [
+                "/testrunner/guests/hello",
+                "/testrunner/guests/start",
+                "/testrunner/guests/stdio"
+            ]
         );
         assert!(guest_paths("user/system/rootkeeper/image.toml").is_empty());
     }

@@ -2,8 +2,8 @@
 //!
 //! Сервер читает файл программы, собирает регион с блоком запуска и программой и создаёт
 //! процесс с обработчиком `linux-handler`, который получает регион сессией `LinuxProcess` под
-//! значком, равным pid. Сообщения обработчика о вызовах без реализации и о сбоях гостя сервер
-//! пишет в журнал.
+//! значком, равным pid. Вывод гостя, вызовы без реализации и сбои гостя, о которых сообщает
+//! обработчик, сервер пишет в журнал.
 #![no_std]
 #![no_main]
 
@@ -116,11 +116,12 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
         );
 
         let dispatch = server.clone();
+        let gone = server.clone();
         let processes = serve_calls(
             &executor,
             processes,
             move |frame| linux_process::serve(&dispatch, frame),
-            |_| {},
+            move |badge| gone.process_gone(badge),
         );
 
         let mut clients = core::pin::pin!(clients);

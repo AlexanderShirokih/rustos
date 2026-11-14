@@ -33,6 +33,25 @@ ipc::wire_enum! {
     }
 }
 
+ipc::wire_enum! {
+    /// Стандартный поток, в который пишет гость.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OutputStream {
+        /// Поток вывода, дескриптор 1.
+        Stdout = 1,
+        /// Поток ошибок, дескриптор 2.
+        Stderr = 2,
+    }
+}
+
+/// Предел байтов одного кадра [`linux_process::Client::output`].
+pub const OUTPUT_FRAME_MAX: usize = 1024;
+
+const _: () = assert!(
+    OUTPUT_FRAME_MAX + ipc::wire::FIELD_OVERHEAD + size_of::<u64>() <= ipc::wire::FIELD_DATA_MAX,
+    "an output frame with its stream exceeds the message budget"
+);
+
 ipc::protocol! {
     /// Запуск Linux-программ и ожидание их кода выхода.
     pub mod linux {
@@ -61,5 +80,9 @@ ipc::protocol! {
         /// Синхронное исключение гостя по адресу инструкции `pc` с адресом обращения
         /// `address` завершает процесс сигналом `signal`.
         cast fn fault(signal: u8, pc: u64, address: u64);
+
+        /// Байты, которые гость записал в поток `stream`, не длиннее
+        /// [`crate::OUTPUT_FRAME_MAX`].
+        cast fn output(stream: crate::OutputStream, bytes: &[u8]);
     }
 }

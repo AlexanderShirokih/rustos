@@ -17,7 +17,7 @@ use runtime::{
 };
 use syscall::{PAGE_SIZE, PageAlignedU64, UserExceptionFrame, UserExceptionHandler};
 
-use crate::{arch, guest};
+use crate::{arch, descriptors, guest};
 
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 const GUEST_STACK_BYTES: u64 = 1024 * 1024;
@@ -49,6 +49,7 @@ fn launch(server: &Port) -> Result<UserExceptionFrame, Failed> {
 
     let base = place(&resource, &program)?;
     let sp = guest_stack(&resource, &block, &program, base)?;
+    descriptors::open_standard().map_err(|_| Failed)?;
     guest::install(server.as_raw(), block.pid());
     register(&resource)?;
 

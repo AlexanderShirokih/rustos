@@ -304,6 +304,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filesystem-client"
+version = "0.1.0"
+dependencies = [
+ "filesystem-abi",
+ "ipc",
+ "kernel-objects",
+ "syscall",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -411,6 +421,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a037eddb7d28de1d0fc42411f501b53b75838d313908078d6698d064f3029b24"
 
 [[package]]
+name = "kernel-objects"
+version = "0.1.0"
+dependencies = [
+ "io",
+ "ipc",
+ "log-abi",
+ "syscall",
+ "syscall-user",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -422,6 +443,7 @@ version = "0.1.0"
 dependencies = [
  "elf",
  "io",
+ "posix",
  "syscall",
 ]
 
@@ -501,6 +523,14 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+
+[[package]]
+name = "posix"
+version = "0.1.0"
+dependencies = [
+ "filesystem-abi",
+ "filesystem-client",
+]
 
 [[package]]
 name = "proc-macro2"
@@ -812,6 +842,15 @@ name = "syscall"
 version = "0.1.0"
 dependencies = [
  "io",
+]
+
+[[package]]
+name = "syscall-user"
+version = "0.1.0"
+dependencies = [
+ "io",
+ "ipc",
+ "syscall",
 ]
 
 [[package]]

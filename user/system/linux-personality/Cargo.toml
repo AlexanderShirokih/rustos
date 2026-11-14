@@ -25,6 +25,7 @@ ipc = { workspace = true }
 kernel-objects = { workspace = true }
 linux-personality-abi = { workspace = true }
 linux-process = { workspace = true }
+log-abi = { workspace = true }
 program-entry = { workspace = true }
 runtime = { workspace = true }
 syscall = { workspace = true }

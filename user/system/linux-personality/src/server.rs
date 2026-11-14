@@ -1,6 +1,8 @@
-//! Таблица pid, запуск процессов и обслуживание контрактов `Linux` и `LinuxProcess`.
+//! Таблица pid, запуск процессов, журнал вывода гостей и обслуживание контрактов `Linux` и
+//! `LinuxProcess`.
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
     rc::Rc,
@@ -16,7 +18,10 @@ use ipc::{IntoWireValue, wire::Cap};
 use kernel_objects::{
     Delivery, IssuedHandle, Mapping, MemoryRegion, Port, Process, ReadOnlyMapping, Resource,
 };
-use linux_personality_abi::{LaunchBlock, SpawnError, StartError, WaitError, linux, linux_process};
+use linux_personality_abi::{
+    LaunchBlock, OutputStream, SpawnError, StartError, WaitError, linux, linux_process,
+};
+use log_abi::{LOG_MESSAGE_MAX, LineAssembler, Utf8Assembler};
 use runtime::{MemoryAccess, UserMemFlags, log_fmt};
 use syscall::{MAX_PROCESS_NAME_LEN, ProcessName, SIGNALED, WaitItem, kind};
 use userland::{DecodedProgram, USERLAND_PAGE_SIZE, decode_program};
@@ -33,6 +38,10 @@ const LAUNCH_REQUEST_MAX_BYTES: usize = 256 * 1024;
 
 const UNKNOWN_CALLS_LOGGED_MAX: usize = 512;
 
+const LONGEST_OUTPUT_PREFIX: usize = "pid 18446744073709551615 stderr: ".len();
+
+const OUTPUT_LINE_MAX: usize = LOG_MESSAGE_MAX - LONGEST_OUTPUT_PREFIX;
+
 pub(crate) struct Handler {
     program: DecodedProgram<'static>,
     pages: ImagePages<'static>,
@@ -44,7 +53,7 @@ pub(crate) struct Server {
     clients: Rc<SessionPort>,
     processes: Rc<SessionPort>,
     resource: Resource,
-    table: RefCell<BTreeMap<i32, Entry>>,
+    table: RefCell<BTreeMap<u64, Entry>>,
 }
 
 struct Entry {
@@ -53,6 +62,13 @@ struct Entry {
     _launch_owner: MemoryRegion,
     launch: Option<MemoryRegion>,
     unknown_calls: BTreeSet<u64>,
+    stdout: Box<Output>,
+    stderr: Box<Output>,
+}
+
+struct Output {
+    text: Utf8Assembler,
+    lines: LineAssembler<OUTPUT_LINE_MAX>,
 }
 
 struct ProgramFile {
@@ -68,6 +84,42 @@ impl Handler {
             program: decode_program(entry.data()).ok()?,
             pages: ImagePages::new(mapping),
         })
+    }
+}
+
+impl Entry {
+    fn output(&mut self, stream: OutputStream) -> &mut Output {
+        match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        }
+    }
+
+    fn finish_output(&mut self, pid: u64) {
+        self.stdout
+            .finish(|line| log_output(pid, OutputStream::Stdout, line));
+        self.stderr
+            .finish(|line| log_output(pid, OutputStream::Stderr, line));
+    }
+}
+
+impl Output {
+    const fn new() -> Self {
+        Self {
+            text: Utf8Assembler::new(),
+            lines: LineAssembler::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str)) {
+        let Self { text, lines } = self;
+        text.push(bytes, |chunk| lines.push(chunk, &mut emit));
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(&str)) {
+        let Self { text, lines } = self;
+        text.finish(|chunk| lines.push(chunk, &mut emit));
+        lines.flush(emit);
     }
 }
 
@@ -94,9 +146,21 @@ impl Server {
     }
 
     pub(crate) fn client_gone(&self, badge: u64) {
-        self.table
-            .borrow_mut()
-            .retain(|_, entry| entry.client != badge);
+        self.table.borrow_mut().retain(|pid, entry| {
+            let kept = entry.client != badge;
+            if !kept {
+                entry.finish_output(*pid);
+            }
+
+            kept
+        });
+    }
+
+    pub(crate) fn process_gone(&self, badge: u64) {
+        // Сессия обработчика закрывается после его последнего кадра `output`.
+        if let Some(entry) = self.table.borrow_mut().get_mut(&badge) {
+            entry.finish_output(badge);
+        }
     }
 
     fn spawn_from(&self, client: u64, launch: MemoryRegion) -> Result<i32, SpawnError> {
@@ -118,13 +182,15 @@ impl Server {
         let process = self.start_handler(path, port)?;
 
         self.table.borrow_mut().insert(
-            pid,
+            badge.get(),
             Entry {
                 client,
                 process: Rc::new(process),
                 _launch_owner: launch_owner,
                 launch: Some(launch),
                 unknown_calls: BTreeSet::new(),
+                stdout: Box::new(Output::new()),
+                stderr: Box::new(Output::new()),
             },
         );
 
@@ -165,7 +231,7 @@ impl Server {
         Ok(ProgramFile { bytes })
     }
 
-    fn process_of(&self, client: u64, pid: i32) -> Option<Rc<Process>> {
+    fn process_of(&self, client: u64, pid: u64) -> Option<Rc<Process>> {
         self.table
             .borrow()
             .get(&pid)
@@ -184,6 +250,7 @@ impl linux::Service<Delivery> for Server {
     }
 
     async fn wait(&self, frame: &Delivery, pid: i32) -> Result<i32, WaitError> {
+        let pid = u64::try_from(pid).map_err(|_| WaitError::NotFound)?;
         let process = self
             .process_of(frame.badge, pid)
             .ok_or(WaitError::NotFound)?;
@@ -191,10 +258,12 @@ impl linux::Service<Delivery> for Server {
             .await
             .map_err(|_| WaitError::NotFound)?;
         let code = process.exit_code().map_err(|_| WaitError::NotFound)?;
-        self.table
+        let mut entry = self
+            .table
             .borrow_mut()
             .remove(&pid)
             .ok_or(WaitError::NotFound)?;
+        entry.finish_output(pid);
 
         Ok(code.cast_signed())
     }
@@ -205,25 +274,20 @@ impl linux_process::Service<Delivery> for Server {
         &self,
         frame: &Delivery,
     ) -> impl IntoWireValue<Delivery, Read = Result<Cap<kind::MemoryRegion>, StartError>> {
-        let pid = i32::try_from(frame.badge).ok();
-        let launch = pid.and_then(|pid| {
-            self.table
-                .borrow_mut()
-                .get_mut(&pid)
-                .and_then(|entry| entry.launch.take())
-        });
-
-        launch.ok_or(StartError::Taken)
+        self.table
+            .borrow_mut()
+            .get_mut(&frame.badge)
+            .and_then(|entry| entry.launch.take())
+            .ok_or(StartError::Taken)
     }
 
     fn unknown_call(&self, frame: &Delivery, number: u64) {
-        let first = i32::try_from(frame.badge).is_ok_and(|pid| {
-            self.table
-                .borrow_mut()
-                .get_mut(&pid)
-                .filter(|entry| entry.unknown_calls.len() < UNKNOWN_CALLS_LOGGED_MAX)
-                .is_some_and(|entry| entry.unknown_calls.insert(number))
-        });
+        let first = self
+            .table
+            .borrow_mut()
+            .get_mut(&frame.badge)
+            .filter(|entry| entry.unknown_calls.len() < UNKNOWN_CALLS_LOGGED_MAX)
+            .is_some_and(|entry| entry.unknown_calls.insert(number));
         if first {
             log_fmt(format_args!("pid {}: unknown call {number}", frame.badge));
         }
@@ -235,6 +299,22 @@ impl linux_process::Service<Delivery> for Server {
             frame.badge
         ));
     }
+
+    fn output(&self, frame: &Delivery, stream: OutputStream, bytes: &[u8]) {
+        if let Some(entry) = self.table.borrow_mut().get_mut(&frame.badge) {
+            entry
+                .output(stream)
+                .push(bytes, |line| log_output(frame.badge, stream, line));
+        }
+    }
+}
+
+fn log_output(pid: u64, stream: OutputStream, line: &str) {
+    let name = match stream {
+        OutputStream::Stdout => "stdout",
+        OutputStream::Stderr => "stderr",
+    };
+    log_fmt(format_args!("pid {pid} {name}: {line}"));
 }
 
 fn read_all(node: &mut OpenNode<FileSystemEnvironment>) -> Result<Vec<u8>, SpawnError> {

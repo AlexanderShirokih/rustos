@@ -20,6 +20,7 @@ io = { workspace = true }
 kernel-objects = { workspace = true }
 linux-personality-abi = { workspace = true }
 linux-process = { workspace = true }
+posix = { workspace = true }
 program-entry = { workspace = true }
 runtime = { workspace = true }
 spin = { workspace = true }

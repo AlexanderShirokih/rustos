@@ -1,22 +1,18 @@
 //! Исполнение вызовов Linux и синхронных исключений из кадров гостя.
 
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
 use ::linux_process::{Call, ENOSYS, Fault};
 use linux_personality_abi::linux_process;
 use runtime::{FAILED_EXIT_CODE, PortTransport, process_exit};
 use spin::Once;
 use syscall::{Handle, UserExceptionFrame, kind};
 
-use crate::arch;
+use crate::{arch, calls};
 
-const EXIT_STATUS_MASK: u64 = 0xff;
+pub(crate) type Arguments = [u64; 6];
 
 static GUEST: Once<Guest> = Once::new();
 
-static CLEAR_TID_ADDRESS: AtomicU64 = AtomicU64::new(0);
-
-struct Guest {
+pub(crate) struct Guest {
     server: Handle<kind::Port>,
     pid: i32,
 }
@@ -25,6 +21,16 @@ struct Guest {
 pub(crate) enum Exception {
     Call,
     Fault(Fault),
+}
+
+impl Guest {
+    pub(crate) const fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub(crate) fn server(&self) -> linux_process::Client<PortTransport> {
+        linux_process::Client::new(PortTransport::new(self.server))
+    }
 }
 
 pub(crate) fn install(server: Handle<kind::Port>, pid: i32) {
@@ -36,35 +42,29 @@ pub(crate) fn handle(frame: &mut UserExceptionFrame, exception: Exception) {
     let Some(guest) = GUEST.get() else {
         process_exit(FAILED_EXIT_CODE.cast_unsigned().into())
     };
-    let server = linux_process::Client::new(PortTransport::new(guest.server));
 
     match exception {
-        Exception::Call => call(frame, guest, &server),
+        Exception::Call => call(frame, guest),
         Exception::Fault(fault) => {
-            let _ = server.fault(fault.signal(), frame.pc, frame.far).wait();
+            let _ = guest
+                .server()
+                .fault(fault.signal(), frame.pc, frame.far)
+                .wait();
             process_exit(u64::from(fault.exit_code()))
         }
     }
 }
 
-fn call(
-    frame: &mut UserExceptionFrame,
-    guest: &Guest,
-    server: &linux_process::Client<PortTransport>,
-) {
+fn call(frame: &mut UserExceptionFrame, guest: &Guest) {
     let number = arch::call_number(frame);
-    let argument = arch::call_argument(frame);
+    let arguments = arch::call_arguments(frame);
 
-    let result = match Call::from_number(number) {
-        Some(Call::Exit | Call::ExitGroup) => process_exit(argument & EXIT_STATUS_MASK),
-        Some(Call::SetTidAddress) => {
-            CLEAR_TID_ADDRESS.store(argument, Relaxed);
-            u64::from(guest.pid.cast_unsigned())
-        }
-        None => {
-            let _ = server.unknown_call(number).wait();
-            ENOSYS.wrapping_neg()
-        }
+    let result = if let Some(call) = Call::from_number(number) {
+        calls::execute(call, arguments, guest)
+    } else {
+        let _ = guest.server().unknown_call(number).wait();
+        Err(ENOSYS)
     };
-    arch::set_call_result(frame, result);
+
+    arch::set_call_result(frame, result.unwrap_or_else(u64::wrapping_neg));
 }

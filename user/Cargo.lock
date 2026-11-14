@@ -2968,6 +2968,7 @@ dependencies = [
  "kernel-objects",
  "linux-personality-abi",
  "linux-process",
+ "posix",
  "program-entry",
  "runtime",
  "spin",
@@ -2988,6 +2989,7 @@ dependencies = [
  "kernel-objects",
  "linux-personality-abi",
  "linux-process",
+ "log-abi",
  "program-entry",
  "runtime",
  "syscall",
@@ -3011,6 +3013,7 @@ version = "0.1.0"
 dependencies = [
  "elf",
  "io",
+ "posix",
  "syscall",
 ]
 

@@ -1,5 +1,16 @@
+use posix::Errno;
+
 /// Номер `errno` вызова без реализации.
 pub const ENOSYS: u64 = 38;
+
+/// Номер `errno` указателя вне памяти процесса.
+pub const EFAULT: u64 = 14;
+
+/// Номер `errno` операции терминала над объектом, который терминалом не является.
+pub const ENOTTY: u64 = 25;
+
+/// Предел элементов `iovec` одного вызова.
+pub const IO_VECTORS_MAX: usize = 1024;
 
 const SIGILL: u8 = 4;
 const SIGTRAP: u8 = 5;
@@ -7,6 +18,12 @@ const SIGSEGV: u8 = 11;
 
 const SIGNAL_EXIT_BASE: u8 = 128;
 
+const AARCH64_IOCTL: u64 = 29;
+const AARCH64_CLOSE: u64 = 57;
+const AARCH64_READ: u64 = 63;
+const AARCH64_WRITE: u64 = 64;
+const AARCH64_READV: u64 = 65;
+const AARCH64_WRITEV: u64 = 66;
 const AARCH64_EXIT: u64 = 93;
 const AARCH64_EXIT_GROUP: u64 = 94;
 const AARCH64_SET_TID_ADDRESS: u64 = 96;
@@ -37,9 +54,22 @@ pub mod auxv {
 /// Вызов Linux, который исполняет обработчик.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
+    Ioctl,
+    Close,
+    Read,
+    Write,
+    Readv,
+    Writev,
     Exit,
     ExitGroup,
     SetTidAddress,
+}
+
+/// Элемент `iovec` с адресом и длиной буфера гостя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoVector {
+    pub base: u64,
+    pub length: u64,
 }
 
 /// Синхронное исключение гостя, кроме вызова.
@@ -57,11 +87,37 @@ impl Call {
     /// Вызов по номеру из таблицы AArch64. `None` означает вызов без реализации.
     pub const fn from_number(number: u64) -> Option<Self> {
         match number {
+            AARCH64_IOCTL => Some(Self::Ioctl),
+            AARCH64_CLOSE => Some(Self::Close),
+            AARCH64_READ => Some(Self::Read),
+            AARCH64_WRITE => Some(Self::Write),
+            AARCH64_READV => Some(Self::Readv),
+            AARCH64_WRITEV => Some(Self::Writev),
             AARCH64_EXIT => Some(Self::Exit),
             AARCH64_EXIT_GROUP => Some(Self::ExitGroup),
             AARCH64_SET_TID_ADDRESS => Some(Self::SetTidAddress),
             _ => None,
         }
+    }
+}
+
+impl IoVector {
+    /// Размер элемента в памяти гостя.
+    pub const BYTES: usize = 16;
+
+    /// Элементы массива `iovec` из байтов гостя. Неполный хвост массива отбрасывается.
+    pub fn decode_all(bytes: &[u8]) -> impl Iterator<Item = Self> + '_ {
+        let (elements, _) = bytes.as_chunks::<{ Self::BYTES }>();
+
+        elements.iter().filter_map(|element| {
+            let (base, rest) = element.split_first_chunk()?;
+            let (length, _) = rest.split_first_chunk()?;
+
+            Some(Self {
+                base: u64::from_le_bytes(*base),
+                length: u64::from_le_bytes(*length),
+            })
+        })
     }
 }
 
@@ -81,6 +137,34 @@ impl Fault {
     }
 }
 
+/// Номер `errno` Linux для вида ошибки POSIX.
+pub const fn errno(error: Errno) -> u64 {
+    match error {
+        Errno::NotPermitted => 1,
+        Errno::NotFound => 2,
+        Errno::Io => 5,
+        Errno::BadDescriptor => 9,
+        Errno::Again => 11,
+        Errno::OutOfMemory => 12,
+        Errno::Busy => 16,
+        Errno::Exists => 17,
+        Errno::CrossDevice => 18,
+        Errno::NotADirectory => 20,
+        Errno::IsADirectory => 21,
+        Errno::InvalidArgument => 22,
+        Errno::TooManyFiles => 24,
+        Errno::NoSpace => 28,
+        Errno::IllegalSeek => 29,
+        Errno::ReadOnly => 30,
+        Errno::Deadlock => 35,
+        Errno::NoSystem => ENOSYS,
+        Errno::NotEmpty => 39,
+        Errno::NotSupported => 95,
+        Errno::NotConnected => 107,
+        Errno::TimedOut => 110,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,7 +174,45 @@ mod tests {
         assert_eq!(Call::from_number(93), Some(Call::Exit));
         assert_eq!(Call::from_number(94), Some(Call::ExitGroup));
         assert_eq!(Call::from_number(96), Some(Call::SetTidAddress));
+        assert_eq!(Call::from_number(29), Some(Call::Ioctl));
+        assert_eq!(Call::from_number(57), Some(Call::Close));
+        assert_eq!(Call::from_number(63), Some(Call::Read));
+        assert_eq!(Call::from_number(64), Some(Call::Write));
+        assert_eq!(Call::from_number(65), Some(Call::Readv));
+        assert_eq!(Call::from_number(66), Some(Call::Writev));
         assert_eq!(Call::from_number(172), None);
+    }
+
+    #[test]
+    fn errors_of_standard_streams_carry_linux_numbers() {
+        assert_eq!(errno(Errno::BadDescriptor), 9);
+        assert_eq!(errno(Errno::InvalidArgument), 22);
+        assert_eq!(errno(Errno::NoSystem), 38);
+    }
+
+    #[test]
+    fn io_vectors_are_read_as_address_then_length() {
+        let mut bytes = [0; 2 * IoVector::BYTES];
+        bytes[..8].copy_from_slice(&0x1000_u64.to_le_bytes());
+        bytes[8..16].copy_from_slice(&5_u64.to_le_bytes());
+        bytes[16..24].copy_from_slice(&0x2000_u64.to_le_bytes());
+        bytes[24..].copy_from_slice(&7_u64.to_le_bytes());
+
+        let vectors: Vec<IoVector> = IoVector::decode_all(&bytes).collect();
+
+        assert_eq!(
+            vectors,
+            [
+                IoVector {
+                    base: 0x1000,
+                    length: 5
+                },
+                IoVector {
+                    base: 0x2000,
+                    length: 7
+                },
+            ]
+        );
     }
 
     #[test]

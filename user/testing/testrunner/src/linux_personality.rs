@@ -1,4 +1,4 @@
-//! Прогон сервера персональности Linux с гостем `start`.
+//! Прогон сервера персональности Linux с тестовыми гостями.
 //!
 //! Тестовый родитель запускает сервер, как любого ребёнка, с журналом, корнем пространства имён
 //! и сессией `Image`, которую обслуживает поток теста. Тест вызывает экспорт `Linux` сервера и
@@ -32,6 +32,8 @@ use crate::{
 const SERVER: &str = "/linux-personality/exec";
 const SERVER_NAME: &str = "linux-personality";
 const GUEST: &str = "/boot/testrunner/guests/start";
+const HELLO: &str = "/boot/testrunner/guests/hello";
+const STDIO: &str = "/boot/testrunner/guests/stdio";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
 
@@ -39,6 +41,8 @@ const GUEST_ENVIRONMENT: &str = "GUEST_NAME=start";
 const UNKNOWN_CALL_NUMBER: u64 = 4095;
 const PASSED_EXIT_CODE: i32 = 42;
 const SEGV_EXIT_CODE: i32 = 139;
+const HELLO_LINE: &str = "hello from a Linux guest";
+const STDERR_TAIL: &str = "stderr tail without a newline";
 
 const GUEST_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const SERVER_SLACK_BYTES: u64 = 4 * 1024 * 1024;
@@ -127,6 +131,21 @@ impl Stand {
 
     fn spawn(&self, path: &str, arguments: &[&str]) -> Result<i32, CallError<SpawnError>> {
         spawn_with(self.session(), path, arguments)
+    }
+
+    fn spawn_when_free(&self, path: &str, arguments: &[&str]) -> i32 {
+        let mut waited = Timeout::POLL;
+        let spawned = loop {
+            match self.spawn(path, arguments) {
+                Err(CallError::Remote(SpawnError::NoSpace)) if waited < BUDGET_RETURN_TIMEOUT => {
+                    pause(BUDGET_POLL_PAUSE);
+                    waited = waited.saturating_add(BUDGET_POLL_PAUSE);
+                }
+                other => break other,
+            }
+        };
+
+        spawned.expect("the budget of the ended guest returns")
     }
 
     fn wait(&self, pid: i32) -> Result<i32, CallError<WaitError>> {
@@ -263,18 +282,47 @@ fn linux_process_ends_when_its_client_leaves() {
         Err(CallError::Remote(SpawnError::NoSpace))
     );
     drop(leaving);
-
-    let mut waited = Timeout::POLL;
-    let respawned = loop {
-        match stand.spawn(GUEST, &["first", "second"]) {
-            Err(CallError::Remote(SpawnError::NoSpace)) if waited < BUDGET_RETURN_TIMEOUT => {
-                pause(BUDGET_POLL_PAUSE);
-                waited = waited.saturating_add(BUDGET_POLL_PAUSE);
-            }
-            other => break other,
-        }
-    };
-    let pid = respawned.expect("the budget of the ended guest returns");
+    let pid = stand.spawn_when_free(GUEST, &["first", "second"]);
 
     test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+}
+
+#[test_harness::test]
+fn linux_hello_prints_its_line_with_its_pid() {
+    let stand = Stand::start();
+    let first = stand.spawn_when_free(HELLO, &[]);
+    test_harness::check_eq!(stand.wait(first), Ok(0));
+    let second = stand.spawn_when_free(HELLO, &[]);
+    test_harness::check_eq!(stand.wait(second), Ok(0));
+
+    test_harness::check!(first != second);
+    for pid in [first, second] {
+        let prefix = format!("pid {pid} stdout: ");
+        test_harness::check_eq!(
+            Stand::server_lines(&prefix),
+            [format!("{prefix}{HELLO_LINE}")]
+        );
+    }
+}
+
+#[test_harness::test]
+fn linux_standard_streams_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in ["closed", "input", "null", "terminal"] {
+        let pid = stand.spawn_when_free(STDIO, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+}
+
+#[test_harness::test]
+fn linux_unterminated_stderr_line_reaches_the_log_at_exit() {
+    let stand = Stand::start();
+    let pid = stand.spawn(STDIO, &["tail"]).expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(0));
+    let prefix = format!("pid {pid} stderr: ");
+    test_harness::check_eq!(
+        Stand::server_lines(&prefix),
+        [format!("{prefix}{STDERR_TAIL}")]
+    );
 }

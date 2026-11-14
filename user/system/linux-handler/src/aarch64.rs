@@ -7,7 +7,7 @@ use linux_process::Fault;
 use runtime::{FAILED_EXIT_CODE, process_exit, thread_exception_return};
 use syscall::{UserExceptionFrame, UserExceptionKind};
 
-use crate::guest::{self, Exception};
+use crate::guest::{self, Arguments, Exception};
 
 const CALL_NUMBER_REGISTER: usize = 8;
 const CALL_ARGUMENT_REGISTER: usize = 0;
@@ -49,8 +49,10 @@ pub(crate) const fn call_number(frame: &UserExceptionFrame) -> u64 {
     frame.regs[CALL_NUMBER_REGISTER]
 }
 
-pub(crate) const fn call_argument(frame: &UserExceptionFrame) -> u64 {
-    frame.regs[CALL_ARGUMENT_REGISTER]
+pub(crate) const fn call_arguments(frame: &UserExceptionFrame) -> Arguments {
+    let [x0, x1, x2, x3, x4, x5, ..] = frame.regs;
+
+    [x0, x1, x2, x3, x4, x5]
 }
 
 pub(crate) const fn set_call_result(frame: &mut UserExceptionFrame, value: u64) {

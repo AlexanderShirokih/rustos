@@ -9,7 +9,8 @@
 //! разбор отвергает.
 //!
 //! [`write_initial_stack`] собирает начальный стек с `argv`, `envp` и auxv. Номера вызовов,
-//! `errno` и сигналы синхронных исключений задают [`Call`], [`ENOSYS`] и [`Fault`].
+//! `errno` и сигналы синхронных исключений задают [`Call`], [`errno`] и [`Fault`], раскладку
+//! `iovec` - [`IoVector`].
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
@@ -19,7 +20,7 @@ mod load;
 mod program;
 mod stack;
 
-pub use abi::{Call, ENOSYS, Fault, auxv};
+pub use abi::{Call, EFAULT, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno};
 pub use load::{AlignedLoad, aligned_load};
 pub use program::{
     Access, LinuxProgram, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode,
