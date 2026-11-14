@@ -20,6 +20,7 @@ members = [
     "system/driver-pm8941-pwrkey",
     "system/driver-pm8941-rtc",
     "system/driver-simplefb",
+    "system/driver-usb-hid",
     "system/driver-virtio-blk",
     "system/driver-virtio-gpu",
     "system/driver-virtio-input",
@@ -105,6 +106,7 @@ elf = { path = "../lib/elf" }
 entropy-source-abi = { path = "../lib/entropy-source-abi" }
 fdt = { path = "../lib/fdt" }
 fdt-test = { path = "../lib/fdt-test" }
+hid = { path = "../lib/hid" }
 ext4 = { path = "../lib/ext4" }
 filesystem = { path = "../lib/filesystem" }
 filesystem-abi = { path = "../lib/filesystem-abi" }

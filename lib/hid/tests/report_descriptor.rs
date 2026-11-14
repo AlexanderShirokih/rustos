@@ -299,6 +299,26 @@ fn array_index_counts_from_logical_minimum() {
 }
 
 #[test]
+fn unsigned_logical_maximum_after_non_negative_minimum() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x05, 0x07, // Usage Page (Keyboard)
+        0x19, 0x00, // Usage Minimum (0)
+        0x29, 0xFF, // Usage Maximum (0xFF)
+        0x15, 0x00, // Logical Minimum (0)
+        0x25, 0xFF, // Logical Maximum (0xFF)
+        0x75, 0x08, // Report Size (8)
+        0x95, 0x06, // Report Count (6)
+        0x81, 0x00, // Input (Data, Array, Absolute)
+    ];
+    let descriptor = ReportDescriptor::parse(&bytes).unwrap();
+    let field = &descriptor.fields()[0];
+
+    assert_eq!(field.logical, 0..=255);
+    assert_eq!(field.usage_of(0x28), Some(Usage::ENTER));
+}
+
+#[test]
 fn element_of_32_bits() {
     #[rustfmt::skip]
     let bytes = [
@@ -453,9 +473,11 @@ fn structure_violations_are_malformed() {
     let cases: [&[u8]; 6] = [
         &[0xC0],       // End Collection без Collection
         &[0xA1, 0x01], // незакрытая Collection (Application)
-        &[0x19, 0x05, 0x29, 0x04, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02], // Usage Maximum меньше Usage Minimum
+        // Usage Maximum меньше Usage Minimum
+        &[0x19, 0x05, 0x29, 0x04, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02],
         &[0x85, 0x00], // Report ID (0)
-        &[0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x85, 0x01, 0x81, 0x02], // поля с идентификатором и без него
+        // поля с идентификатором и без него
+        &[0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x85, 0x01, 0x81, 0x02],
         &[0x75, 0x21], // Report Size (33)
     ];
 

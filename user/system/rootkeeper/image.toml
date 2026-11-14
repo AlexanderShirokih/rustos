@@ -110,6 +110,10 @@ package = "driver-virtio-input"
 path = "/driver-virtio-input"
 
 [[programs]]
+package = "driver-usb-hid"
+path = "/driver-usb-hid"
+
+[[programs]]
 package = "launcher"
 path = "/launcher"
 

@@ -18,6 +18,7 @@ use virtio_mmio_abi::VirtioMmioError;
 use crate::{
     composition::{Import, pause},
     input_hub::{command, consumer},
+    pci_bus::xhci_described,
     rootkeeper_system::{
         FIRST_VIRTIO, POLL_ATTEMPTS, POLL_INTERVAL, finish, platform_describes, with_drivers,
     },
@@ -39,7 +40,7 @@ const END_TOUCH: i32 = -1;
 
 const INPUT: &str = "input";
 const DRIVER: &str = "driver-virtio-input";
-const QEMU_INPUT_DEVICES: usize = 4;
+const QEMU_VIRTIO_INPUT_DEVICES: usize = 4;
 const DEVICE_WAIT: Timeout = Timeout::from_secs(15);
 const NO_DEVICE: CallError<VirtioMmioError> = CallError::Remote(VirtioMmioError::NoDevice);
 
@@ -380,6 +381,8 @@ fn qemu_input_devices_are_added_with_their_keys_and_axes() {
         test_harness::skip!("{} is not described", FIRST_VIRTIO);
     }
 
+    // Хаб подключает и клавиатуру `usb-kbd`, если шина выдаёт функцию xHCI.
+    let devices = QEMU_VIRTIO_INPUT_DEVICES + usize::from(xhci_described());
     let composition = with_drivers();
     let input = Import {
         declaration: RequirementDeclaration::session(INPUT, input::Protocol::ID),
@@ -389,7 +392,7 @@ fn qemu_input_devices_are_added_with_their_keys_and_axes() {
     let session = importer.session::<input::Protocol>(INPUT);
     let consumer = consumer(&session).with_wait(DEVICE_WAIT);
     let mut layouts: Vec<DeviceLayout> = Vec::new();
-    while layouts.len() < QEMU_INPUT_DEVICES
+    while layouts.len() < devices
         && let Ok(records) = consumer.next().wait()
     {
         let added = records
@@ -432,7 +435,7 @@ fn qemu_input_devices_are_added_with_their_keys_and_axes() {
             && layout.contact_axis(1) == Some(AxisDecl::absolute(Usage::Y, 0, TABLET_MAX))
     });
 
-    test_harness::check_eq!(layouts.len(), QEMU_INPUT_DEVICES);
+    test_harness::check_eq!(layouts.len(), devices);
     test_harness::check!(tablet);
     test_harness::check!(mouse);
     test_harness::check!(keyboard);

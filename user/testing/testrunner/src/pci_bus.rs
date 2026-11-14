@@ -78,6 +78,20 @@ macro_rules! xhci_or_skip {
 
 pub(crate) use xhci_or_skip;
 
+pub(crate) fn xhci_described() -> bool {
+    if skip_without_host() {
+        return false;
+    }
+
+    let composition = with_drivers();
+    let importer = composition.importer(&[BUS_IMPORT]);
+    let opened = open(&bus_session(&importer), XHCI).map(drop);
+    drop(importer);
+    finish(composition);
+
+    !matches!(opened, Err(CallError::Remote(PciBusError::NoDevice)))
+}
+
 fn skip_without_host() -> bool {
     !platform_has_compatible(HOST)
 }

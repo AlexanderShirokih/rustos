@@ -330,6 +330,10 @@ path = "/input-hub"
 package = "driver-virtio-input"
 path = "/driver-virtio-input"
 
+[[programs]]
+package = "driver-usb-hid"
+path = "/driver-usb-hid"
+
 [[files]]
 path = "/testrunner/sample"
 source = "user/testing/testrunner/assets/sample.txt"

@@ -40,7 +40,7 @@ pub struct ReportDescriptor {
 struct Globals {
     usage_page: u16,
     logical_minimum: i32,
-    logical_maximum: i32,
+    logical_maximum: Data,
     report_size: u8,
     report_id: Option<u8>,
     report_count: u16,
@@ -82,7 +82,8 @@ impl ReportDescriptor {
     /// Поле создаётся на каждый главный элемент Input, Output и Feature с ненулевыми размером и
     /// числом элементов. Длинные элементы, физические величины и единицы пропускаются, из набора
     /// альтернативных usage берётся первый. Usage Page берёт младшие 16 бит данных, Report ID -
-    /// младшие 8 бит, диапазон usage - страницу Usage Minimum.
+    /// младшие 8 бит, диапазон usage - страницу Usage Minimum. Logical Maximum, который в знаковом
+    /// прочтении меньше неотрицательного Logical Minimum, читается беззнаково.
     ///
     /// Разбор отказывает в следующих случаях:
     /// - [`ParseError::Truncated`] - данные элемента выходят за конец дескриптора;
@@ -123,7 +124,14 @@ impl ReportDescriptor {
 
 impl Globals {
     fn logical(&self) -> RangeInclusive<i32> {
-        self.logical_minimum..=self.logical_maximum
+        let signed = self.logical_maximum.signed();
+        let maximum = if self.logical_minimum >= 0 && signed < self.logical_minimum {
+            i32::try_from(self.logical_maximum.unsigned()).unwrap_or(signed)
+        } else {
+            signed
+        };
+
+        self.logical_minimum..=maximum
     }
 }
 
@@ -217,7 +225,7 @@ impl Parser {
         match tag {
             GlobalTag::UsagePage => globals.usage_page = usage_page(data),
             GlobalTag::LogicalMinimum => globals.logical_minimum = data.signed(),
-            GlobalTag::LogicalMaximum => globals.logical_maximum = data.signed(),
+            GlobalTag::LogicalMaximum => globals.logical_maximum = data,
             GlobalTag::ReportSize => globals.report_size = report_size(data)?,
             GlobalTag::ReportId => globals.report_id = Some(report_id(data)?),
             GlobalTag::ReportCount => globals.report_count = report_count(data)?,
