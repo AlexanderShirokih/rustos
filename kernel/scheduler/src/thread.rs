@@ -233,12 +233,12 @@ impl<A: ArchContext> Thread<A> {
             return UserReturn::Exit(code);
         }
 
-        let Some(handler) = self.exception_handler else {
-            return UserReturn::Resume;
-        };
-        if self.handling_exception || self.requests.interrupt.is_none() {
+        if self.requests.interrupt.is_none() {
             return UserReturn::Resume;
         }
+        let Some(handler) = self.interrupt_handler() else {
+            return UserReturn::Resume;
+        };
 
         self.requests.interrupt = None;
         self.handling_exception = true;
@@ -251,7 +251,7 @@ impl<A: ArchContext> Thread<A> {
             return true;
         }
 
-        if self.exception_handler.is_none()
+        if self.interrupt_handler().is_none()
             || self.requests.interrupt != Some(InterruptRequest::Pending)
         {
             return false;
@@ -260,6 +260,12 @@ impl<A: ArchContext> Thread<A> {
         self.requests.interrupt = Some(InterruptRequest::WaitInterrupted);
 
         true
+    }
+
+    /// Обработчик, которому доставляется запрос прерывания. Поток в обработке получает событие
+    /// после возврата в код пользователя, и его ожидания запрос не снимает.
+    fn interrupt_handler(&self) -> Option<UserExceptionHandler> {
+        self.exception_handler.filter(|_| !self.handling_exception)
     }
 
     /// Обработчик исключений потока. Новый поток создаётся без обработчика.

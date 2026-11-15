@@ -3,7 +3,7 @@
 //!
 //! Обработчик считает события прерывания и запоминает кадр последнего. Синхронное исключение
 //! `brk` переводит поток в обработку и исполняет действие теста. Поток в обработке не получает
-//! событий, и запрос прерывания снимает только его ожидание.
+//! событий, и его ожидания запрос прерывания не снимает.
 
 use alloc::vec::Vec;
 use core::{
@@ -44,6 +44,9 @@ static WAIT_RESULTS: Mutex<Vec<Option<SyscallError>>> = Mutex::new(Vec::new());
 static LOOP_READY: AtomicBool = AtomicBool::new(false);
 static LOOP_STOP: AtomicU64 = AtomicU64::new(0);
 static TERMINATED_READY: AtomicBool = AtomicBool::new(false);
+static CALL_PORT: Mutex<Option<Port>> = Mutex::new(None);
+static CALLER_HANDLE: AtomicU32 = AtomicU32::new(0);
+static CALL_REPLIED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(naked)]
 extern "C" fn handler_entry() -> ! {
@@ -139,7 +142,7 @@ fn waits_in_handling() {
     interrupt_self();
 
     let port = Port::create().expect("port");
-    let received = port_recv(port.as_raw(), INTERRUPT_TIMEOUT).err();
+    let received = port_recv(port.as_raw(), UNINTERRUPTED_WAIT_TIMEOUT).err();
     let signal = Signal::create().expect("signal");
     let repeated = wait_signal(&signal, UNINTERRUPTED_WAIT_TIMEOUT);
 
@@ -147,7 +150,7 @@ fn waits_in_handling() {
 }
 
 #[test_harness::test]
-fn interrupt_in_handling_cancels_one_wait_and_follows_the_handler_return() {
+fn interrupt_in_handling_keeps_its_waits_and_follows_the_handler_return() {
     reset(Some(waits_in_handling));
     let _handler = register();
 
@@ -155,7 +158,7 @@ fn interrupt_in_handling_cancels_one_wait_and_follows_the_handler_return() {
 
     test_harness::check_eq!(
         *WAIT_RESULTS.lock(),
-        [Some(SyscallError::Interrupted), Some(SyscallError::Timeout)]
+        [Some(SyscallError::Timeout), Some(SyscallError::Timeout)]
     );
     test_harness::check_eq!(INTERRUPTS.load(Acquire), 1);
     let frame = take_interrupt();
@@ -236,37 +239,36 @@ fn interrupt_of_a_running_thread_reaches_its_handler_inside_the_loop() {
         .expect("release the looping thread");
 }
 
-fn joins_in_handling() {
-    let worker = spawn_owned(|| {
+#[test_harness::test]
+fn join_waits_out_the_interrupt_of_its_wait() {
+    reset(None);
+    let _handler = register();
+    let current = Thread::self_thread().expect("thread_self handle");
+    let joiner = current.as_raw();
+
+    let worker = spawn_owned(move || {
         let signal = Signal::create().expect("signal");
         let _ = wait_signal(&signal, JOINED_THREAD_LIFETIME);
+        let interrupted = thread_interrupt(joiner);
+        let _ = wait_signal(&signal, JOINED_THREAD_LIFETIME);
 
-        0
+        u32::from(interrupted == 0)
     })
     .expect("spawn the joined thread");
 
-    interrupt_self();
-    WAIT_RESULTS.lock().push(worker.join(JOIN_TIMEOUT).err());
-}
-
-#[test_harness::test]
-fn join_waits_out_the_interrupt_of_its_wait() {
-    reset(Some(joins_in_handling));
-    let _handler = register();
-
-    enter_handling();
-
-    test_harness::check_eq!(*WAIT_RESULTS.lock(), [None]);
+    test_harness::check_eq!(worker.wait(JOIN_TIMEOUT), Ok(()));
+    test_harness::check_eq!(worker.exit_code(), Ok(1));
     test_harness::check_eq!(INTERRUPTS.load(Acquire), 1);
+    worker
+        .join(Timeout::POLL)
+        .expect("release the joined thread");
 }
 
 fn waits_until_terminated() {
     interrupt_self();
 
     let signal = Signal::create().expect("signal");
-    if wait_signal(&signal, Timeout::INFINITE) == Some(SyscallError::Interrupted) {
-        TERMINATED_READY.store(true, Release);
-    }
+    TERMINATED_READY.store(true, Release);
     let _ = wait_signal(&signal, Timeout::INFINITE);
 }
 
@@ -331,6 +333,50 @@ fn interrupt_from_another_process_cancels_an_accepted_call() {
     ipc_raw::read_frame(&mut slot);
     let refusal = u64::from_le_bytes(slot[..8].try_into().expect("slot bytes"));
     test_harness::check_eq!(refusal, u64::from(SyscallError::PeerClosed.code()));
+
+    drop(port);
+    process.join(JOIN_TIMEOUT).expect("fixture finishes");
+    drop(current);
+}
+
+fn calls_in_handling() {
+    let port = CALL_PORT.lock().take().expect("fixture port");
+    ipc_raw::write_frame(
+        &encode_request(OP_INTERRUPT_CALLER, 0),
+        &[CALLER_HANDLE.load(Acquire)],
+    );
+    CALL_REPLIED.store(port.call(INTERRUPT_TIMEOUT).is_ok(), Release);
+    *CALL_PORT.lock() = Some(port);
+}
+
+#[test_harness::test]
+fn call_in_handling_gets_the_reply_and_the_event_follows_the_handler_return() {
+    reset(Some(calls_in_handling));
+    CALL_REPLIED.store(false, Relaxed);
+    let (process, port) = Fixture::spawn().into_parts();
+    let current = Thread::self_thread().expect("thread_self handle");
+    let transferred = current
+        .duplicate(Rights::WRITE | Rights::TRANSFER, None)
+        .expect("transferable thread handle");
+    CALLER_HANDLE.store(transferred.into_raw().raw(), Release);
+    *CALL_PORT.lock() = Some(port);
+
+    let handler = register();
+    let resume_pc = enter_handling();
+    drop(handler);
+
+    test_harness::check!(CALL_REPLIED.load(Acquire));
+    test_harness::check_eq!(INTERRUPTS.load(Acquire), 1);
+    test_harness::check_eq!(take_interrupt().pc, resume_pc);
+
+    let port = CALL_PORT.lock().take().expect("fixture port");
+    ipc_raw::write_frame(&encode_request(OP_READ_SLOT, 0), &[]);
+    port.call(SLOT_READ_TIMEOUT)
+        .expect("fixture answers the slot read");
+    let mut slot = [0u8; READ_REPLY_LEN];
+    ipc_raw::read_frame(&mut slot);
+    let refusal = u64::from_le_bytes(slot[..8].try_into().expect("slot bytes"));
+    test_harness::check_eq!(refusal, 0);
 
     drop(port);
     process.join(JOIN_TIMEOUT).expect("fixture finishes");

@@ -3355,7 +3355,7 @@ fn interrupt_request_cancels_one_armed_wait_and_is_delivered_at_the_boundary() {
 }
 
 #[test]
-fn interrupt_request_rejects_the_next_wait_of_a_thread_in_handling() {
+fn interrupt_request_keeps_the_waits_of_a_thread_in_handling() {
     reset_switches();
     let scheduler = make_scheduler_with_factory(MockTimer::new(), new_factory_static());
     let victim = scheduler
@@ -3370,24 +3370,62 @@ fn interrupt_request_rejects_the_next_wait_of_a_thread_in_handling() {
     handle.set_current_exception_handler(Some(test_handler()));
     handle.set_current_handling_exception(true);
 
+    let armed = SchedulerLockProbe::new(&handle);
+    capability::KernelRuntime::set_blocked_cancel(
+        &handle,
+        armed.clone() as Arc<dyn capability::CancelTarget>,
+    );
     handle.interrupt_thread(&victim_object);
+    assert_eq!(armed.calls(), 0, "the armed wait stays armed");
+    assert!(!capability::KernelRuntime::clear_blocked_cancel(
+        &handle, false
+    ));
+
+    let next = SchedulerLockProbe::new(&handle);
+    capability::KernelRuntime::set_blocked_cancel(
+        &handle,
+        next.clone() as Arc<dyn capability::CancelTarget>,
+    );
+    assert_eq!(next.calls(), 0, "the next wait blocks");
+    assert!(!capability::KernelRuntime::clear_blocked_cancel(
+        &handle, false
+    ));
     assert_eq!(
         handle.user_return(),
         None,
         "the thread in handling gets no event"
     );
+
+    handle.set_current_handling_exception(false);
+    assert_eq!(handle.user_return(), Some(test_handler()));
+}
+
+#[test]
+fn exit_request_cancels_the_wait_of_a_thread_in_handling() {
+    reset_switches();
+    let scheduler = make_scheduler_with_factory(MockTimer::new(), new_factory_static());
+    let victim = scheduler
+        .spawn(
+            SpawnConfig::new("victim").address_space(SpawnAddressSpace::User),
+            || {},
+        )
+        .expect("spawn victim");
+    let victim_object = scheduler.thread_object_for(victim).expect("victim target");
+    let running = scheduler.run();
+    let handle = running.handle();
+    handle.set_current_exception_handler(Some(test_handler()));
+    handle.set_current_handling_exception(true);
+
     let probe = SchedulerLockProbe::new(&handle);
     capability::KernelRuntime::set_blocked_cancel(
         &handle,
         probe.clone() as Arc<dyn capability::CancelTarget>,
     );
-    assert_eq!(probe.calls(), 1);
-    assert!(capability::KernelRuntime::clear_blocked_cancel(
-        &handle, true
-    ));
+    handle
+        .terminate_thread(&victim_object, 9)
+        .expect("terminate victim");
 
-    handle.set_current_handling_exception(false);
-    assert_eq!(handle.user_return(), Some(test_handler()));
+    assert_eq!(probe.calls(), 1);
 }
 
 #[test]
