@@ -1512,6 +1512,16 @@ mod tests {
             ) -> Result<(), FileSystemError> {
                 self.bytes.read(store, offset, out)
             }
+            fn read_to(
+                &self,
+                store: crate::StoreId,
+                offset: usize,
+                len: usize,
+                target: &dyn crate::ReadTarget,
+                at: usize,
+            ) -> Result<(), FileSystemError> {
+                self.bytes.read_to(store, offset, len, target, at)
+            }
             fn write(
                 &self,
                 store: crate::StoreId,

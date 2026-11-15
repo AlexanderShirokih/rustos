@@ -32,5 +32,5 @@ mod volume;
 pub use directory::Entry;
 pub use error::{DeviceError, Ext4Error};
 pub use inode::{Inode, Kind};
-pub use source::BlockSource;
+pub use source::{BlockSource, Target};
 pub use volume::Volume;

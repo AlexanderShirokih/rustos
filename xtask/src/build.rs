@@ -9,6 +9,7 @@ use userland_image_tool::ExtraFile;
 use crate::{
     artifacts::{BootImageVersion, build_android, build_binary},
     context::{BootFormat, BuildContext},
+    ext4_images,
     shell::execute_commands,
     userland,
 };
@@ -35,7 +36,7 @@ pub(crate) struct BuildArgs {
 }
 
 pub(crate) fn run(args: BuildArgs) -> Result<()> {
-    let ctx = BuildContext::new(&args.spec, args.features)?;
+    let ctx = BuildContext::new(&args.spec, args.features, &[])?;
     userland::build_image(
         &ctx.project_root,
         &ctx.build_dir,
@@ -44,6 +45,7 @@ pub(crate) fn run(args: BuildArgs) -> Result<()> {
         &[],
         &args.files,
     )?;
+    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
 
     let output = match ctx.spec.boot.format {
         BootFormat::LinuxArm64 => build_binary(&ctx)?,

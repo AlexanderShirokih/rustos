@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use userland_image_tool::{BuildEnvironment, ExtraFile};
 
-use crate::{artifacts::build_binary, context::BuildContext, shell, userland};
+use crate::{artifacts::build_binary, context::BuildContext, ext4_images, shell, userland};
 
 pub(crate) const DEFAULT_SPEC: &str = "devices/spec/qemu-aarch64-test.yaml";
 
@@ -205,23 +205,6 @@ fn encode_plan(seed: u64, seeds: u64, steps: u64, epoch: u64, threads: u64) -> S
     format!("seed={seed}\nseeds={seeds}\nsteps={steps}\nepoch={epoch}\nthreads={threads}\n")
 }
 
-fn machine_command(command: &str, machine: Machine) -> Result<String> {
-    let mut tokens: Vec<String> = command.split(' ').map(String::from).collect();
-    for (option, value) in [
-        ("-smp", machine.cpus.to_string()),
-        ("-m", format!("{}M", machine.memory_mib)),
-    ] {
-        let Some(position) = tokens.iter().position(|token| token == option) else {
-            bail!("the run command of the spec has no '{option}' to size the machine");
-        };
-        let Some(slot) = tokens.get_mut(position + 1) else {
-            bail!("the run command of the spec has no value after '{option}'");
-        };
-        *slot = value;
-    }
-    Ok(tokens.join(" "))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SeedShard {
     first_seed: u64,
@@ -270,7 +253,15 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
     } = pass;
     println!("=== qemu-test pass: {label} ===");
 
-    let ctx = BuildContext::new(spec, features)?;
+    let vars = machine
+        .map(|machine| {
+            vec![
+                ("cpus", machine.cpus.to_string()),
+                ("memory", format!("{}M", machine.memory_mib)),
+            ]
+        })
+        .unwrap_or_default();
+    let ctx = BuildContext::new(spec, features, &vars)?;
 
     userland::build_image(
         &ctx.project_root,
@@ -280,6 +271,7 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
         environment,
         files,
     )?;
+    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
     build_binary(&ctx)?;
 
     let qemu_cmd = ctx
@@ -287,10 +279,6 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
         .run
         .first()
         .with_context(|| format!("No run commands in {}", spec.display()))?;
-    let qemu_cmd = match machine {
-        Some(machine) => machine_command(qemu_cmd, machine)?,
-        None => qemu_cmd.clone(),
-    };
 
     let mut command = Command::new("sh");
     command
@@ -712,28 +700,6 @@ mod tests {
             encode_plan(7, 3, 64, 16, 8),
             "seed=7\nseeds=3\nsteps=64\nepoch=16\nthreads=8\n"
         );
-    }
-
-    #[test]
-    fn the_machine_replaces_the_size_the_spec_declares() {
-        let machine = Machine {
-            cpus: 8,
-            memory_mib: 4096,
-        };
-        assert_eq!(
-            machine_command("qemu -smp 4 -m 512M -kernel k.bin", machine).expect("sized"),
-            "qemu -smp 8 -m 4096M -kernel k.bin"
-        );
-    }
-
-    #[test]
-    fn a_command_without_a_machine_size_is_refused() {
-        let machine = Machine {
-            cpus: 8,
-            memory_mib: 4096,
-        };
-        assert!(machine_command("qemu -m 512M -kernel k.bin", machine).is_err());
-        assert!(machine_command("qemu -smp 4 -m", machine).is_err());
     }
 
     #[test]

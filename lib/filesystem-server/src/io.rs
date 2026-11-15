@@ -683,12 +683,11 @@ impl<B: FileSystemBackend + 'static> Worker<B> {
         count: u32,
         target: &MappedPages,
     ) -> Result<u32, FileSystemError> {
-        self.staged(count as usize, target, async |bytes| {
-            let read = backend.read_at(stores, node, offset, bytes).await?;
-            let count = u32::try_from(read).map_err(|_| FileSystemError::BufferTooSmall)?;
-            Ok((count, read))
-        })
-        .await
+        let read = backend
+            .read_at(stores, node, offset, count as usize, target)
+            .await?;
+
+        u32::try_from(read).map_err(|_| FileSystemError::BufferTooSmall)
     }
 
     async fn list(

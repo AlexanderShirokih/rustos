@@ -8,8 +8,18 @@ boot:
 
 features: [power-semihosting]
 
+vars:
+  gic: 3
+  cpus: 4
+  memory: 512M
+
+storage:
+  data:
+    format: ext4
+    source: user/testing/testrunner/assets/ext4
+
 run:
-  - "qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -smp 4 -m 512M -nographic -no-reboot -nic none -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -device virtio-mouse-device -device virtio-multitouch-device -drive driver=null-co,size=16M,read-zeroes=on,snapshot=on,if=none,id=scratch -device virtio-blk-device,drive=scratch,serial=scratch -drive driver=null-co,size=1M,read-zeroes=on,readonly=on,if=none,id=sealed -device virtio-blk-device,drive=sealed,serial=sealed -device qemu-xhci -device usb-kbd -device virtio-rng-device -global virtio-mmio.force-legacy=false -semihosting -kernel target/build/kernel.bin -initrd target/build/userland.img"
+  - "qemu-system-aarch64 -machine virt,gic-version=${gic} -cpu cortex-a53 -smp ${cpus} -m ${memory} -nographic -no-reboot -nic none -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -device virtio-mouse-device -device virtio-multitouch-device -drive driver=null-co,size=16M,read-zeroes=on,snapshot=on,if=none,id=scratch -device virtio-blk-device,drive=scratch,serial=scratch -drive driver=null-co,size=1M,read-zeroes=on,readonly=on,if=none,id=sealed -device virtio-blk-device,drive=sealed,serial=sealed -drive file=${storage.data},format=raw,snapshot=on,if=none,id=data -device virtio-blk-device,drive=data,serial=data -device qemu-xhci -device usb-kbd -device virtio-rng-device -global virtio-mmio.force-legacy=false -semihosting -kernel target/build/kernel.bin -initrd target/build/userland.img"
 
 debug:
-  - "qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a53 -smp 4 -m 512M -nographic -no-reboot -nic none -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -device virtio-mouse-device -device virtio-multitouch-device -drive driver=null-co,size=16M,read-zeroes=on,snapshot=on,if=none,id=scratch -device virtio-blk-device,drive=scratch,serial=scratch -drive driver=null-co,size=1M,read-zeroes=on,readonly=on,if=none,id=sealed -device virtio-blk-device,drive=sealed,serial=sealed -device qemu-xhci -device usb-kbd -device virtio-rng-device -global virtio-mmio.force-legacy=false -semihosting -kernel target/build/kernel.bin -initrd target/build/userland.img -S -gdb tcp::1234"
+  - "qemu-system-aarch64 -machine virt,gic-version=${gic} -cpu cortex-a53 -smp ${cpus} -m ${memory} -nographic -no-reboot -nic none -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -device virtio-mouse-device -device virtio-multitouch-device -drive driver=null-co,size=16M,read-zeroes=on,snapshot=on,if=none,id=scratch -device virtio-blk-device,drive=scratch,serial=scratch -drive driver=null-co,size=1M,read-zeroes=on,readonly=on,if=none,id=sealed -device virtio-blk-device,drive=sealed,serial=sealed -drive file=${storage.data},format=raw,snapshot=on,if=none,id=data -device virtio-blk-device,drive=data,serial=data -device qemu-xhci -device usb-kbd -device virtio-rng-device -global virtio-mmio.force-legacy=false -semihosting -kernel target/build/kernel.bin -initrd target/build/userland.img -S -gdb tcp::1234"

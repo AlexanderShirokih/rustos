@@ -1,9 +1,7 @@
 //! Геометрия диска.
 
-use block_abi::BlockInfo;
+use block_abi::{BlockInfo, TRANSFER_MAX_BYTES};
 use virtio::block::{Config, SECTOR_BYTES, feature};
-
-const TRANSFER_LIMIT_BYTES: u32 = 64 * 1024;
 
 /// Геометрия устройства вне обслуживаемой.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,19 +42,17 @@ pub fn geometry(accepted: u64, config: Config) -> Result<BlockInfo, GeometryErro
     }
 
     let limit = if accepted & feature::SIZE_MAX != 0 {
-        config.size_max.min(TRANSFER_LIMIT_BYTES)
+        config.size_max.min(TRANSFER_MAX_BYTES)
     } else {
-        TRANSFER_LIMIT_BYTES
+        TRANSFER_MAX_BYTES
     };
     let transfer_max = limit / block_size * block_size;
-    if transfer_max == 0 {
-        return Err(GeometryError::TransferMax(limit));
-    }
 
-    Ok(BlockInfo {
+    BlockInfo::new(
         block_size,
         blocks,
         transfer_max,
-        read_only: accepted & feature::RO != 0,
-    })
+        accepted & feature::RO != 0,
+    )
+    .ok_or(GeometryError::TransferMax(limit))
 }

@@ -176,9 +176,7 @@ impl Shared {
                 }
             };
 
-            let BlockInfo {
-                block_size, blocks, ..
-            } = info;
+            let (block_size, blocks) = (info.block_size(), info.blocks());
             let name = serial
                 .as_ref()
                 .map(Serial::as_bytes)
@@ -276,7 +274,7 @@ impl Served {
             return Err(BlockError::AlreadyExists);
         }
 
-        if size == 0 || size > self.bound.info.transfer_max {
+        if size == 0 || size > self.bound.info.transfer_max() {
             return Err(BlockError::NoSpace);
         }
 

@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use filesystem::{
     DirBatch, FileSystemBackend, HeapByteStore, NodeId, NodeMetadata, RamFileSystem as Backend,
+    SliceTarget,
 };
 use filesystem_abi::{
     DirCursor, DirEntry, ENTRY_HEADER_SIZE, FileSystemError, Listed, NAME_MAX, NodeKind, PATH_MAX,
@@ -90,7 +91,11 @@ impl RamFileSystem {
     }
 
     fn read_at(&self, node: NodeId, offset: u64, out: &mut [u8]) -> Result<usize, FileSystemError> {
-        complete(self.backend.read_at(&self.stores, node, offset, out))
+        let len = out.len();
+        complete(
+            self.backend
+                .read_at(&self.stores, node, offset, len, &SliceTarget::new(out)),
+        )
     }
 
     fn write_at(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<usize, FileSystemError> {

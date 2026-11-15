@@ -2,6 +2,7 @@
 //! полю `arch` спеки и межпроцессный замок подготавливаемых деревьев `target/`.
 
 use std::{
+    collections::BTreeMap,
     fs,
     fs::{File, TryLockError},
     path::{Path, PathBuf},
@@ -10,7 +11,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::layers::{self, ArchEntry, Profile};
+use crate::{
+    layers::{self, ArchEntry, Profile},
+    spec::load_spec,
+};
+
+const BUILD_DIR: &str = "target/build";
+const RESOLVED_SPEC: &str = "device-spec.yaml";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceSpec {
@@ -22,6 +29,21 @@ pub(crate) struct DeviceSpec {
     pub(crate) run: Vec<String>,
     #[serde(default)]
     pub(crate) debug: Vec<String>,
+    #[serde(default)]
+    pub(crate) storage: BTreeMap<String, Volume>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Volume {
+    pub(crate) format: VolumeFormat,
+    pub(crate) source: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VolumeFormat {
+    Ext4,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +79,7 @@ pub(crate) struct BootExt {
 pub(crate) struct BuildContext {
     pub(crate) project_root: PathBuf,
     pub(crate) build_dir: PathBuf,
-    pub(crate) spec_path: PathBuf,
+    pub(crate) resolved_spec: PathBuf,
     pub(crate) spec: DeviceSpec,
     pub(crate) features: Option<String>,
     pub(crate) arch: ArchEntry,
@@ -65,21 +87,32 @@ pub(crate) struct BuildContext {
 }
 
 impl BuildContext {
-    pub(crate) fn new(spec_path: &Path, features: Option<String>) -> Result<Self> {
+    pub(crate) fn new(
+        spec_path: &Path,
+        features: Option<String>,
+        vars: &[(&str, String)],
+    ) -> Result<Self> {
         let project_root = project_root();
 
         let spec_path = resolve(&project_root, spec_path, "Device spec")?;
-        let spec = load_spec(&spec_path)?;
+        let (spec, resolved) = load_spec(&project_root, &spec_path, vars)?;
         let arch = spec_arch(&spec, &layers::arch_registry(&project_root)?)
             .with_context(|| spec_path.display().to_string())?;
         let platform_dir = layers::workspace_of_profile(&project_root, Profile::Platform)?;
 
         let build_dir = build_dir(&project_root)?;
+        let resolved_spec = build_dir.join(RESOLVED_SPEC);
+        // Ядро пересобирается по времени изменения файла, поэтому совпавшая спека не
+        // перезаписывается.
+        if fs::read_to_string(&resolved_spec).ok().as_deref() != Some(resolved.as_str()) {
+            fs::write(&resolved_spec, resolved)
+                .with_context(|| format!("Failed to write {}", resolved_spec.display()))?;
+        }
 
         Ok(Self {
             project_root,
             build_dir,
-            spec_path,
+            resolved_spec,
             spec,
             features,
             arch,
@@ -158,10 +191,14 @@ pub(crate) fn project_root() -> PathBuf {
 }
 
 pub(crate) fn build_dir(project_root: &Path) -> Result<PathBuf> {
-    let build_dir = project_root.join("target/build");
+    let build_dir = project_root.join(BUILD_DIR);
     fs::create_dir_all(&build_dir)
         .with_context(|| format!("Failed to create {}", build_dir.display()))?;
     Ok(build_dir)
+}
+
+pub(crate) fn storage_image(name: &str) -> PathBuf {
+    Path::new(BUILD_DIR).join(format!("storage-{name}.img"))
 }
 
 pub(crate) fn lock_tree(path: &Path, label: &str) -> Result<File> {
@@ -198,11 +235,6 @@ fn resolve(project_root: &Path, path: &Path, what: &str) -> Result<PathBuf> {
         bail!("{what} not found at {}", resolved.display());
     }
     Ok(resolved)
-}
-
-fn load_spec(path: &Path) -> Result<DeviceSpec> {
-    let file = File::open(path).context("Failed to open spec file")?;
-    serde_yaml::from_reader(file).context("Failed to parse YAML")
 }
 
 fn kernel_package(arch: &ArchEntry) -> String {

@@ -6,7 +6,7 @@ use core::{
     task::{Context, Poll},
 };
 
-use ext4::{BlockSource, DeviceError};
+use ext4::{BlockSource, DeviceError, Target};
 
 /// Источник блоков над байтами образа. Считает чтения, может уступать поток перед каждым из них
 /// и отказывать в чтении, которое задевает заданный блок.
@@ -55,6 +55,33 @@ impl MemorySource {
             ..self
         }
     }
+
+    async fn span(&self, lba: u64, skip: usize, len: usize) -> Result<&[u8], DeviceError> {
+        self.reads.set(self.reads.get() + 1);
+        if self.yielding {
+            YieldOnce::default().await;
+        }
+
+        let block_size = self.block_size as usize;
+        let blocks = (skip + len).div_ceil(block_size) as u64;
+        if self
+            .failing
+            .is_some_and(|failing| (lba..lba + blocks).contains(&failing))
+        {
+            return Err(DeviceError);
+        }
+
+        let start = usize::try_from(lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(block_size))
+            .and_then(|start| start.checked_add(skip))
+            .ok_or(DeviceError)?;
+
+        start
+            .checked_add(len)
+            .and_then(|end| self.bytes.get(start..end))
+            .ok_or(DeviceError)
+    }
 }
 
 impl Future for YieldOnce {
@@ -74,35 +101,28 @@ impl Future for YieldOnce {
 
 #[allow(clippy::unused_async_trait_impl)]
 impl BlockSource for MemorySource {
+    type Buffer = [u8];
+
     fn block_size(&self) -> u32 {
         self.block_size
     }
 
     async fn read(&self, lba: u64, out: &mut [u8]) -> Result<(), DeviceError> {
-        self.reads.set(self.reads.get() + 1);
-        if self.yielding {
-            YieldOnce::default().await;
-        }
-
-        let blocks = (out.len() / self.block_size as usize) as u64;
-        if self
-            .failing
-            .is_some_and(|failing| (lba..lba + blocks).contains(&failing))
-        {
-            return Err(DeviceError);
-        }
-
-        let start = usize::try_from(lba)
-            .ok()
-            .and_then(|lba| lba.checked_mul(self.block_size as usize))
-            .ok_or(DeviceError)?;
-        let bytes = start
-            .checked_add(out.len())
-            .and_then(|end| self.bytes.get(start..end))
-            .ok_or(DeviceError)?;
-
-        out.copy_from_slice(bytes);
+        out.copy_from_slice(self.span(lba, 0, out.len()).await?);
 
         Ok(())
+    }
+
+    async fn read_to<T: Target<[u8]> + ?Sized>(
+        &self,
+        lba: u64,
+        skip: usize,
+        len: usize,
+        target: &T,
+        at: usize,
+    ) -> Result<(), DeviceError> {
+        let bytes = self.span(lba, skip, len).await?;
+
+        target.put(at, bytes, 0, len)
     }
 }

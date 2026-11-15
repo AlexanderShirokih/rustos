@@ -1052,7 +1052,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ext4",
+ "ext4-test",
  "flate2",
+ "ipc-test",
  "linux-process",
  "serde",
  "serde_json",

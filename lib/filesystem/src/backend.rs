@@ -5,6 +5,7 @@ use filesystem_abi::{DirCursor, FileSystemError, Listed, NodeKind, Path};
 use crate::{
     node::{NodeId, Window},
     store::{ByteStore, StoreId},
+    target::ReadTarget,
 };
 
 /// Записи каталога, уложенные в буфер одним перечислением.
@@ -168,14 +169,16 @@ pub trait FileSystemBackend {
         Err(FileSystemError::NotSupported)
     }
 
-    /// Копирует доступную часть файла со смещения `offset` в `out`. Каталог даёт
-    /// `IsADirectory`, чтение за концом файла возвращает ноль.
+    /// Копирует в начало `target` доступную часть файла со смещения `offset`, не больше `len`
+    /// байт, одной копией и возвращает число скопированных байт. Каталог даёт `IsADirectory`,
+    /// чтение за концом файла возвращает ноль.
     async fn read_at(
         &self,
         stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
-        out: &mut [u8],
+        len: usize,
+        target: &dyn ReadTarget,
     ) -> Result<usize, FileSystemError> {
         let metadata = self.metadata(node).await?;
         if metadata.kind.is_directory() {
@@ -186,17 +189,18 @@ pub trait FileSystemBackend {
             return Ok(0);
         };
         let size = usize::try_from(metadata.size).map_err(|_| FileSystemError::NoSpace)?;
-        let count = size.saturating_sub(offset).min(out.len());
+        let count = size.saturating_sub(offset).min(len);
         if count == 0 {
             return Ok(0);
         }
 
         let window = self.read_window(node).await?;
-        stores.read(
+        stores.read_to(
             window.store,
             store_offset(window, offset)?,
-            out.get_mut(..count)
-                .ok_or(FileSystemError::BufferTooSmall)?,
+            count,
+            target,
+            0,
         )?;
         Ok(count)
     }

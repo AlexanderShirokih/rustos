@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 use filesystem::{
-    ByteStore, ClientId, ContentHolder, ContentHolders, StoreId, Window, insert_store,
+    ByteStore, ClientId, ContentHolder, ContentHolders, ReadTarget, StoreId, Window, insert_store,
 };
 use filesystem_abi::{AccessMode, Content, FileSystemError, NodeDescriptor};
 use kernel_objects::{MappedPages, Mapping, MemoryRegion, ReadOnlyMapping, RegionKind, Resource};
@@ -267,6 +267,23 @@ impl ByteStore for StoreTable {
 
         self.with_mapping(store, UserMemFlags::ReadOnly, |mapping| {
             mapping.copy_out_at(offset, out).map_err(no_space)
+        })
+    }
+
+    fn read_to(
+        &self,
+        store: StoreId,
+        offset: usize,
+        len: usize,
+        target: &dyn ReadTarget,
+        at: usize,
+    ) -> Result<(), FileSystemError> {
+        if let Some(image) = self.image(store)? {
+            return target.put(at, image_bytes(image, offset, len)?);
+        }
+
+        self.with_mapping(store, UserMemFlags::ReadOnly, |mapping| {
+            target.put_pages(at, mapping, offset, len)
         })
     }
 

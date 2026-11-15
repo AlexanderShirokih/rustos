@@ -86,6 +86,6 @@ impl Probe for Held {
 
 #[program_entry::component]
 fn run(parent: Handle<kind::Port>) -> filesystem_server::Result<()> {
-    let Err(error) = serve_volumes(parent, |_| Ok(ProbedRam::new(Held::default())));
+    let Err(error) = serve_volumes(parent, async |_| Ok(ProbedRam::new(Held::default())));
     Err(error)
 }

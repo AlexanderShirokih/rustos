@@ -304,6 +304,10 @@ package = "filesystem-ramfs"
 path = "/filesystem-ramfs"
 
 [[programs]]
+package = "filesystem-ext4"
+path = "/filesystem-ext4"
+
+[[programs]]
 package = "filesystem-imagefs"
 path = "/filesystem-imagefs"
 

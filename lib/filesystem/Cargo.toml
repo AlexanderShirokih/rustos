@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 ext4 = { workspace = true }
 filesystem-abi = { workspace = true }
+kernel-objects = { workspace = true }
 userland = { workspace = true }
 userland-image = { workspace = true }
 

@@ -43,7 +43,7 @@ fn kill_process_by_fault() -> ! {
 fn run(parent: Handle<kind::Port>) -> filesystem_server::Result<()> {
     // Первая заявка с `build=refused-once` получает отказ построителя, следующие строят том.
     let mut refused = false;
-    let backend = move |attributes: Attributes<'_>| {
+    let backend = async move |attributes: Attributes<'_>| {
         if !refused && attributes.value(BUILD_KEY) == Some(REFUSED_ONCE) {
             refused = true;
             return Err(SessionError::Refused);

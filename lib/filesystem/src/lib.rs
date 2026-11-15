@@ -25,6 +25,7 @@ mod ram;
 mod session;
 mod slots;
 mod store;
+mod target;
 
 pub use backend::{DirBatch, FileSystemBackend, NodeMetadata};
 pub use content::{ContentHolder, ContentHolders};
@@ -35,3 +36,4 @@ pub use ram::RamFileSystem;
 pub use session::{ClientId, OpenNode, Session, SessionTable};
 pub use slots::{ClientSlot, Reader, SlotIndex};
 pub use store::{ByteStore, HeapByteStore, StoreId, insert_store};
+pub use target::{ReadTarget, SliceTarget};

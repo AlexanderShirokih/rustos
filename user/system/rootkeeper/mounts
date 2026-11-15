@@ -1,3 +1,4 @@
 # Начальные монтирования маршрутизатора: путь и атрибуты запроса FileSystem.
 /boot fs=image
 /tmp fs=ram
+/data fs=ext4,layout=disk,disk=virtio,serial=data

@@ -17,6 +17,6 @@ component_manifest! {
 
 #[program_entry::component]
 fn run(parent: Handle<kind::Port>) -> Result<()> {
-    let Err(error) = serve_volumes(parent, |_| Ok(RamFileSystem::new()));
+    let Err(error) = serve_volumes(parent, async |_| Ok(RamFileSystem::new()));
     Err(error)
 }

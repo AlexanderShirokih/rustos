@@ -1454,6 +1454,7 @@ version = "0.1.0"
 dependencies = [
  "ext4",
  "filesystem-abi",
+ "kernel-objects",
  "userland",
  "userland-image",
 ]
@@ -1475,6 +1476,25 @@ dependencies = [
  "ipc",
  "kernel-objects",
  "syscall",
+]
+
+[[package]]
+name = "filesystem-ext4"
+version = "0.1.0"
+dependencies = [
+ "block-abi",
+ "component-startup",
+ "executor",
+ "ext4",
+ "filesystem",
+ "filesystem-abi",
+ "filesystem-server",
+ "ipc",
+ "kernel-objects",
+ "program-entry",
+ "runtime",
+ "syscall",
+ "userland-build",
 ]
 
 [[package]]

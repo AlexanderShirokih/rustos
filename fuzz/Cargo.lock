@@ -55,6 +55,7 @@ version = "0.1.0"
 dependencies = [
  "ext4",
  "filesystem-abi",
+ "kernel-objects",
  "userland",
  "userland-image",
 ]

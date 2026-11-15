@@ -12,5 +12,5 @@ mod info;
 mod protocol;
 
 pub use error::BlockError;
-pub use info::BlockInfo;
+pub use info::{BlockInfo, TRANSFER_MAX_BYTES};
 pub use protocol::{SESSION_WAIT, block_device};

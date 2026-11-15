@@ -1,5 +1,5 @@
 use filesystem::{
-    ByteStore, DirBatch, FileSystemBackend, NodeId, NodeMetadata, RamFileSystem, Window,
+    ByteStore, DirBatch, FileSystemBackend, NodeId, NodeMetadata, RamFileSystem, ReadTarget, Window,
 };
 use filesystem_abi::{DirCursor, FileSystemError, NodeKind, Path};
 
@@ -137,9 +137,10 @@ impl<P: Probe> FileSystemBackend for ProbedRam<P> {
         stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
-        out: &mut [u8],
+        len: usize,
+        target: &dyn ReadTarget,
     ) -> Result<usize, FileSystemError> {
         self.probe.reading(node).await;
-        self.inner.read_at(stores, node, offset, out).await
+        self.inner.read_at(stores, node, offset, len, target).await
     }
 }

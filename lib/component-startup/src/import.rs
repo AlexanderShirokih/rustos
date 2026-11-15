@@ -34,7 +34,7 @@ impl<P: ipc::Protocol> Import<P> {
     /// сроку, остаётся у родителя до выдачи провайдеру либо до вытеснения сверх предела
     /// заявок.
     ///
-    /// Отказ называет требование. Отсутствие совпадений даёт
+    /// В отказе указано требование. Отсутствие совпадений даёт
     /// [`StartupFailure::Unbound`](crate::StartupFailure::Unbound).
     pub fn open(&self) -> Result<Session<P>, StartupError> {
         request_session(self.requirement, || {
@@ -49,11 +49,20 @@ impl<P: ipc::Protocol> Import<P> {
 
     /// Открывает сессию как [`Self::open`], не останавливая другие задачи потока.
     pub async fn open_async(&self) -> Result<Session<P>, StartupError> {
+        self.open_async_with(Attributes::empty()).await
+    }
+
+    /// Открывает сессию как [`Self::open_async`] к единственному экспорту протокола `P`,
+    /// совпавшему с `attributes`.
+    pub async fn open_async_with(
+        &self,
+        attributes: Attributes<'_>,
+    ) -> Result<Session<P>, StartupError> {
         loop {
             let answer = session_async::<P>(
                 self.parent,
                 self.requirement,
-                Attributes::empty(),
+                attributes,
                 STARTUP_REQUEST_TIMEOUT,
             )
             .await;

@@ -91,7 +91,7 @@ where
     let mut volumes = Volumes::default();
     let volume = volumes.insert(Volume::new(Attributes::empty(), state))?;
 
-    run(start, volumes, move |shared, _| {
+    run(start, volumes, async move |shared, _| {
         session::open_session(shared, volume).map_err(|_| SessionError::NoSpace)
     })
 }
@@ -102,31 +102,35 @@ where
 /// получает этот отказ, и том не создаётся. Тома делят бюджет процесса.
 pub fn serve_volumes<B>(
     start: Handle<kind::Port>,
-    mut volume: impl FnMut(Attributes<'_>) -> core::result::Result<B, SessionError> + 'static,
+    mut volume: impl AsyncFnMut(Attributes<'_>) -> core::result::Result<B, SessionError> + 'static,
 ) -> Result<Infallible>
 where
     B: FileSystemBackend + 'static,
 {
-    run(start, Volumes::default(), move |shared, attributes| {
-        let found = shared.volumes.lock().find(attributes);
-        let index = if let Some(index) = found {
-            index
-        } else {
-            let backend = volume(attributes)?;
-            Resource::self_resource()
-                .map_err(no_space)
-                .map(|resource| FileSystemState::new(backend, None, resource))
-                .and_then(|state| shared.volumes.lock().insert(Volume::new(attributes, state)))
-                .map_err(|_| SessionError::NoSpace)?
-        };
-        session::open_session(shared, index).map_err(|_| SessionError::NoSpace)
-    })
+    run(
+        start,
+        Volumes::default(),
+        async move |shared, attributes| {
+            let found = shared.volumes.lock().find(attributes);
+            let index = if let Some(index) = found {
+                index
+            } else {
+                let backend = volume(attributes).await?;
+                Resource::self_resource()
+                    .map_err(no_space)
+                    .map(|resource| FileSystemState::new(backend, None, resource))
+                    .and_then(|state| shared.volumes.lock().insert(Volume::new(attributes, state)))
+                    .map_err(|_| SessionError::NoSpace)?
+            };
+            session::open_session(shared, index).map_err(|_| SessionError::NoSpace)
+        },
+    )
 }
 
 fn run<B: FileSystemBackend + 'static>(
     start: Handle<kind::Port>,
     volumes: Volumes<B>,
-    mut open: impl FnMut(&Shared<B>, Attributes<'_>) -> core::result::Result<Port, SessionError>
+    mut open: impl AsyncFnMut(&Shared<B>, Attributes<'_>) -> core::result::Result<Port, SessionError>
     + 'static,
 ) -> Result<Infallible> {
     let executor = Rc::new(Executor::new()?);
@@ -159,7 +163,7 @@ fn run<B: FileSystemBackend + 'static>(
             };
             file_system::serve(&control, incoming)
         },
-        async move |attributes| open(&export, attributes),
+        async move |attributes| open(&export, attributes).await,
         move |badge| {
             let departed = gone.volumes.lock().remove_session(badge);
             if let Some((volume, departed)) = departed {

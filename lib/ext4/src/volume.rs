@@ -1,8 +1,8 @@
 use alloc::{rc::Rc, vec, vec::Vec};
-use core::ops::ControlFlow;
+use core::{cell::RefCell, ops::ControlFlow};
 
 use crate::{
-    BlockSource, Entry, Ext4Error, Inode, Kind,
+    BlockSource, DeviceError, Entry, Ext4Error, Inode, Kind,
     cache::BlockCache,
     directory, extent,
     field::u32_at,
@@ -10,6 +10,7 @@ use crate::{
         Geometry, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE, WIDE_DESCRIPTOR_SIZE_MIN,
         source_block_size_supported,
     },
+    source::Target,
 };
 
 const INODE_TABLE_LO_FIELD: usize = 0x8;
@@ -68,20 +69,46 @@ impl<S: BlockSource> Volume<S> {
         Inode::parse(bytes)
     }
 
-    /// Читает содержимое файла `file` со смещения `offset` в `out` и возвращает число
-    /// прочитанных байт. У конца файла оно меньше длины `out`, со смещения от размера файла и
-    /// дальше равно нулю. Дыры и неинициализированные extents читаются нулями.
-    pub async fn read(
+    /// Копирует в начало `target` содержимое файла `file` со смещения `offset`, не больше `len`
+    /// байт, и возвращает число скопированных байт. У конца файла оно меньше `len`, со смещения
+    /// от размера файла и дальше равно нулю. Дыры и неинициализированные extents приёмник
+    /// получает нулями.
+    pub async fn read_to<T: Target<S::Buffer> + ?Sized>(
         &self,
         file: &Inode,
         offset: u64,
-        out: &mut [u8],
+        len: usize,
+        target: &T,
     ) -> Result<usize, Ext4Error> {
         if file.kind() == Kind::Directory {
             return Err(Ext4Error::IsADirectory);
         }
 
-        self.read_content(file, offset, out).await
+        let root = file.extent_root()?;
+        let available = file.size().saturating_sub(offset);
+        let len = usize::try_from(available).unwrap_or(usize::MAX).min(len);
+        let block_size = self.geometry.block_size as u64;
+        let mut done = 0;
+
+        while done < len {
+            let (logical, within) = self.split_offset(offset + done as u64)?;
+            let run = extent::map(self, root, logical).await?;
+            let run_bytes = run.blocks.saturating_mul(block_size) - within as u64;
+            let chunk_len = usize::try_from(run_bytes)
+                .unwrap_or(usize::MAX)
+                .min(len - done);
+
+            match run.physical {
+                Some(start) => {
+                    self.read_span(start, within, chunk_len, target, done)
+                        .await?;
+                }
+                None => target.zero(done, chunk_len)?,
+            }
+            done += chunk_len;
+        }
+
+        Ok(len)
     }
 
     /// Ищет в каталоге `directory` запись с именем `name` и возвращает номер её inode.
@@ -156,42 +183,6 @@ impl<S: BlockSource> Volume<S> {
         Ok(bytes)
     }
 
-    pub(crate) async fn read_content(
-        &self,
-        inode: &Inode,
-        offset: u64,
-        out: &mut [u8],
-    ) -> Result<usize, Ext4Error> {
-        let root = inode.extent_root()?;
-        let available = inode.size().saturating_sub(offset);
-        let len = usize::try_from(available)
-            .unwrap_or(usize::MAX)
-            .min(out.len());
-
-        let block_size = self.geometry.block_size as u64;
-        let mut done = 0;
-
-        while done < len {
-            let (logical, within) = self.split_offset(offset + done as u64)?;
-            let run = extent::map(self, root, logical).await?;
-            let run_bytes = run.blocks.saturating_mul(block_size) - within as u64;
-            let chunk_len = usize::try_from(run_bytes)
-                .unwrap_or(usize::MAX)
-                .min(len - done);
-            let chunk = out
-                .get_mut(done..done + chunk_len)
-                .ok_or(Ext4Error::Corrupted)?;
-
-            match run.physical {
-                Some(start) => self.read_bytes(start, within, chunk).await?,
-                None => chunk.fill(0),
-            }
-            done += chunk_len;
-        }
-
-        Ok(len)
-    }
-
     async fn inode_table(&self, group: u32) -> Result<u64, Ext4Error> {
         let (block, within) =
             self.split_offset(u64::from(group) * self.geometry.descriptor_size as u64)?;
@@ -225,65 +216,72 @@ impl<S: BlockSource> Volume<S> {
         Ok((offset / block_size, within))
     }
 
-    async fn read_bytes(&self, first: u64, within: usize, out: &mut [u8]) -> Result<(), Ext4Error> {
-        let Pieces { head, middle, tail } = split_blocks(self.geometry.block_size, within, out)?;
-        let mut block = first;
-
-        if !head.is_empty() {
-            self.read_partial(block, within, head).await?;
-            block += 1;
-        }
-        if !middle.is_empty() {
-            self.read_blocks(block, middle).await?;
-            block += (middle.len() / self.geometry.block_size) as u64;
-        }
-        if !tail.is_empty() {
-            self.read_partial(block, 0, tail).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn read_partial(
+    async fn read_span<T: Target<S::Buffer> + ?Sized>(
         &self,
-        block: u64,
+        first: u64,
         within: usize,
-        out: &mut [u8],
+        len: usize,
+        target: &T,
+        at: usize,
     ) -> Result<(), Ext4Error> {
-        let mut buffer = self.block_buffer();
-        self.read_blocks(block, &mut buffer).await?;
+        let blocks = (within + len).div_ceil(self.geometry.block_size) as u64;
+        if first
+            .checked_add(blocks)
+            .is_none_or(|end| end > self.geometry.blocks)
+        {
+            return Err(Ext4Error::Corrupted);
+        }
 
-        let bytes = buffer
-            .get(within..within + out.len())
+        let lba = first
+            .checked_mul(self.geometry.source_blocks_per_block)
             .ok_or(Ext4Error::Corrupted)?;
-        out.copy_from_slice(bytes);
 
-        Ok(())
+        Ok(self.source.read_to(lba, within, len, target, at).await?)
     }
 }
 
-struct Pieces<'a> {
-    head: &'a mut [u8],
-    middle: &'a mut [u8],
-    tail: &'a mut [u8],
+impl<S: BlockSource<Buffer = [u8]>> Volume<S> {
+    /// Читает содержимое файла `file` со смещения `offset` в `out` по правилам
+    /// [`Self::read_to`].
+    pub async fn read(
+        &self,
+        file: &Inode,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Ext4Error> {
+        let len = out.len();
+
+        self.read_to(file, offset, len, &SliceTarget(RefCell::new(out)))
+            .await
+    }
 }
 
-fn split_blocks(block_size: usize, within: usize, out: &mut [u8]) -> Result<Pieces<'_>, Ext4Error> {
-    let head_len = if within == 0 {
-        0
-    } else {
-        (block_size - within).min(out.len())
-    };
+struct SliceTarget<'a>(RefCell<&'a mut [u8]>);
 
-    let (head, rest) = out
-        .split_at_mut_checked(head_len)
-        .ok_or(Ext4Error::Corrupted)?;
-    let whole = rest.len() - rest.len() % block_size;
-    let (middle, tail) = rest
-        .split_at_mut_checked(whole)
-        .ok_or(Ext4Error::Corrupted)?;
+impl Target<[u8]> for SliceTarget<'_> {
+    fn put(&self, at: usize, from: &[u8], skip: usize, len: usize) -> Result<(), DeviceError> {
+        let bytes = skip
+            .checked_add(len)
+            .and_then(|end| from.get(skip..end))
+            .ok_or(DeviceError)?;
+        let mut out = self.0.borrow_mut();
+        at.checked_add(len)
+            .and_then(|end| out.get_mut(at..end))
+            .ok_or(DeviceError)?
+            .copy_from_slice(bytes);
 
-    Ok(Pieces { head, middle, tail })
+        Ok(())
+    }
+
+    fn zero(&self, at: usize, len: usize) -> Result<(), DeviceError> {
+        let mut out = self.0.borrow_mut();
+        at.checked_add(len)
+            .and_then(|end| out.get_mut(at..end))
+            .ok_or(DeviceError)?
+            .fill(0);
+
+        Ok(())
+    }
 }
 
 async fn read_superblock<S: BlockSource>(

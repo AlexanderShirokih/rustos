@@ -4,7 +4,7 @@
 use alloc::{collections::VecDeque, rc::Rc, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 
-use block_abi::{BlockError, BlockInfo, SESSION_WAIT, block_device};
+use block_abi::{BlockError, BlockInfo, SESSION_WAIT, TRANSFER_MAX_BYTES, block_device};
 use component_abi::{Attribute, RequirementDeclaration};
 use component_startup::{Attributes, SessionError};
 use driver_virtio_blk::{Channel, Disk, GeometryError, SessionBuffer, geometry};
@@ -33,7 +33,6 @@ const SMALL_BUFFER_BYTES: u32 = 4096;
 
 const QEMU_BLOCKS: u64 = 32768;
 const SEALED_BLOCKS: u64 = 2048;
-const TRANSFER_LIMIT_BYTES: u32 = 64 * 1024;
 
 const IO_ERROR: u8 = 1;
 const OK: u8 = 0;
@@ -181,20 +180,14 @@ fn pattern(lba: u64, len: usize) -> Vec<u8> {
 #[test_harness::test]
 fn a_device_without_blk_size_has_blocks_of_one_sector() {
     test_harness::check_eq!(
-        geometry(0, config(QEMU_BLOCKS, LARGE_BLOCK, 0)),
-        Ok(BlockInfo {
-            block_size: SECTOR_BYTES,
-            blocks: QEMU_BLOCKS,
-            transfer_max: TRANSFER_LIMIT_BYTES,
-            read_only: false,
-        })
+        geometry(0, config(QEMU_BLOCKS, LARGE_BLOCK, 0)).ok(),
+        BlockInfo::new(SECTOR_BYTES, QEMU_BLOCKS, TRANSFER_MAX_BYTES, false)
     );
 }
 
 #[test_harness::test]
 fn a_device_with_ro_is_read_only() {
-    let info =
-        geometry(feature::RO, config(QEMU_BLOCKS, LARGE_BLOCK, 0)).map(|info| info.read_only);
+    let info = geometry(feature::RO, config(QEMU_BLOCKS, LARGE_BLOCK, 0)).map(BlockInfo::read_only);
 
     test_harness::check_eq!(info, Ok(true));
 }
@@ -202,7 +195,7 @@ fn a_device_with_ro_is_read_only() {
 #[test_harness::test]
 fn a_block_of_4096_bytes_drops_the_sectors_past_the_last_whole_block() {
     let info = geometry(feature::BLK_SIZE, config(32769, LARGE_BLOCK, 0))
-        .map(|info| (info.block_size, info.blocks));
+        .map(|info| (info.block_size(), info.blocks()));
 
     test_harness::check_eq!(info, Ok((LARGE_BLOCK, 4096)));
 }
@@ -327,16 +320,16 @@ fn the_16_mib_qemu_disk_keeps_a_pattern_in_its_first_and_last_block() {
     on_disk(|_, importer| {
         let session = opened(importer, SCRATCH).expect("disk session");
         let info = session.info().wait().expect("info call");
-        let region = acquired(&session, info.block_size).expect("buffer granted");
+        let region = acquired(&session, info.block_size()).expect("buffer granted");
         let buffer = Mapping::full(region, UserMemFlags::ReadWrite).expect("buffer maps");
-        let len = info.block_size as usize;
+        let len = info.block_size() as usize;
 
         test_harness::check_eq!(
-            (info.block_size, info.blocks, info.read_only),
+            (info.block_size(), info.blocks(), info.read_only()),
             (SECTOR_BYTES, QEMU_BLOCKS, false)
         );
 
-        for lba in [0, info.blocks - 1] {
+        for lba in [0, info.blocks() - 1] {
             let written = pattern(lba, len);
             let mut read = vec![0; len];
 
@@ -357,7 +350,7 @@ fn the_16_mib_qemu_disk_keeps_a_pattern_in_its_first_and_last_block() {
 fn a_session_gets_one_buffer_within_the_transfer_limit() {
     on_disk(|_, importer| {
         let session = opened(importer, SCRATCH).expect("disk session");
-        let transfer_max = session.info().wait().expect("info call").transfer_max;
+        let transfer_max = session.info().wait().expect("info call").transfer_max();
 
         let oversized = acquired(&session, transfer_max + 1).map(drop);
         let region = acquired(&session, transfer_max).expect("buffer granted");
@@ -404,6 +397,7 @@ fn a_disk_whose_transport_is_held_is_refused() {
         let bus_importer = composition.importer(&[BUS_IMPORT]);
         let _scratch = open_transport(&bus_importer, DeviceType::Block).expect("block transport");
         let _sealed = open_transport(&bus_importer, DeviceType::Block).expect("block transport");
+        let _data = open_transport(&bus_importer, DeviceType::Block).expect("block transport");
 
         let refused = opened(importer, SCRATCH).map(drop);
 
@@ -416,14 +410,14 @@ fn a_serial_selects_its_disk() {
     on_disk(|_, importer| {
         let sealed = opened(importer, SEALED).expect("disk session");
 
-        let blocks = sealed.info().wait().map(|info| info.blocks);
+        let blocks = sealed.info().wait().map(BlockInfo::blocks);
 
         test_harness::check_eq!(blocks, Ok(SEALED_BLOCKS));
     });
 }
 
 #[test_harness::test]
-fn a_request_without_a_serial_among_two_disks_or_with_an_unknown_serial_is_refused() {
+fn a_request_without_a_serial_among_several_disks_or_with_an_unknown_serial_is_refused() {
     on_disk(|_, importer| {
         for disk in [ANY_DISK, ABSENT] {
             let refused = opened(importer, disk).map(drop);
@@ -452,7 +446,7 @@ fn the_readonly_qemu_disk_is_read_only() {
     on_disk(|_, importer| {
         let sealed = opened(importer, SEALED).expect("disk session");
 
-        let read_only = sealed.info().wait().map(|info| info.read_only);
+        let read_only = sealed.info().wait().map(BlockInfo::read_only);
 
         test_harness::check_eq!(read_only, Ok(true));
     });

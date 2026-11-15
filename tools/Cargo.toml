@@ -41,8 +41,10 @@ style-tool = { path = "style" }
 bootstrap-abi = { path = "../lib/bootstrap-abi" }
 component-abi = { path = "../lib/component-abi" }
 ext4 = { path = "../lib/ext4" }
+ext4-test = { path = "../lib/ext4-test" }
 filesystem-abi = { path = "../lib/filesystem-abi" }
 ipc = { path = "../lib/ipc" }
+ipc-test = { path = "../lib/ipc-test" }
 linux-process = { path = "../lib/linux-process" }
 syscall = { path = "../lib/syscall" }
 userland = { path = "../lib/userland" }

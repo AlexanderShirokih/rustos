@@ -88,7 +88,7 @@ impl<C: Channel> Disk<C> {
             return Ok(());
         }
 
-        if kind == RequestKind::Write && self.info.read_only {
+        if kind == RequestKind::Write && self.info.read_only() {
             return Err(BlockError::ReadOnly);
         }
 
@@ -97,7 +97,7 @@ impl<C: Channel> Disk<C> {
         }
 
         // Блок `lba` лежит на диске, поэтому его сектор не превышает ёмкость устройства.
-        let sector = lba * u64::from(self.info.block_size / SECTOR_BYTES);
+        let sector = lba * u64::from(self.info.block_size() / SECTOR_BYTES);
         let reply = self.channel.transfer(kind, sector, region, bytes).await;
 
         self.settle(reply).await
@@ -116,12 +116,12 @@ impl<C: Channel> Disk<C> {
     }
 
     fn span(&self, lba: u64, count: u32, size: u32) -> Result<u32, BlockError> {
-        let bytes = u32::try_from(u64::from(count) * u64::from(self.info.block_size))
+        let bytes = u32::try_from(u64::from(count) * u64::from(self.info.block_size()))
             .ok()
             .filter(|&bytes| bytes <= size)
             .ok_or(BlockError::BufferTooSmall)?;
         let end = lba.checked_add(u64::from(count));
-        if end.is_none_or(|end| end > self.info.blocks) {
+        if end.is_none_or(|end| end > self.info.blocks()) {
             return Err(BlockError::OutOfRange);
         }
 

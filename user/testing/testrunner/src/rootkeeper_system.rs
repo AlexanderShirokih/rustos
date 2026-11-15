@@ -11,7 +11,8 @@ use component_abi::{
 };
 use component_startup::{AnyOf, Attributes, Found, Providers, accept, session};
 use filesystem_abi::{
-    AccessMode, FileSystemError, NodeKind, OpenFlags, file_system, file_system_mount, namespace,
+    AccessMode, FileSystemError, IO_TRANSFER_MAX, NodeKind, OpenFlags, file_system,
+    file_system_mount, namespace,
 };
 use ipc::{CallError, Protocol, wire::IpcError};
 use kernel_objects::{
@@ -36,7 +37,7 @@ use crate::{
         BOOT_PLAN_ENTRY, Composition, Importer, Mounted, ROUTER_NAME, admin, device, drained,
         encoded, image, pause, request, view,
     },
-    filesystem::{IMAGE_FILE, LEAK_ROUNDS, open},
+    filesystem::{IMAGE_FILE, LEAK_ROUNDS, open, walk_directory},
     filesystem_io::IoClient,
     journal_fixture_protocol::{
         END_LINE, END_SOURCE, GAP_MARK, KERNEL_MARK, READY_LINE, REPORT_SEPARATOR, TIME_MARK,
@@ -68,6 +69,8 @@ const OTHER_VIEW: &str = "other";
 const BOOT_VIEW: &str = "boot";
 const NESTED_VIEW: &str = "nested";
 const REORDERED_VIEW: &str = "reordered";
+const DATA_VIEW: &str = "data";
+const EXT4_FS_NAME: &str = "filesystem-ext4";
 const HARDWARE_REQUIREMENT: &str = "hardware";
 const FEATURED_REQUIREMENT: &str = "featured";
 
@@ -84,6 +87,17 @@ const AREA_SCOPE: &str = "/boot/scope-consumer-fixture";
 const STOPPED_LINE: &str = "stopped: failed";
 const DUPLICATE_REFUSED_LINES: [&str; 2] = ["Err(Syscall(AccessDenied))", STOPPED_LINE];
 const TMP_MOUNT: &str = "mount /tmp";
+const NODISK_REFUSED: &str = "mount table line 21 /nodisk: filesystem refused: Remote(Refused)";
+const NODISK_VOLUME_REFUSED: &str =
+    "volume fs=ext4,layout=disk,disk=virtio,serial=absent refused: disk session";
+const DISK_FILE: &str = "/hello.txt";
+const DISK_FILE_BODY: &[u8] = b"hello from the ext4 disk\n";
+const DISK_NESTED_FILE: &str = "/dir/nested.txt";
+const DISK_NESTED_BODY: &[u8] = b"nested on the ext4 disk\n";
+const DISK_LARGE_FILE: &str = "/large.bin";
+const DISK_LARGE_DATA_BYTES: usize = 17 * 4096;
+const DISK_LARGE_HOLE_BYTES: usize = 2 * 4096;
+const DISK_LARGE_BYTES: usize = DISK_LARGE_DATA_BYTES + DISK_LARGE_HOLE_BYTES + 1234;
 
 pub(crate) const COMPONENT_REPLY_TIMEOUT: Timeout = Timeout::from_secs(2);
 const PARENT_REFUSAL_TIMEOUT: Timeout = Timeout::from_secs(1);
@@ -98,6 +112,7 @@ const WATCH_WAIT_TIMEOUT: Timeout = Timeout::from_millis(300);
 const RTC_REPLY_TIMEOUT: Timeout = Timeout::from_secs(15);
 pub(crate) const POLL_INTERVAL: Timeout = Timeout::from_millis(10);
 const RESOLVE_TIMEOUT: Timeout = Timeout::from_secs(5);
+const DISK_MOUNT_TIMEOUT: Timeout = Timeout::from_secs(20);
 const FREED_PREFIX_TIMEOUT: Timeout = Timeout::from_millis(100);
 
 pub(crate) const POLL_ATTEMPTS: usize = 300;
@@ -1849,8 +1864,8 @@ fn malformed_and_unserved_table_lines_are_logged_while_the_rest_mount() {
         RESOLVE_TIMEOUT,
     );
     // Три отказа разбора, монтирования `/tmp`, `/spare` и `/reordered` и отказы строк `/boot`,
-    // `/stuck` и `/crash`. Строка `/boot/spare` ждёт монтирования `/boot`.
-    let router = await_component_lines(ROUTER_NAME, 9);
+    // `/stuck`, `/crash`, `/data` и `/nodisk`. Строка `/boot/spare` ждёт монтирования `/boot`.
+    let router = await_component_lines(ROUTER_NAME, 11);
     let logged = |prefix: &str| router.iter().any(|line| line.starts_with(prefix));
 
     test_harness::check_eq!(tmp, Ok(()));
@@ -1860,6 +1875,121 @@ fn malformed_and_unserved_table_lines_are_logged_while_the_rest_mount() {
     test_harness::check!(logged("mount table line 14: InvalidAttribute"));
     test_harness::check!(logged("mount table line 2 /boot: filesystem refused"));
     test_harness::check!(logged("mount table line 9 /crash: filesystem refused"));
+    finish(composition);
+}
+
+fn disk_scenario() -> (Composition, IoClient) {
+    let (composition, _) = indexed(&[PLATFORM, ROUTER]);
+    let importer = composition.importer(&[view(DATA_VIEW, "/data")]);
+    let volume = resolve(
+        &importer.port::<namespace::Protocol>(DATA_VIEW),
+        "/",
+        DISK_MOUNT_TIMEOUT,
+    )
+    .expect("the ext4 disk is mounted");
+
+    (composition, IoClient::new(volume.client()))
+}
+
+fn disk_file(client: &IoClient, path: &str) -> Result<Vec<u8>, CallError<FileSystemError>> {
+    let opened = client
+        .open(path, AccessMode::Read, OpenFlags::NONE)
+        .wait()?;
+    let mut body = alloc::vec![0; DISK_FILE_BODY.len() + DISK_NESTED_BODY.len()];
+    let read = client.read(opened.fd, 0, &mut body)?;
+    body.truncate(read as usize);
+
+    Ok(body)
+}
+
+#[test_harness::test]
+fn a_file_on_the_ext4_disk_reads_the_bytes_of_its_source() {
+    let (composition, client) = disk_scenario();
+
+    let file = disk_file(&client, DISK_FILE);
+    let nested = disk_file(&client, DISK_NESTED_FILE);
+
+    test_harness::check_eq!(file.as_deref(), Ok(DISK_FILE_BODY));
+    test_harness::check_eq!(nested.as_deref(), Ok(DISK_NESTED_BODY));
+    finish(composition);
+}
+
+fn large_byte(offset: usize) -> u8 {
+    let in_hole =
+        (DISK_LARGE_DATA_BYTES..DISK_LARGE_DATA_BYTES + DISK_LARGE_HOLE_BYTES).contains(&offset);
+
+    if in_hole { 0 } else { (offset % 251) as u8 + 1 }
+}
+
+// Части чтения, на которые сервер делит запрос по пределу передачи диска, попадают к клиенту
+// каждая по своему смещению, а дыра файла читается нулями.
+#[test_harness::test]
+fn a_large_sparse_file_on_the_ext4_disk_reads_its_bytes_at_any_offset() {
+    let (composition, client) = disk_scenario();
+    let opened = open(&client, DISK_LARGE_FILE, AccessMode::Read, OpenFlags::NONE);
+    let tail = DISK_LARGE_DATA_BYTES + DISK_LARGE_HOLE_BYTES - 10;
+
+    for (offset, len, expected) in [
+        (4095, IO_TRANSFER_MAX as usize, IO_TRANSFER_MAX as usize),
+        (DISK_LARGE_DATA_BYTES - 100, 300, 300),
+        (tail, 2000, DISK_LARGE_BYTES - tail),
+    ] {
+        let mut bytes = alloc::vec![0; len];
+        let read = client.read(opened.fd, offset as u64, &mut bytes);
+
+        test_harness::check_eq!(read, Ok(expected as u32));
+        test_harness::check!(
+            bytes
+                .iter()
+                .take(expected)
+                .enumerate()
+                .all(|(index, &byte)| byte == large_byte(offset + index))
+        );
+    }
+    finish(composition);
+}
+
+#[test_harness::test]
+fn the_ext4_disk_root_lists_the_entries_of_its_source() {
+    let (composition, client) = disk_scenario();
+    let root = open(&client, "/", AccessMode::Read, OpenFlags::DIRECTORY);
+    let mut buffer = [0; 512];
+
+    let names = walk_directory(&client, &mut buffer, root.fd);
+
+    test_harness::check!(names.iter().any(|name| name == "hello.txt"));
+    test_harness::check!(names.iter().any(|name| name == "dir"));
+    finish(composition);
+}
+
+#[test_harness::test]
+fn the_ext4_disk_refuses_a_write_and_misses_an_absent_file() {
+    let (composition, client) = disk_scenario();
+
+    let writable = client
+        .open(DISK_FILE, AccessMode::ReadWrite, OpenFlags::NONE)
+        .wait()
+        .map(drop);
+    let absent = disk_file(&client, "/absent.txt");
+
+    test_harness::check_eq!(writable, Err(CallError::Remote(FileSystemError::ReadOnly)));
+    test_harness::check_eq!(absent, Err(CallError::Remote(FileSystemError::NotFound)));
+    finish(composition);
+}
+
+#[test_harness::test]
+fn a_table_line_without_its_disk_is_refused_while_the_disk_line_mounts() {
+    let (composition, _client) = disk_scenario();
+
+    let router = await_component_lines_with_prefix(ROUTER_NAME, NODISK_REFUSED, 1);
+    let server = await_component_lines_with_prefix(EXT4_FS_NAME, NODISK_VOLUME_REFUSED, 1);
+
+    test_harness::check!(router.iter().any(|line| line == NODISK_REFUSED));
+    test_harness::check!(
+        server
+            .iter()
+            .any(|line| line.starts_with(NODISK_VOLUME_REFUSED))
+    );
     finish(composition);
 }
 

@@ -102,6 +102,14 @@ package = "filesystem-ramfs"
 path = "/filesystem-ramfs"
 
 [[programs]]
+package = "filesystem-ext4"
+path = "/filesystem-ext4"
+
+[[programs]]
+package = "driver-virtio-blk"
+path = "/driver-virtio-blk"
+
+[[programs]]
 package = "input-hub"
 path = "/input-hub"
 

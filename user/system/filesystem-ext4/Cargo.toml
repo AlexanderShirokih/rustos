@@ -1,0 +1,36 @@
+[package]
+license = "GPL-3.0-only"
+name = "filesystem-ext4"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[package.metadata.userland]
+stack_size = 65536
+
+[[bin]]
+name = "filesystem-ext4"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+block-abi = { workspace = true }
+component-startup = { workspace = true }
+executor = { workspace = true }
+ext4 = { workspace = true }
+filesystem = { workspace = true }
+filesystem-abi = { workspace = true }
+filesystem-server = { workspace = true }
+ipc = { workspace = true }
+kernel-objects = { workspace = true }
+program-entry = { workspace = true }
+runtime = { workspace = true }
+syscall = { workspace = true }
+
+[build-dependencies]
+userland-build = { workspace = true }
+
+[lints]
+workspace = true

@@ -5,6 +5,8 @@ use core::cell::RefCell;
 
 use filesystem_abi::FileSystemError;
 
+use crate::target::ReadTarget;
+
 /// Ссылка на хранилище байт, действительная внутри одного файлового сервера.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreId(u32);
@@ -33,6 +35,17 @@ pub trait ByteStore {
     /// Копирует байты хранилища со смещения `offset` в `out`. Незнакомое хранилище - `NotFound`,
     /// диапазон за его границей - `NoSpace`.
     fn read(&self, store: StoreId, offset: usize, out: &mut [u8]) -> Result<(), FileSystemError>;
+
+    /// Копирует `len` байт хранилища со смещения `offset` в `target` со смещения `at` одной
+    /// копией. Незнакомое хранилище - `NotFound`, диапазон за его границей - `NoSpace`.
+    fn read_to(
+        &self,
+        store: StoreId,
+        offset: usize,
+        len: usize,
+        target: &dyn ReadTarget,
+        at: usize,
+    ) -> Result<(), FileSystemError>;
 
     /// Копирует `data` в хранилище со смещения `offset`. Незнакомое хранилище - `NotFound`,
     /// диапазон за его границей - `NoSpace`.
@@ -120,6 +133,20 @@ impl ByteStore for HeapByteStore {
         })
     }
 
+    fn read_to(
+        &self,
+        store: StoreId,
+        offset: usize,
+        len: usize,
+        target: &dyn ReadTarget,
+        at: usize,
+    ) -> Result<(), FileSystemError> {
+        let end = offset.checked_add(len).ok_or(FileSystemError::NoSpace)?;
+        self.with_bytes(store, |bytes| {
+            target.put(at, bytes.get(offset..end).ok_or(FileSystemError::NoSpace)?)
+        })
+    }
+
     fn write(&self, store: StoreId, offset: usize, data: &[u8]) -> Result<(), FileSystemError> {
         let end = offset
             .checked_add(data.len())
@@ -192,6 +219,7 @@ pub(crate) mod host {
     use crate::{
         backend::{DirBatch, FileSystemBackend, NodeMetadata},
         node::{NodeId, Window},
+        target::SliceTarget,
     };
 
     pub(crate) struct WithStore<B> {
@@ -257,7 +285,11 @@ pub(crate) mod host {
             offset: u64,
             out: &mut [u8],
         ) -> Result<usize, FileSystemError> {
-            complete(self.backend.read_at(&self.stores, node, offset, out))
+            let len = out.len();
+            complete(
+                self.backend
+                    .read_at(&self.stores, node, offset, len, &SliceTarget::new(out)),
+            )
         }
 
         pub(crate) fn write_at(

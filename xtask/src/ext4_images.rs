@@ -1,10 +1,10 @@
-//! Образы ext4 для host-тестов и seed fuzz-цели. Тома собирают из дерева файлов программы
-//! `mke2fs` и `e2fsck` пакета e2fsprogs.
+//! Образы ext4 из дерева файлов, которые собирают программы e2fsprogs.
 //!
 //! Каталог образов host-тестов передаёт тестам переменная `MOLECULAR_EXT4_FIXTURES` из `[env]`
 //! корневого `.cargo/config.toml`, и путь в ней совпадает с `TEST_IMAGES_DIR`.
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsStr,
     fs,
@@ -14,7 +14,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::shell;
+use crate::{
+    context::{Volume, VolumeFormat, storage_image},
+    shell,
+};
 
 const TEST_IMAGES_DIR: &str = "target/ext4-fixtures";
 const SEED_DIR: &str = "target/ext4-seed";
@@ -27,10 +30,12 @@ const SPARSE_HOLE_BYTES: usize = 8192;
 const CONTIGUOUS_BYTES: usize = 3 * 4096 + 1234;
 const SMALL_BLOCKS_PER_GROUP: &str = "480";
 const LONG_NAME_BYTES: usize = 64;
+const VOLUME_SLACK_BYTES: u64 = 16 * 1024 * 1024;
 
 struct E2fsprogs {
     mke2fs: PathBuf,
     e2fsck: PathBuf,
+    resize2fs: PathBuf,
 }
 
 impl E2fsprogs {
@@ -45,14 +50,18 @@ impl E2fsprogs {
                 .find(|candidate| candidate.is_file())
         };
 
-        match (program("mke2fs"), program("e2fsck")) {
-            (Some(mke2fs), Some(e2fsck)) => Ok(Self { mke2fs, e2fsck }),
-            (Some(mke2fs), None) => bail!(
-                "e2fsck is not in PATH, mke2fs found at {} comes without it: put the sbin \
-                 directory of e2fsprogs first in PATH",
+        match (program("mke2fs"), program("e2fsck"), program("resize2fs")) {
+            (Some(mke2fs), Some(e2fsck), Some(resize2fs)) => Ok(Self {
+                mke2fs,
+                e2fsck,
+                resize2fs,
+            }),
+            (Some(mke2fs), ..) => bail!(
+                "e2fsck or resize2fs is not in PATH, mke2fs found at {} comes without them: put \
+                 the sbin directory of e2fsprogs first in PATH",
                 mke2fs.display()
             ),
-            (None, _) => bail!("mke2fs is not in PATH: install e2fsprogs"),
+            (None, ..) => bail!("mke2fs is not in PATH: install e2fsprogs"),
         }
     }
 
@@ -87,6 +96,16 @@ impl E2fsprogs {
         }
 
         Ok(())
+    }
+
+    fn shrink(&self, image: &Path) -> Result<()> {
+        let mut resize2fs = Command::new(&self.resize2fs);
+        resize2fs.arg("-M").arg(image).stdin(Stdio::null());
+
+        shell::run(
+            &mut resize2fs,
+            &format!("resize2fs for {}", image.display()),
+        )
     }
 }
 
@@ -130,6 +149,49 @@ pub(crate) fn write_test_images(root: &Path) -> Result<()> {
             "^64bit,^metadata_csum",
         ],
     )
+}
+
+pub(crate) fn build_storage(root: &Path, storage: &BTreeMap<String, Volume>) -> Result<()> {
+    if storage.is_empty() {
+        return Ok(());
+    }
+
+    let tools = E2fsprogs::find()?;
+    for (name, volume) in storage {
+        let tree = root.join(&volume.source);
+        let image = root.join(storage_image(name));
+        if image.exists() {
+            fs::remove_file(&image)
+                .with_context(|| format!("Failed to remove {}", image.display()))?;
+        } else if let Some(dir) = image.parent() {
+            create_dir(dir)?;
+        }
+
+        let size = format!("{}K", (tree_bytes(&tree)? * 2 + VOLUME_SLACK_BYTES) / 1024);
+        match volume.format {
+            VolumeFormat::Ext4 => {
+                tools.build_volume(&tree, &image, &size, &["-b", "4096"])?;
+                tools.shrink(&image)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn tree_bytes(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        total += if metadata.is_dir() {
+            tree_bytes(&entry.path())?
+        } else {
+            metadata.len()
+        };
+    }
+
+    Ok(total)
 }
 
 pub(crate) fn fuzz_seed(root: &Path) -> Result<Vec<u8>> {
@@ -183,7 +245,13 @@ fn create_dir(dir: &Path) -> Result<()> {
 mod tests {
     use std::env;
 
+    use ext4::Volume as Ext4Volume;
+    use ext4_test::MemorySource;
+    use ipc_test::complete;
+
     use super::*;
+
+    const ROOT_INODE: u32 = 2;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!("xtask-e2fsprogs-{name}-{}", std::process::id()));
@@ -217,5 +285,39 @@ mod tests {
         );
 
         fs::remove_dir_all(partial).unwrap();
+    }
+
+    #[test]
+    fn a_storage_volume_holds_its_directory_in_a_minimal_image() {
+        let root = temp_dir("storage");
+        let tree = root.join("tree");
+        create_dir(&tree.join("dir")).unwrap();
+        fs::write(tree.join("hello.txt"), b"hello\n").unwrap();
+        fs::write(tree.join("dir/nested.txt"), b"nested\n").unwrap();
+        let storage = BTreeMap::from([(
+            String::from("data"),
+            Volume {
+                format: VolumeFormat::Ext4,
+                source: PathBuf::from("tree"),
+            },
+        )]);
+
+        build_storage(&root, &storage).unwrap();
+        build_storage(&root, &storage).unwrap();
+        let image = fs::read(root.join(storage_image("data"))).unwrap();
+        let volume = complete(Ext4Volume::open(MemorySource::new(image.clone(), 512))).unwrap();
+        let directory = complete(volume.inode(ROOT_INODE)).unwrap();
+        let hello = complete(volume.find(&directory, b"hello.txt")).unwrap();
+        let nested = complete(volume.find(&directory, b"dir")).unwrap();
+
+        assert!(hello.is_some());
+        assert!(nested.is_some());
+        assert!(
+            u64::try_from(image.len()).unwrap() < VOLUME_SLACK_BYTES,
+            "{}",
+            image.len()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

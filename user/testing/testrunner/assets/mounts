@@ -15,3 +15,7 @@ relative fs=ram
 
 # Пары строки `/spare` в обратном порядке: путь получает то же дерево, что `/spare`.
 /reordered label=spare,fs=ram
+
+# Том ext4 диска `data` и строка диска, которого нет у машины.
+/data fs=ext4,layout=disk,disk=virtio,serial=data
+/nodisk fs=ext4,layout=disk,disk=virtio,serial=absent

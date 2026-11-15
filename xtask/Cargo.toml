@@ -19,5 +19,10 @@ linux-process = { workspace = true }
 userland-image-tool = { workspace = true }
 style-tool = { workspace = true }
 
+[dev-dependencies]
+ext4 = { workspace = true }
+ext4-test = { workspace = true }
+ipc-test = { workspace = true }
+
 [lints]
 workspace = true

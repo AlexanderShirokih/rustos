@@ -27,6 +27,7 @@ members = [
     "system/driver-virtio-rng",
     "system/entropy",
     "system/filesystem-imagefs",
+    "system/filesystem-ext4",
     "system/filesystem-ramfs",
     "system/i2c-qup",
     "system/input-hub",

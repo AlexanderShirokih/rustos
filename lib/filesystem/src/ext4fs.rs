@@ -2,13 +2,14 @@
 
 use core::{ops::ControlFlow, str};
 
-use ext4::{BlockSource, Entry, Ext4Error, Inode, Kind, Volume};
+use ext4::{BlockSource, Entry, Ext4Error, Inode, Kind, Target, Volume};
 use filesystem_abi::{Component, DirCursor, DirEntry, FileSystemError, Listed, NodeKind, Path};
 
 use crate::{
     backend::{DirBatch, FileSystemBackend, NodeMetadata},
     node::{NodeId, Window},
     store::ByteStore,
+    target::ReadTarget,
 };
 
 const ROOT: NodeId = NodeId::from_raw(2);
@@ -74,7 +75,11 @@ impl<S: BlockSource> Ext4FileSystem<S> {
 }
 
 #[allow(clippy::unused_async_trait_impl)]
-impl<S: BlockSource> FileSystemBackend for Ext4FileSystem<S> {
+impl<S> FileSystemBackend for Ext4FileSystem<S>
+where
+    S: BlockSource,
+    for<'a> dyn ReadTarget + 'a: Target<S::Buffer>,
+{
     fn is_mutable(&self) -> bool {
         false
     }
@@ -229,10 +234,14 @@ impl<S: BlockSource> FileSystemBackend for Ext4FileSystem<S> {
         _stores: &dyn ByteStore,
         node: NodeId,
         offset: u64,
-        out: &mut [u8],
+        len: usize,
+        target: &dyn ReadTarget,
     ) -> Result<usize, FileSystemError> {
         let inode = self.inode(node).await?;
-        self.volume.read(&inode, offset, out).await.map_err(refusal)
+        self.volume
+            .read_to(&inode, offset, len, target)
+            .await
+            .map_err(refusal)
     }
 }
 

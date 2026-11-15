@@ -8,7 +8,7 @@
 use core::ops::ControlFlow;
 use std::collections::BTreeSet;
 
-use ext4::{BlockSource, DeviceError, Kind, Volume};
+use ext4::{BlockSource, DeviceError, Kind, Target, Volume};
 use ipc_test::complete;
 use libfuzzer_sys::fuzz_target;
 
@@ -23,23 +23,42 @@ struct InputSource<'a>(&'a [u8]);
 
 #[allow(clippy::unused_async_trait_impl)]
 impl BlockSource for InputSource<'_> {
+    type Buffer = [u8];
+
     fn block_size(&self) -> u32 {
         SOURCE_BLOCK_SIZE
     }
 
     async fn read(&self, lba: u64, out: &mut [u8]) -> Result<(), DeviceError> {
+        out.copy_from_slice(self.span(lba, 0, out.len())?);
+
+        Ok(())
+    }
+
+    async fn read_to<T: Target<[u8]> + ?Sized>(
+        &self,
+        lba: u64,
+        skip: usize,
+        len: usize,
+        target: &T,
+        at: usize,
+    ) -> Result<(), DeviceError> {
+        target.put(at, self.span(lba, skip, len)?, 0, len)
+    }
+}
+
+impl InputSource<'_> {
+    fn span(&self, lba: u64, skip: usize, len: usize) -> Result<&[u8], DeviceError> {
         let start = usize::try_from(lba)
             .ok()
             .and_then(|lba| lba.checked_mul(SOURCE_BLOCK_SIZE as usize))
+            .and_then(|start| start.checked_add(skip))
             .ok_or(DeviceError)?;
-        let bytes = start
-            .checked_add(out.len())
+
+        start
+            .checked_add(len)
             .and_then(|end| self.0.get(start..end))
-            .ok_or(DeviceError)?;
-
-        out.copy_from_slice(bytes);
-
-        Ok(())
+            .ok_or(DeviceError)
     }
 }
 

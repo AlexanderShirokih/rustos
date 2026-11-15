@@ -22,6 +22,7 @@ mod race;
 mod shell;
 mod similarity;
 mod sources;
+mod spec;
 mod std_src;
 mod style;
 mod third_party;

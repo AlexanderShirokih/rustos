@@ -65,7 +65,7 @@ fn hal_cargo(ctx: &BuildContext, subcommand: &str, features: &str) -> Command {
     // cargo objcopy разбирает аргументы своим парсером и не поддерживает --manifest-path,
     // поэтому платформенный workspace задаётся рабочим каталогом.
     cmd.current_dir(&ctx.platform_dir)
-        .env("DEVICE_SPEC", &ctx.spec_path)
+        .env("DEVICE_SPEC", &ctx.resolved_spec)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     cmd
