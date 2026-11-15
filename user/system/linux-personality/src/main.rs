@@ -26,7 +26,7 @@ use linux_personality_abi::{linux, linux_process};
 use rtc_abi::rtc;
 use syscall::{Handle, kind};
 
-use crate::server::{Handler, Server};
+use crate::server::{Handler, ROOT_SESSION_TIMEOUT, Server, root_session};
 
 component_manifest! {
     struct PersonalityStartup {
@@ -44,6 +44,7 @@ enum Stopped {
     Kernel(kernel_objects::Error),
     Startup(component_startup::StartupError),
     Image,
+    Namespace,
     ClientsClosed,
     ProcessesClosed,
 }
@@ -54,6 +55,7 @@ impl fmt::Display for Stopped {
             Self::Kernel(error) => error.fmt(formatter),
             Self::Startup(error) => error.fmt(formatter),
             Self::Image => formatter.write_str("linux-handler not found in the image"),
+            Self::Namespace => formatter.write_str("namespace root session refused"),
             Self::ClientsClosed => formatter.write_str("client port closed"),
             Self::ProcessesClosed => formatter.write_str("process port closed"),
         }
@@ -95,9 +97,16 @@ fn run(parent: Handle<kind::Port>) -> Result<(), Stopped> {
 
     executor.block_on(async {
         let handler = find_handler(&requirements.image).await?;
-        let files = FileSystem::new(requirements.namespace.open_async().await?);
+        let namespace = requirements
+            .namespace
+            .open_async()
+            .await?
+            .client()
+            .with_wait(ROOT_SESSION_TIMEOUT);
+        let files = FileSystem::new(root_session(&namespace).ok_or(Stopped::Namespace)?);
         let server = Rc::new(Server::new(
             handler,
+            namespace,
             files,
             clients.clone(),
             processes.clone(),

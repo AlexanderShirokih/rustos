@@ -5,9 +5,6 @@
 //! и закрывает узел. `open` переводит режим доступа, `O_CREAT`, `O_EXCL`, `O_TRUNC` и
 //! `O_APPEND` в способ открытия `posix`.
 //! `O_CLOEXEC`, `O_NOCTTY`, `O_NONBLOCK` и `O_SYNC` вызов пропускает, иной бит даёт `EINVAL`.
-//!
-//! Размер для `SEEK_END` и `fstat` файловая система отдаёт только дескриптору с правом чтения,
-//! и на дескрипторе без него оба вызова дают `EBADF`.
 
 use core::{
     ffi::{c_char, c_int, c_void},
@@ -111,12 +108,7 @@ fn open_options(flags: c_int) -> Result<OpenOptions, Errno> {
     }
 
     let set = |flag: c_int| flags & flag != 0;
-    // `O_EXCL` без `O_CREAT` действия не имеет.
-    let creation = match (set(c_library_o_creat), set(c_library_o_excl)) {
-        (false, _) => Creation::Existing,
-        (true, false) => Creation::Create,
-        (true, true) => Creation::CreateNew,
-    };
+    let creation = Creation::of(set(c_library_o_creat), set(c_library_o_excl));
 
     Ok(OpenOptions {
         access: access_mode(flags)?,

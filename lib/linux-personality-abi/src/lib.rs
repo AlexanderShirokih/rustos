@@ -11,5 +11,6 @@ mod protocol;
 
 pub use launch::{LaunchBlock, Strings, encode_request};
 pub use protocol::{
-    OUTPUT_FRAME_MAX, OutputStream, SpawnError, StartError, WaitError, linux, linux_process,
+    FilesystemError, OUTPUT_FRAME_MAX, OutputStream, SpawnError, StartError, WaitError, linux,
+    linux_process,
 };

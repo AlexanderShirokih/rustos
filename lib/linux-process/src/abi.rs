@@ -6,6 +6,9 @@ pub const ENOSYS: u64 = 38;
 /// Номер `errno` указателя вне памяти процесса.
 pub const EFAULT: u64 = 14;
 
+/// Номер `errno` пути длиннее предела.
+pub const ENAMETOOLONG: u64 = 36;
+
 /// Номер `errno` операции терминала над объектом, который терминалом не является.
 pub const ENOTTY: u64 = 25;
 
@@ -19,11 +22,15 @@ const SIGSEGV: u8 = 11;
 const SIGNAL_EXIT_BASE: u8 = 128;
 
 const AARCH64_IOCTL: u64 = 29;
+const AARCH64_OPENAT: u64 = 56;
 const AARCH64_CLOSE: u64 = 57;
+const AARCH64_LSEEK: u64 = 62;
 const AARCH64_READ: u64 = 63;
 const AARCH64_WRITE: u64 = 64;
 const AARCH64_READV: u64 = 65;
 const AARCH64_WRITEV: u64 = 66;
+const AARCH64_NEWFSTATAT: u64 = 79;
+const AARCH64_FSTAT: u64 = 80;
 const AARCH64_EXIT: u64 = 93;
 const AARCH64_EXIT_GROUP: u64 = 94;
 const AARCH64_SET_TID_ADDRESS: u64 = 96;
@@ -65,11 +72,15 @@ pub mod auxv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Ioctl,
+    Openat,
     Close,
+    Lseek,
     Read,
     Write,
     Readv,
     Writev,
+    Newfstatat,
+    Fstat,
     Exit,
     ExitGroup,
     SetTidAddress,
@@ -108,11 +119,15 @@ impl Call {
     pub const fn from_number(number: u64) -> Option<Self> {
         match number {
             AARCH64_IOCTL => Some(Self::Ioctl),
+            AARCH64_OPENAT => Some(Self::Openat),
             AARCH64_CLOSE => Some(Self::Close),
+            AARCH64_LSEEK => Some(Self::Lseek),
             AARCH64_READ => Some(Self::Read),
             AARCH64_WRITE => Some(Self::Write),
             AARCH64_READV => Some(Self::Readv),
             AARCH64_WRITEV => Some(Self::Writev),
+            AARCH64_NEWFSTATAT => Some(Self::Newfstatat),
+            AARCH64_FSTAT => Some(Self::Fstat),
             AARCH64_EXIT => Some(Self::Exit),
             AARCH64_EXIT_GROUP => Some(Self::ExitGroup),
             AARCH64_SET_TID_ADDRESS => Some(Self::SetTidAddress),
@@ -220,6 +235,10 @@ mod tests {
         assert_eq!(Call::from_number(222), Some(Call::Mmap));
         assert_eq!(Call::from_number(226), Some(Call::Mprotect));
         assert_eq!(Call::from_number(278), Some(Call::Getrandom));
+        assert_eq!(Call::from_number(56), Some(Call::Openat));
+        assert_eq!(Call::from_number(62), Some(Call::Lseek));
+        assert_eq!(Call::from_number(79), Some(Call::Newfstatat));
+        assert_eq!(Call::from_number(80), Some(Call::Fstat));
         assert_eq!(Call::from_number(172), None);
     }
 

@@ -12,19 +12,20 @@ use core::cell::RefCell;
 use ::linux_process::Placement;
 use component_startup::{Import, MintedSession, SessionError, SessionPort};
 use executor::PortChannel;
-use filesystem_abi::{AccessMode, FileSystemError, OpenFlags, Path};
+use filesystem_abi::{AccessMode, FileSystemError, OpenFlags, Path, namespace};
 use filesystem_client::{Failure, FileSystem, FileSystemEnvironment, OpenNode};
 use ipc::{IntoWireValue, wire::Cap};
 use kernel_objects::{
     Delivery, IssuedHandle, Mapping, MemoryRegion, Port, Process, ReadOnlyMapping, Resource,
-    SessionTransport,
+    Session, SessionTransport,
 };
 use linux_personality_abi::{
-    LaunchBlock, OutputStream, SpawnError, StartError, WaitError, linux, linux_process,
+    FilesystemError, LaunchBlock, OutputStream, SpawnError, StartError, WaitError, linux,
+    linux_process,
 };
 use log_abi::{LOG_MESSAGE_MAX, LineAssembler, Utf8Assembler};
 use rtc_abi::rtc;
-use runtime::{MemoryAccess, UserMemFlags, log_fmt};
+use runtime::{MemoryAccess, Timeout, UserMemFlags, log_fmt};
 use syscall::{MAX_PROCESS_NAME_LEN, ProcessName, SIGNALED, WaitItem, kind};
 use userland::{DecodedProgram, USERLAND_PAGE_SIZE, decode_program};
 use userland_image::{COMPONENT_PROGRAM_NAME, entry_name};
@@ -33,6 +34,9 @@ use userland_loader::{ImagePages, load_program};
 type Files = FileSystem<FileSystemEnvironment>;
 
 type Clock = rtc::Client<PortChannel<SessionTransport>>;
+type Namespace = namespace::Client<SessionTransport>;
+
+pub(crate) const ROOT_SESSION_TIMEOUT: Timeout = Timeout::from_secs(2);
 
 const HANDLER_DIRECTORY: &str = "/linux-handler";
 
@@ -53,6 +57,7 @@ pub(crate) struct Handler {
 
 pub(crate) struct Server {
     handler: Handler,
+    namespace: Namespace,
     files: RefCell<Files>,
     clients: Rc<SessionPort>,
     processes: Rc<SessionPort>,
@@ -132,6 +137,7 @@ impl Output {
 impl Server {
     pub(crate) fn new(
         handler: Handler,
+        namespace: Namespace,
         files: Files,
         clients: Rc<SessionPort>,
         processes: Rc<SessionPort>,
@@ -140,6 +146,7 @@ impl Server {
     ) -> Self {
         Self {
             handler,
+            namespace,
             files: RefCell::new(files),
             clients,
             processes,
@@ -300,6 +307,16 @@ impl linux_process::Service<Delivery> for Server {
             .ok_or(StartError::Taken)
     }
 
+    fn filesystem(
+        &self,
+        _frame: &Delivery,
+    ) -> impl IntoWireValue<
+        Delivery,
+        Read = Result<ipc::wire::Session<namespace::Protocol>, FilesystemError>,
+    > {
+        root_session(&self.namespace).ok_or(FilesystemError::Unavailable)
+    }
+
     fn unknown_call(&self, frame: &Delivery, number: u64) {
         let first = self
             .table
@@ -338,6 +355,14 @@ fn log_output(pid: u64, stream: OutputStream, line: &str) {
         OutputStream::Stderr => "stderr",
     };
     log_fmt(format_args!("pid {pid} {name}: {line}"));
+}
+
+pub(crate) fn root_session(namespace: &Namespace) -> Option<Session<namespace::Protocol>> {
+    namespace
+        .open_root(Path::ROOT.as_str())
+        .wait()
+        .ok()
+        .map(Session::from_session)
 }
 
 fn read_all(node: &mut OpenNode<FileSystemEnvironment>) -> Result<Vec<u8>, SpawnError> {

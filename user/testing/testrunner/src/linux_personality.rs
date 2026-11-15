@@ -11,7 +11,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 use bootstrap_abi::{ImageError, bootstrap, image};
 use component_startup::Attributes;
-use filesystem_abi::namespace;
+use filesystem_abi::{NodeKind, namespace};
 use ipc::{CallError, IntoWireValue, Listener as _, Protocol as _, wire::Cap};
 use kernel_objects::{Delivery, Mapping, MemoryRegion, Port, Resource, Session};
 use linux_personality_abi::{SpawnError, WaitError, encode_request, linux};
@@ -21,7 +21,7 @@ use syscall::{Rights, kind};
 
 use crate::{
     composition::pause,
-    filesystem::root_view,
+    filesystem::{connect, ram_session, root_view},
     fixture::{process_bytes, program},
     log_relay::{
         LINUX_PERSONALITY_BADGE, ScenarioLogSessions, SharedSourceNames,
@@ -38,8 +38,10 @@ const HELLO: &str = "/boot/testrunner/guests/hello";
 const STDIO: &str = "/boot/testrunner/guests/stdio";
 const MEMORY: &str = "/boot/testrunner/guests/memory";
 const TIME: &str = "/boot/testrunner/guests/time";
+const FILES: &str = "/boot/testrunner/guests/files";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
+const GUEST_FILE: &str = "/linux-guest-file";
 
 const GUEST_ENVIRONMENT: &str = "GUEST_NAME=start";
 const UNKNOWN_CALL_NUMBER: u64 = 4095;
@@ -398,4 +400,33 @@ fn linux_realtime_follows_the_machine_clock() {
     test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
     drop(stand);
     clock.finish();
+}
+
+#[test_harness::test]
+fn linux_files_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in [
+        "read",
+        "missing",
+        "reuse",
+        "not-directory",
+        "directory",
+        "metadata",
+        "random",
+        "zero",
+        "null",
+    ] {
+        let pid = stand.spawn_when_free(FILES, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+
+    let path = format!("/tmp{GUEST_FILE}");
+    for mode in ["write", "end", "vectors", "write-only"] {
+        let pid = stand.spawn_when_free(FILES, &[mode, &path]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+    connect(ram_session())
+        .unlink(GUEST_FILE, NodeKind::File)
+        .wait()
+        .expect("guest file removed");
 }

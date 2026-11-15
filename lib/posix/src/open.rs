@@ -12,6 +12,18 @@ pub enum Creation {
     CreateNew,
 }
 
+impl Creation {
+    /// Действие с именем по признакам `O_CREAT` и `O_EXCL`. `O_EXCL` без `O_CREAT` действия не
+    /// имеет.
+    pub const fn of(create: bool, exclusive: bool) -> Self {
+        match (create, exclusive) {
+            (false, _) => Self::Existing,
+            (true, false) => Self::Create,
+            (true, true) => Self::CreateNew,
+        }
+    }
+}
+
 /// Способ открытия файла задаёт режим доступа, действие с именем и признаки `O_TRUNC` и
 /// `O_APPEND`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,5 +51,17 @@ impl OpenOptions {
         }
 
         flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_acts_only_together_with_create() {
+        assert_eq!(Creation::of(false, true), Creation::Existing);
+        assert_eq!(Creation::of(true, false), Creation::Create);
+        assert_eq!(Creation::of(true, true), Creation::CreateNew);
     }
 }

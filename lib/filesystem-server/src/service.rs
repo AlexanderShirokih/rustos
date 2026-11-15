@@ -408,7 +408,6 @@ impl<B: FileSystemBackend + 'static> Serving<'_, B> {
         let client = client_of(delivery)?;
         let (volume, open_node) =
             self.state(|state| Ok((state.volume, state.sessions.get_mut(client)?.get(fd)?)))?;
-        let open_node = readable(open_node)?;
         let (backend, _) = self.parts()?;
         let metadata = backend.metadata(open_node.node).await?;
 

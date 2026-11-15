@@ -1,3 +1,4 @@
+use filesystem_abi::namespace;
 use syscall::kind;
 
 ipc::wire_enum! {
@@ -30,6 +31,15 @@ ipc::wire_enum! {
     pub enum StartError {
         /// Регион запуска уже выдан.
         Taken = 1,
+    }
+}
+
+ipc::wire_enum! {
+    /// Отказ выдачи сессии пространства имён обработчику.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FilesystemError {
+        /// Сервер не получил сессию у маршрутизатора имён.
+        Unavailable = 1,
     }
 }
 
@@ -73,6 +83,10 @@ ipc::protocol! {
 
         /// Регион только для чтения с блоком запуска и байтами программы.
         call fn start() -> own Result<ipc::wire::Cap<kind::MemoryRegion>, StartError>;
+
+        /// Сессия корня пространства имён для открытия файлов гостем.
+        call fn filesystem()
+            -> own Result<ipc::wire::Session<namespace::Protocol>, crate::FilesystemError>;
 
         /// Гость сделал вызов с номером `number`, которого обработчик не реализует.
         cast fn unknown_call(number: u64);

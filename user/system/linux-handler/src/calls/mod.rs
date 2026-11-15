@@ -1,5 +1,6 @@
 //! Вызовы Linux по областям. Вызов возвращает результат либо номер `errno` отказа.
 
+mod files;
 mod io;
 mod memory;
 mod process;
@@ -31,5 +32,9 @@ pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result
         Call::Nanosleep => time::nanosleep(first),
         Call::ClockNanosleep => time::clock_nanosleep(guest, first, second, third),
         Call::Getrandom => time::getrandom(first, second, third),
+        Call::Openat => files::openat(guest, first, second, third),
+        Call::Lseek => files::lseek(first, second, third),
+        Call::Fstat => files::fstat(first, second),
+        Call::Newfstatat => files::newfstatat(guest, first, second, third, fourth),
     }
 }

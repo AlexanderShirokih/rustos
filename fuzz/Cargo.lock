@@ -171,6 +171,7 @@ name = "linux-process"
 version = "0.1.0"
 dependencies = [
  "elf",
+ "filesystem-abi",
  "io",
  "posix",
  "syscall",

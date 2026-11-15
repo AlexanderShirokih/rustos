@@ -2964,6 +2964,8 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 name = "linux-handler"
 version = "0.1.0"
 dependencies = [
+ "filesystem-abi",
+ "filesystem-client",
  "io",
  "kernel-objects",
  "linux-personality-abi",
@@ -3004,6 +3006,7 @@ dependencies = [
 name = "linux-personality-abi"
 version = "0.1.0"
 dependencies = [
+ "filesystem-abi",
  "ipc",
  "syscall",
 ]
@@ -3013,6 +3016,7 @@ name = "linux-process"
 version = "0.1.0"
 dependencies = [
  "elf",
+ "filesystem-abi",
  "io",
  "posix",
  "syscall",

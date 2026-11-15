@@ -1,18 +1,39 @@
 //! Таблица дескрипторов гостя.
 
-use ::linux_process::errno;
+use alloc::boxed::Box;
+
+use ::linux_process::{Device, errno};
+use filesystem_abi::AccessMode;
+use filesystem_client::FileSystemEnvironment;
 use linux_personality_abi::OutputStream;
-use posix::{DescriptorTable, Errno};
+use posix::{Description, DescriptorTable, Errno};
 use spin::Mutex;
 
 const DESCRIPTORS_MAX: usize = 1024;
 
 static TABLE: Mutex<DescriptorTable<Open>> = Mutex::new(DescriptorTable::new(DESCRIPTORS_MAX));
 
-#[derive(Clone, Copy)]
 pub(crate) enum Open {
     Input,
     Output(OutputStream),
+    File(Box<File>),
+    Device(Device, AccessMode),
+}
+
+pub(crate) struct File {
+    pub(crate) description: Description<FileSystemEnvironment>,
+    pub(crate) access: AccessMode,
+}
+
+impl Open {
+    pub(crate) fn access(&self) -> AccessMode {
+        match self {
+            Self::Input => AccessMode::Read,
+            Self::Output(_) => AccessMode::Write,
+            Self::File(file) => file.access,
+            Self::Device(_, access) => *access,
+        }
+    }
 }
 
 pub(crate) fn open_standard() -> Result<(), Errno> {
@@ -28,20 +49,27 @@ pub(crate) fn open_standard() -> Result<(), Errno> {
     Ok(())
 }
 
-pub(crate) fn get(descriptor: u64) -> Result<Open, u64> {
+pub(crate) fn insert(open: Open) -> Result<u64, u64> {
+    let number = TABLE.lock().insert(open).map_err(errno)?;
+
+    u64::try_from(number).map_err(|_| errno(Errno::TooManyFiles))
+}
+
+pub(crate) fn with<T>(
+    descriptor: u64,
+    operation: impl FnOnce(&mut Open) -> Result<T, u64>,
+) -> Result<T, u64> {
     let number = number(descriptor)?;
 
-    TABLE.lock().get_mut(number).copied().map_err(errno)
+    operation(TABLE.lock().get_mut(number).map_err(errno)?)
 }
 
 pub(crate) fn close(descriptor: u64) -> Result<(), u64> {
     let number = number(descriptor)?;
+    // Узел закрывается вызовом к серверу после снятия замка таблицы.
+    let removed = TABLE.lock().remove(number);
 
-    TABLE
-        .lock()
-        .remove(number)
-        .map(drop)
-        .ok_or(errno(Errno::BadDescriptor))
+    removed.map(drop).ok_or(errno(Errno::BadDescriptor))
 }
 
 fn number(descriptor: u64) -> Result<usize, u64> {

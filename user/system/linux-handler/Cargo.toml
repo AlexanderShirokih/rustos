@@ -16,6 +16,8 @@ test = false
 bench = false
 
 [dependencies]
+filesystem-abi = { workspace = true }
+filesystem-client = { workspace = true }
 io = { workspace = true }
 kernel-objects = { workspace = true }
 linux-personality-abi = { workspace = true }

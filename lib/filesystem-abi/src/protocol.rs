@@ -84,8 +84,7 @@ ipc::protocol! {
         /// длина сверх предела файловой системы - `NoSpace`.
         call async fn set_size(fd: NodeDescriptor, size: u64) -> Result<u32, FileSystemError>;
 
-        /// Отдаёт метаданные узла, закреплённого за дескриптором. Дескриптор без права чтения -
-        /// `WrongMode`.
+        /// Отдаёт метаданные узла, закреплённого за дескриптором, в любом режиме доступа.
         call async fn stat(fd: NodeDescriptor) -> Result<NodeInfo, FileSystemError>;
 
         /// Переносит узел из `from` под имя `to` внутри монтирования. Занятое имя `to` перенос

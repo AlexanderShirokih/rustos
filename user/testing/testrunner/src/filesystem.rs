@@ -1435,8 +1435,8 @@ fn filesystem_holds_a_descriptor_to_its_mode() {
     let read = client.read(opened.fd, 0, &mut buffer[..4]);
     test_harness::check_eq!(read, Err(CallError::Remote(FileSystemError::WrongMode)));
 
-    let stated = client.stat(opened.fd).wait();
-    test_harness::check_eq!(stated, Err(CallError::Remote(FileSystemError::WrongMode)));
+    let stated = client.stat(opened.fd).wait().map(|info| info.size);
+    test_harness::check_eq!(stated, Ok(payload.len() as u64));
 
     let window = client.backing_memory(opened.fd).wait();
     test_harness::check_eq!(

@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod abi;
+mod files;
 mod load;
 mod mapping;
 mod mmap;
@@ -23,7 +24,13 @@ mod program;
 mod stack;
 mod time;
 
-pub use abi::{Call, EFAULT, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno};
+pub use abi::{
+    Call, EFAULT, ENAMETOOLONG, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno,
+};
+pub use files::{
+    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, Device, NodeClass, Opening, Stat, is_current_directory,
+    open_options, whence,
+};
 pub use load::{AlignedLoad, aligned_load};
 pub use mapping::{Mapping, MappingError, MappingTable};
 pub use mmap::{EACCES, ENODEV, MapFlags, ProtectionError};
