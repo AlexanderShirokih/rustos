@@ -172,6 +172,17 @@ impl<B: Clone> MappingTable<B> {
         MemoryRange::new(start, size).filter(|pages| area.contains_range(pages))
     }
 
+    /// Есть ли в таблице запись, в которую попадает `address`, включая запись с правами
+    /// [`Access::None`].
+    pub fn contains_address(&self, address: u64) -> bool {
+        let index = self
+            .entries
+            .partition_point(|entry| entry.pages.end().get() <= address);
+        self.entries
+            .get(index)
+            .is_some_and(|entry| entry.pages.start().get() <= address)
+    }
+
     /// Лежит ли каждый байт диапазона в записи, права которой дают чтение, а при `write` -
     /// запись.
     pub fn allows(&self, address: u64, length: u64, write: bool) -> bool {
@@ -353,6 +364,10 @@ mod tests {
         assert!(!table.allows(0x1_0ff0, 0x20, true));
         assert!(!table.allows(0x1_1ff0, 0x20, false));
         assert!(!table.allows(0x1_2ff0, 0x20, false));
+        assert!(table.contains_address(0x1_0000));
+        assert!(table.contains_address(0x1_2fff));
+        assert!(!table.contains_address(0x1_3000));
+        assert!(!table.contains_address(0));
         assert!(!table.allows(0, 8, false));
         assert!(!table.allows(u64::MAX, 2, false));
     }

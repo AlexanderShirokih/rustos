@@ -1,5 +1,9 @@
 use posix::Errno;
 
+use crate::{
+    ILL_ILLOPC, InfoDetail, SEGV_ACCERR, SEGV_MAPERR, SI_KERNEL, Signal, SignalInfo, TRAP_BRKPT,
+};
+
 /// Номер `errno` вызова без реализации.
 pub const ENOSYS: u64 = 38;
 
@@ -14,12 +18,6 @@ pub const ENOTTY: u64 = 25;
 
 /// Предел элементов `iovec` одного вызова.
 pub const IO_VECTORS_MAX: usize = 1024;
-
-const SIGILL: u8 = 4;
-const SIGTRAP: u8 = 5;
-const SIGSEGV: u8 = 11;
-
-const SIGNAL_EXIT_BASE: u8 = 128;
 
 const AARCH64_IOCTL: u64 = 29;
 const AARCH64_OPENAT: u64 = 56;
@@ -38,7 +36,17 @@ const AARCH64_NANOSLEEP: u64 = 101;
 const AARCH64_CLOCK_GETTIME: u64 = 113;
 const AARCH64_CLOCK_GETRES: u64 = 114;
 const AARCH64_CLOCK_NANOSLEEP: u64 = 115;
+const AARCH64_KILL: u64 = 129;
+const AARCH64_TKILL: u64 = 130;
+const AARCH64_TGKILL: u64 = 131;
+const AARCH64_SIGALTSTACK: u64 = 132;
+const AARCH64_RT_SIGACTION: u64 = 134;
+const AARCH64_RT_SIGPROCMASK: u64 = 135;
+const AARCH64_RT_SIGPENDING: u64 = 136;
+const AARCH64_RT_SIGRETURN: u64 = 139;
 const AARCH64_GETTIMEOFDAY: u64 = 169;
+const AARCH64_GETPID: u64 = 172;
+const AARCH64_GETTID: u64 = 178;
 const AARCH64_BRK: u64 = 214;
 const AARCH64_MUNMAP: u64 = 215;
 const AARCH64_MMAP: u64 = 222;
@@ -88,7 +96,17 @@ pub enum Call {
     ClockGettime,
     ClockGetres,
     ClockNanosleep,
+    Kill,
+    Tkill,
+    Tgkill,
+    Sigaltstack,
+    RtSigaction,
+    RtSigprocmask,
+    RtSigpending,
+    RtSigreturn,
     Gettimeofday,
+    Getpid,
+    Gettid,
     Getrandom,
     Brk,
     Munmap,
@@ -135,7 +153,17 @@ impl Call {
             AARCH64_CLOCK_GETTIME => Some(Self::ClockGettime),
             AARCH64_CLOCK_GETRES => Some(Self::ClockGetres),
             AARCH64_CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
+            AARCH64_KILL => Some(Self::Kill),
+            AARCH64_TKILL => Some(Self::Tkill),
+            AARCH64_TGKILL => Some(Self::Tgkill),
+            AARCH64_SIGALTSTACK => Some(Self::Sigaltstack),
+            AARCH64_RT_SIGACTION => Some(Self::RtSigaction),
+            AARCH64_RT_SIGPROCMASK => Some(Self::RtSigprocmask),
+            AARCH64_RT_SIGPENDING => Some(Self::RtSigpending),
+            AARCH64_RT_SIGRETURN => Some(Self::RtSigreturn),
             AARCH64_GETTIMEOFDAY => Some(Self::Gettimeofday),
+            AARCH64_GETPID => Some(Self::Getpid),
+            AARCH64_GETTID => Some(Self::Gettid),
             AARCH64_BRK => Some(Self::Brk),
             AARCH64_MUNMAP => Some(Self::Munmap),
             AARCH64_MMAP => Some(Self::Mmap),
@@ -167,18 +195,33 @@ impl IoVector {
 }
 
 impl Fault {
-    /// Номер сигнала Linux.
-    pub const fn signal(self) -> u8 {
+    /// Сигнал Linux для этого исключения.
+    pub const fn linux_signal(self) -> Signal {
         match self {
-            Self::MemoryAccess | Self::Other => SIGSEGV,
-            Self::UndefinedInstruction => SIGILL,
-            Self::Breakpoint => SIGTRAP,
+            Self::MemoryAccess | Self::Other => Signal::SIGSEGV,
+            Self::UndefinedInstruction => Signal::SIGILL,
+            Self::Breakpoint => Signal::SIGTRAP,
         }
     }
 
-    /// Код выхода процесса, завершённого сигналом исключения.
-    pub const fn exit_code(self) -> u8 {
-        SIGNAL_EXIT_BASE + self.signal()
+    /// Сведения `siginfo_t` синхронного исключения. `mapped` означает, что адрес ошибки
+    /// попадает в запись таблицы отображений гостя.
+    pub const fn signal_info(self, pc: u64, far: u64, mapped: bool) -> SignalInfo {
+        let (code, address) = match self {
+            Self::MemoryAccess => {
+                let code = if mapped { SEGV_ACCERR } else { SEGV_MAPERR };
+                (code, far)
+            }
+            Self::UndefinedInstruction => (ILL_ILLOPC, pc),
+            Self::Breakpoint => (TRAP_BRKPT, pc),
+            Self::Other => (SI_KERNEL, 0),
+        };
+
+        SignalInfo {
+            signal: self.linux_signal(),
+            code,
+            detail: InfoDetail::Address(address),
+        }
     }
 }
 
@@ -210,6 +253,12 @@ pub const fn errno(error: Errno) -> u64 {
     }
 }
 
+pub(crate) fn put(bytes: &mut [u8], offset: usize, field: &[u8]) {
+    if let Some(target) = bytes.get_mut(offset..offset + field.len()) {
+        target.copy_from_slice(field);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,7 +278,17 @@ mod tests {
         assert_eq!(Call::from_number(113), Some(Call::ClockGettime));
         assert_eq!(Call::from_number(114), Some(Call::ClockGetres));
         assert_eq!(Call::from_number(115), Some(Call::ClockNanosleep));
+        assert_eq!(Call::from_number(129), Some(Call::Kill));
+        assert_eq!(Call::from_number(130), Some(Call::Tkill));
+        assert_eq!(Call::from_number(131), Some(Call::Tgkill));
+        assert_eq!(Call::from_number(132), Some(Call::Sigaltstack));
+        assert_eq!(Call::from_number(134), Some(Call::RtSigaction));
+        assert_eq!(Call::from_number(135), Some(Call::RtSigprocmask));
+        assert_eq!(Call::from_number(136), Some(Call::RtSigpending));
+        assert_eq!(Call::from_number(139), Some(Call::RtSigreturn));
         assert_eq!(Call::from_number(169), Some(Call::Gettimeofday));
+        assert_eq!(Call::from_number(172), Some(Call::Getpid));
+        assert_eq!(Call::from_number(178), Some(Call::Gettid));
         assert_eq!(Call::from_number(214), Some(Call::Brk));
         assert_eq!(Call::from_number(215), Some(Call::Munmap));
         assert_eq!(Call::from_number(222), Some(Call::Mmap));
@@ -239,7 +298,7 @@ mod tests {
         assert_eq!(Call::from_number(62), Some(Call::Lseek));
         assert_eq!(Call::from_number(79), Some(Call::Newfstatat));
         assert_eq!(Call::from_number(80), Some(Call::Fstat));
-        assert_eq!(Call::from_number(172), None);
+        assert_eq!(Call::from_number(133), None);
     }
 
     #[test]
@@ -282,8 +341,43 @@ mod tests {
             Fault::Breakpoint,
             Fault::Other,
         ]
-        .map(Fault::exit_code);
+        .map(|fault| fault.linux_signal().exit_code());
 
         assert_eq!(codes, [139, 132, 133, 139]);
+        let checks = [
+            (
+                Fault::MemoryAccess,
+                false,
+                Signal::SIGSEGV,
+                SEGV_MAPERR,
+                0x800,
+            ),
+            (
+                Fault::MemoryAccess,
+                true,
+                Signal::SIGSEGV,
+                SEGV_ACCERR,
+                0x800,
+            ),
+            (
+                Fault::UndefinedInstruction,
+                false,
+                Signal::SIGILL,
+                ILL_ILLOPC,
+                0x400,
+            ),
+            (Fault::Breakpoint, false, Signal::SIGTRAP, TRAP_BRKPT, 0x400),
+            (Fault::Other, true, Signal::SIGSEGV, SI_KERNEL, 0),
+        ];
+        for (fault, mapped, signal, code, address) in checks {
+            assert_eq!(
+                fault.signal_info(0x400, 0x800, mapped),
+                SignalInfo {
+                    signal,
+                    code,
+                    detail: InfoDetail::Address(address),
+                }
+            );
+        }
     }
 }

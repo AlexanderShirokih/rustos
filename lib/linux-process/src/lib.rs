@@ -1,5 +1,4 @@
-//! ABI Linux-гостя на AArch64, по которому обработчик персональности размещает и исполняет
-//! программу.
+//! ABI Linux-гостя, по которому обработчик персональности размещает и исполняет программу.
 //!
 //! [`decode`] проверяет программу без аллокации и отдаёт [`LinuxProgram`] с размещением,
 //! протяжённостью, точкой входа, адресом таблицы программных заголовков и сегментами с байтами и
@@ -8,19 +7,22 @@
 //! `PT_INTERP`, сегмент с записью и исполнением, исполняемый стек и сегменты на общей странице
 //! разбор отвергает.
 //!
-//! [`write_initial_stack`] собирает начальный стек с `argv`, `envp` и auxv. Номера вызовов,
-//! `errno` и сигналы синхронных исключений задают [`Call`], [`errno`] и [`Fault`]. Структуры
-//! аргументов вызовов крейт переводит из байтов памяти гостя и обратно.
+//! [`write_initial_stack`] собирает начальный стек с `argv`, `envp` и auxv, а модуль [`aarch64`]
+//! хранит раскладку кадра сигнала `rt_sigframe` AArch64. Номера вызовов, `errno`, сигналы и
+//! исключения задают [`Call`], [`errno`], [`Signal`] и [`Fault`]. Структуры аргументов вызовов
+//! крейт переводит из байтов памяти гостя и обратно.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod aarch64;
 mod abi;
 mod files;
 mod load;
 mod mapping;
 mod mmap;
 mod program;
+mod signal;
 mod stack;
 mod time;
 
@@ -36,6 +38,11 @@ pub use mapping::{Mapping, MappingError, MappingTable};
 pub use mmap::{EACCES, ENODEV, MapFlags, ProtectionError};
 pub use program::{
     Access, LinuxProgram, LinuxProgramError, LoadSegment, Placement, ProgramTable, decode,
+};
+pub use signal::{
+    Action, AltStack, AltStackError, DefaultAction, Disposition, ESRCH, ILL_ILLOPC, InfoDetail,
+    MINSIGSTKSZ, MaskHow, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SEGV_ACCERR, SEGV_MAPERR,
+    SI_KERNEL, SI_TKILL, SI_USER, Signal, SignalInfo, SignalSet, TRAP_BRKPT,
 };
 pub use stack::{StackError, StackInput, write_initial_stack};
 pub use time::{

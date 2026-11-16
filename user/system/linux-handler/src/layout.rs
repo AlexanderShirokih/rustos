@@ -75,6 +75,10 @@ pub(crate) fn with<T>(operation: impl FnOnce(&mut Layout) -> T) -> Option<T> {
 pub(crate) fn allows(address: u64, length: u64, write: bool) -> bool {
     with(|layout| layout.table.allows(address, length, write)).unwrap_or(false)
 }
+
+pub(crate) fn contains(address: u64) -> bool {
+    with(|layout| layout.table.contains_address(address)).unwrap_or(false)
+}
 pub(crate) const fn user_flags(access: Access) -> Option<UserMemFlags> {
     match access {
         Access::None => None,

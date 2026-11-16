@@ -15,10 +15,11 @@ use runtime::{
     MemoryAccess, PortTransport, UserMemFlags, memory_allocate_at, memory_create_virtual,
     memory_free, memory_map_at, memory_remap, memory_reserve, random,
 };
-use syscall::{PageAlignedU64, UserExceptionFrame, UserExceptionHandler};
+use syscall::{PageAlignedU64, UserExceptionHandler};
 
 use crate::{
-    arch, descriptors, guest,
+    arch::{self, GuestFrame},
+    descriptors, guest,
     layout::{self, Areas, Backing, PAGE_BYTES, Pages},
 };
 
@@ -40,7 +41,7 @@ pub(crate) fn enter(server: &Port) -> Failed {
     Failed
 }
 
-fn launch(server: &Port) -> Result<UserExceptionFrame, Failed> {
+fn launch(server: &Port) -> Result<GuestFrame, Failed> {
     let resource = Resource::self_resource().map_err(|_| Failed)?;
     let client = linux_process::Client::new(PortTransport::new(server.as_raw()));
     let region = client.start().wait().map_err(|_| Failed)?;
@@ -69,11 +70,9 @@ fn launch(server: &Port) -> Result<UserExceptionFrame, Failed> {
     register(&resource)?;
     layout::install(resource, areas, placed).map_err(|_| Failed)?;
 
-    let mut frame = UserExceptionFrame::zeroed();
-    frame.pc = base.checked_add(program.entry()).ok_or(Failed)?;
-    frame.sp = sp;
+    let entry = base.checked_add(program.entry()).ok_or(Failed)?;
 
-    Ok(frame)
+    Ok(arch::initial_frame(entry, sp))
 }
 
 fn place(

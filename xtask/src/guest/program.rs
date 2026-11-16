@@ -64,6 +64,11 @@ const PROGRAMS: &[GuestProgram] = &[
         path: "/testrunner/guests/files",
         sources: &["user/testing/guests/files.c"],
     },
+    GuestProgram {
+        image: "user/testing/testrunner/image.toml",
+        path: "/testrunner/guests/signals",
+        sources: &["user/testing/guests/signals.c"],
+    },
 ];
 
 pub(crate) fn image_files(root: &Path, manifest: &Path, arch: &str) -> Result<Vec<ExtraFile>> {
@@ -176,7 +181,8 @@ mod tests {
                 "/testrunner/guests/stdio",
                 "/testrunner/guests/memory",
                 "/testrunner/guests/time",
-                "/testrunner/guests/files"
+                "/testrunner/guests/files",
+                "/testrunner/guests/signals"
             ]
         );
         assert!(guest_paths("user/system/rootkeeper/image.toml").is_empty());

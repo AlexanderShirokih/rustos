@@ -18,6 +18,7 @@ mod filesystem;
 mod guest;
 mod layout;
 mod memory;
+mod signals;
 mod start;
 
 #[cfg(target_arch = "aarch64")]

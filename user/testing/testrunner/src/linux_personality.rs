@@ -39,6 +39,7 @@ const STDIO: &str = "/boot/testrunner/guests/stdio";
 const MEMORY: &str = "/boot/testrunner/guests/memory";
 const TIME: &str = "/boot/testrunner/guests/time";
 const FILES: &str = "/boot/testrunner/guests/files";
+const SIGNALS: &str = "/boot/testrunner/guests/signals";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
 const GUEST_FILE: &str = "/linux-guest-file";
@@ -46,7 +47,10 @@ const GUEST_FILE: &str = "/linux-guest-file";
 const GUEST_ENVIRONMENT: &str = "GUEST_NAME=start";
 const UNKNOWN_CALL_NUMBER: u64 = 4095;
 const PASSED_EXIT_CODE: i32 = 42;
+const ABRT_EXIT_CODE: i32 = 134;
+const USR1_EXIT_CODE: i32 = 138;
 const SEGV_EXIT_CODE: i32 = 139;
+const TSTP_EXIT_CODE: i32 = 148;
 const HELLO_LINE: &str = "hello from a Linux guest";
 const STDERR_TAIL: &str = "stderr tail without a newline";
 const KEPT_LINE: &str = "accessible pages kept";
@@ -429,4 +433,44 @@ fn linux_files_answer_like_linux() {
         .unlink(GUEST_FILE, NodeKind::File)
         .wait()
         .expect("guest file removed");
+}
+
+#[test_harness::test]
+fn linux_signals_deliver_frames_masks_and_fault_handlers() {
+    let stand = Stand::start();
+    let pid = stand.spawn_when_free(SIGNALS, &["pids"]);
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    let prefix = format!("pid {pid} stdout: ");
+    test_harness::check_eq!(Stand::server_lines(&prefix), [format!("{prefix}{pid}")]);
+
+    for mode in [
+        "action-mask",
+        "raise",
+        "block-pending",
+        "two-pending",
+        "handler-mask",
+        "nodefer",
+        "segv-jump",
+        "segv-accerr",
+        "ill-trap",
+        "altstack",
+        "preserve-reg",
+        "sigchld",
+        "foreign-pid",
+    ] {
+        let pid = stand.spawn_when_free(SIGNALS, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+
+    for (mode, expected) in [
+        ("resethand", USR1_EXIT_CODE),
+        ("segv-blocked", SEGV_EXIT_CODE),
+        ("corrupt-frame", SEGV_EXIT_CODE),
+        ("abort", ABRT_EXIT_CODE),
+        ("sigtstp", TSTP_EXIT_CODE),
+        ("stack-overflow", SEGV_EXIT_CODE),
+    ] {
+        let pid = stand.spawn_when_free(SIGNALS, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(expected)));
+    }
 }

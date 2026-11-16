@@ -262,8 +262,6 @@ impl<A: ArchContext> Thread<A> {
         true
     }
 
-    /// Обработчик, которому доставляется запрос прерывания. Поток в обработке получает событие
-    /// после возврата в код пользователя, и его ожидания запрос не снимает.
     fn interrupt_handler(&self) -> Option<UserExceptionHandler> {
         self.exception_handler.filter(|_| !self.handling_exception)
     }

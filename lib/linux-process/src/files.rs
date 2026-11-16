@@ -4,6 +4,8 @@ use filesystem_abi::AccessMode;
 use posix::{Creation, Errno, OpenOptions, Whence};
 use syscall::PAGE_SIZE;
 
+use crate::abi::put;
+
 const AT_FDCWD: i32 = -100;
 
 /// Флаг `newfstatat`, с которым пустой путь называет сам `dirfd`.
@@ -193,12 +195,6 @@ fn access(flags: u32) -> Result<AccessMode, Errno> {
         O_WRONLY => Ok(AccessMode::Write),
         O_RDWR => Ok(AccessMode::ReadWrite),
         _ => Err(Errno::InvalidArgument),
-    }
-}
-
-fn put(bytes: &mut [u8], offset: usize, field: &[u8]) {
-    if let Some(target) = bytes.get_mut(offset..offset + field.len()) {
-        target.copy_from_slice(field);
     }
 }
 

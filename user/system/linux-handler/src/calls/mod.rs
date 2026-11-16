@@ -4,13 +4,19 @@ mod files;
 mod io;
 mod memory;
 mod process;
+mod signal;
 mod time;
 
 use ::linux_process::Call;
 
 use crate::guest::{Arguments, Guest};
 
-pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result<u64, u64> {
+pub(crate) fn execute(
+    call: Call,
+    arguments: Arguments,
+    current_sp: u64,
+    guest: &Guest,
+) -> Result<u64, u64> {
     let [first, second, third, fourth, ..] = arguments;
 
     match call {
@@ -36,5 +42,15 @@ pub(crate) fn execute(call: Call, arguments: Arguments, guest: &Guest) -> Result
         Call::Lseek => files::lseek(first, second, third),
         Call::Fstat => files::fstat(first, second),
         Call::Newfstatat => files::newfstatat(guest, first, second, third, fourth),
+        Call::RtSigaction => signal::rt_sigaction(first, second, third, fourth),
+        Call::RtSigprocmask => signal::rt_sigprocmask(first, second, third, fourth),
+        Call::RtSigpending => signal::rt_sigpending(first, second),
+        Call::Sigaltstack => signal::sigaltstack(first, second, current_sp),
+        Call::Kill => signal::kill(guest, first, second),
+        Call::Tkill => signal::tkill(guest, first, second),
+        Call::Tgkill => signal::tgkill(guest, first, second, third),
+        Call::Getpid | Call::Gettid => Ok(signal::getpid(guest)),
+        // `rt_sigreturn` обрабатывается в `guest::call` мимо записи результата.
+        Call::RtSigreturn => Ok(0),
     }
 }
