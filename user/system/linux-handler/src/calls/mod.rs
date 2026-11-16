@@ -1,6 +1,7 @@
 //! Вызовы Linux по областям. Вызов возвращает результат либо номер `errno` отказа.
 
 mod files;
+mod futex;
 mod io;
 mod memory;
 mod process;
@@ -9,19 +10,28 @@ mod time;
 
 use ::linux_process::Call;
 
-use crate::guest::{Arguments, Guest};
+use crate::{
+    arch::{self, GuestFrame},
+    guest::{Arguments, Guest},
+    threads,
+};
 
 pub(crate) fn execute(
     call: Call,
     arguments: Arguments,
-    current_sp: u64,
+    frame: &GuestFrame,
     guest: &Guest,
 ) -> Result<u64, u64> {
     let [first, second, third, fourth, ..] = arguments;
+    let current_sp = arch::stack_pointer(frame);
 
     match call {
-        Call::Exit | Call::ExitGroup => process::exit(first),
-        Call::SetTidAddress => Ok(process::set_tid_address(guest, first)),
+        Call::Exit => process::exit(first),
+        Call::ExitGroup => process::exit_group(first),
+        Call::SetTidAddress => Ok(process::set_tid_address(first)),
+        Call::Clone => threads::clone_thread(frame, arguments, guest),
+        Call::Futex => futex::futex(guest, arguments),
+        Call::SchedYield => Ok(futex::sched_yield()),
         Call::Read => io::read(first, second, third),
         Call::Readv => io::readv(first, second, third),
         Call::Write => io::write(guest, first, second, third),
@@ -35,8 +45,8 @@ pub(crate) fn execute(
         Call::ClockGettime => time::clock_gettime(guest, first, second),
         Call::ClockGetres => time::clock_getres(first, second),
         Call::Gettimeofday => time::gettimeofday(guest, first, second),
-        Call::Nanosleep => time::nanosleep(first),
-        Call::ClockNanosleep => time::clock_nanosleep(guest, first, second, third),
+        Call::Nanosleep => time::nanosleep(first, second),
+        Call::ClockNanosleep => time::clock_nanosleep(guest, first, second, third, fourth),
         Call::Getrandom => time::getrandom(first, second, third),
         Call::Openat => files::openat(guest, first, second, third),
         Call::Lseek => files::lseek(first, second, third),
@@ -49,7 +59,8 @@ pub(crate) fn execute(
         Call::Kill => signal::kill(guest, first, second),
         Call::Tkill => signal::tkill(guest, first, second),
         Call::Tgkill => signal::tgkill(guest, first, second, third),
-        Call::Getpid | Call::Gettid => Ok(signal::getpid(guest)),
+        Call::Getpid => Ok(signal::getpid(guest)),
+        Call::Gettid => Ok(signal::gettid()),
         // `rt_sigreturn` обрабатывается в `guest::call` мимо записи результата.
         Call::RtSigreturn => Ok(0),
     }

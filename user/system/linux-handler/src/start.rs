@@ -21,6 +21,7 @@ use crate::{
     arch::{self, GuestFrame},
     descriptors, guest,
     layout::{self, Areas, Backing, PAGE_BYTES, Pages},
+    threads,
 };
 
 const GUEST_STACK_BYTES: u64 = 1024 * 1024;
@@ -66,6 +67,7 @@ fn launch(server: &Port) -> Result<GuestFrame, Failed> {
         mappings: reserve(MMAP_RESERVE_BYTES)?,
     };
     descriptors::open_standard().map_err(|_| Failed)?;
+    threads::install_main(block.pid()).map_err(|()| Failed)?;
     guest::install(server.as_raw(), block.pid());
     register(&resource)?;
     layout::install(resource, areas, placed).map_err(|_| Failed)?;

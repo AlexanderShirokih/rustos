@@ -1,38 +1,27 @@
-//! Состояние сигналов процесса и потока: действия, маски, ожидающие наборы и альтернативный
-//! стек.
+//! Состояние сигналов процесса и потоков: общие действия и набор процесса, доставка и выбор
+//! получателя.
+
+use alloc::sync::Arc;
 
 use ::linux_process::{
     Action, AltStack, DefaultAction, Disposition, InfoDetail, MaskHow, SA_NODEFER, SA_ONSTACK,
     SA_RESETHAND, SI_TKILL, SI_USER, Signal, SignalInfo, SignalSet,
 };
+use runtime::process_exit;
 use spin::Mutex;
 
-use crate::arch;
+use crate::{
+    arch,
+    threads::{self, GuestThread},
+};
 
 const SIGNAL_COUNT: usize = 64;
 
-static STATE: Mutex<State> = Mutex::new(State::new());
+static PROCESS: Mutex<ProcessSignals> = Mutex::new(ProcessSignals::new());
 
-struct State {
-    process: Process,
-    thread: Thread,
-}
-
-struct Process {
+struct ProcessSignals {
     actions: [Action; SIGNAL_COUNT],
     pending: SignalSet,
-}
-
-struct Thread {
-    mask: SignalSet,
-    pending: SignalSet,
-    stack: AltStack,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
-    Process,
-    Thread,
 }
 
 #[derive(Clone, Copy)]
@@ -52,61 +41,74 @@ pub(crate) enum Outcome {
     Handle(HandlerSetup),
 }
 
-impl State {
+impl ProcessSignals {
     const fn new() -> Self {
         Self {
-            process: Process {
-                actions: [Action {
-                    disposition: Disposition::Default,
-                    flags: 0,
-                    restorer: 0,
-                    mask: SignalSet::EMPTY,
-                }; SIGNAL_COUNT],
-                pending: SignalSet::EMPTY,
-            },
-            thread: Thread {
+            actions: [Action {
+                disposition: Disposition::Default,
+                flags: 0,
+                restorer: 0,
                 mask: SignalSet::EMPTY,
-                pending: SignalSet::EMPTY,
-                stack: AltStack::DISABLED,
-            },
+            }; SIGNAL_COUNT],
+            pending: SignalSet::EMPTY,
         }
     }
 
     fn action(&self, signal: Signal) -> Action {
-        self.process
-            .actions
+        self.actions
             .get(signal.index())
             .copied()
             .unwrap_or_default()
     }
 
     fn set_action(&mut self, signal: Signal, action: Action) -> Action {
-        let Some(slot) = self.process.actions.get_mut(signal.index()) else {
+        let Some(slot) = self.actions.get_mut(signal.index()) else {
             return Action::default();
         };
         let previous = *slot;
         *slot = action;
         if action.disposition == Disposition::Ignore {
-            self.process.pending.remove(signal);
-            self.thread.pending.remove(signal);
+            self.pending.remove(signal);
         }
 
         previous
     }
 
-    fn take_deliverable(&mut self, pid: i32) -> Option<SignalInfo> {
-        let combined = self
-            .process
+    fn effective(&self, signal: Signal) -> Disposition {
+        if signal.is_unblockable() {
+            Disposition::Default
+        } else {
+            self.action(signal).disposition
+        }
+    }
+
+    fn first_deliverable(&self, thread: &GuestThread) -> Option<(Signal, Disposition)> {
+        let mut set = self
             .pending
-            .union(self.thread.pending)
-            .without(self.thread.mask);
+            .union(thread.signals.pending())
+            .without(thread.signals.mask());
+        while let Some(signal) = set.lowest() {
+            set.remove(signal);
+            let disposition = self.effective(signal);
+            if !discard_immediately(signal, disposition, false) {
+                return Some((signal, disposition));
+            }
+        }
+
+        None
+    }
+
+    fn take_deliverable(&mut self, thread: &GuestThread, pid: i32) -> Option<SignalInfo> {
+        let combined = self
+            .pending
+            .union(thread.signals.pending())
+            .without(thread.signals.mask());
         let signal = combined.lowest()?;
-        let code = if self.thread.pending.contains(signal) {
-            self.thread.pending.remove(signal);
-            self.process.pending.remove(signal);
+        let code = if thread.signals.remove_pending(signal) {
+            self.pending.remove(signal);
             SI_TKILL
         } else {
-            self.process.pending.remove(signal);
+            self.pending.remove(signal);
             SI_USER
         };
 
@@ -117,9 +119,15 @@ impl State {
         })
     }
 
-    fn prepare_handler(&mut self, info: SignalInfo, action: Action, current_sp: u64) -> Outcome {
+    fn prepare_handler(
+        &mut self,
+        thread: &GuestThread,
+        info: SignalInfo,
+        action: Action,
+        current_sp: u64,
+    ) -> Outcome {
         if action.flags & SA_RESETHAND != 0
-            && let Some(slot) = self.process.actions.get_mut(info.signal.index())
+            && let Some(slot) = self.actions.get_mut(info.signal.index())
         {
             slot.disposition = Disposition::Default;
         }
@@ -127,7 +135,7 @@ impl State {
             return Outcome::FrameOverflow;
         };
 
-        let stack = self.thread.stack;
+        let stack = threads::altstack();
         let top = if action.flags & SA_ONSTACK != 0 && !stack.contains(current_sp) {
             stack.top().unwrap_or(current_sp)
         } else {
@@ -137,12 +145,12 @@ impl State {
             return Outcome::FrameOverflow;
         };
 
-        let prior_mask = self.thread.mask;
+        let prior_mask = thread.signals.mask();
         let mut next_mask = prior_mask.union(action.mask);
         if action.flags & SA_NODEFER == 0 {
             next_mask.insert(info.signal);
         }
-        self.thread.mask = next_mask.blockable();
+        thread.signals.set_mask(next_mask);
 
         Outcome::Handle(HandlerSetup {
             info,
@@ -156,92 +164,222 @@ impl State {
 }
 
 pub(crate) fn get_action(signal: Signal) -> Action {
-    STATE.lock().action(signal)
+    PROCESS.lock().action(signal)
 }
 
 pub(crate) fn set_action(signal: Signal, action: Action) -> Action {
-    STATE.lock().set_action(signal, action)
+    let previous = PROCESS.lock().set_action(signal, action);
+    if action.disposition == Disposition::Ignore && !signal.is_unblockable() {
+        threads::with_threads(|table| {
+            for thread in table.values() {
+                let _ = thread.signals.remove_pending(signal);
+            }
+        });
+    }
+
+    previous
 }
 
 pub(crate) fn change_mask(how: Option<(MaskHow, SignalSet)>) -> SignalSet {
-    let mut state = STATE.lock();
-    let previous = state.thread.mask;
+    let thread = threads::current();
+    let previous = thread.signals.mask();
     if let Some((how, set)) = how {
         let updated = match how {
             MaskHow::Block => previous.union(set),
             MaskHow::Unblock => previous.without(set),
             MaskHow::Set => set,
         };
-        state.thread.mask = updated.blockable();
+        thread.signals.set_mask(updated.blockable());
+        on_mask_updated(&thread);
     }
 
     previous
 }
 
 pub(crate) fn pending_blocked() -> SignalSet {
-    let state = STATE.lock();
-    state
-        .process
+    let thread = threads::current();
+    let mask = thread.signals.mask();
+
+    PROCESS
+        .lock()
         .pending
-        .union(state.thread.pending)
-        .without(SignalSet::from_bits(!state.thread.mask.bits()))
+        .union(thread.signals.pending())
+        .without(SignalSet::from_bits(!mask.bits()))
 }
 
 pub(crate) fn get_altstack() -> AltStack {
-    STATE.lock().thread.stack
+    threads::altstack()
 }
 
 pub(crate) fn set_altstack(stack: AltStack) {
-    STATE.lock().thread.stack = stack;
+    threads::set_altstack(stack);
 }
 
 pub(crate) fn restore(mask: SignalSet, stack: Option<AltStack>, current_sp: u64) {
-    let mut state = STATE.lock();
-    state.thread.mask = mask.blockable();
+    let thread = threads::current();
+    thread.signals.set_mask(mask);
     if let Some(stack) = stack
-        && !state.thread.stack.contains(current_sp)
+        && !threads::altstack().contains(current_sp)
     {
-        state.thread.stack = stack;
+        threads::set_altstack(stack);
+    }
+    on_mask_updated(&thread);
+}
+
+pub(crate) fn send_to_thread(target: &GuestThread, signal: Signal) {
+    let (disposition, blocked) = {
+        let process = PROCESS.lock();
+        let disposition = process.effective(signal);
+        let blocked = target.signals.mask().contains(signal);
+        if discard_immediately(signal, disposition, blocked) {
+            return;
+        }
+        target.signals.insert_pending(signal);
+        (disposition, blocked)
+    };
+    if !blocked {
+        notify_recipient(target, threads::current().tid(), signal, disposition);
     }
 }
 
-pub(crate) fn enqueue(signal: Signal, target: Target) {
-    let mut state = STATE.lock();
-    if state.action(signal).disposition == Disposition::Ignore && !signal.is_unblockable() {
-        return;
+pub(crate) fn send_to_process(signal: Signal) {
+    let caller = threads::current();
+    let (disposition, recipient) = {
+        let mut process = PROCESS.lock();
+        let disposition = process.effective(signal);
+        if matches!(disposition, Disposition::Ignore) {
+            return;
+        }
+        let recipient = select_recipient(&caller, signal);
+        if recipient.is_some() && discard_immediately(signal, disposition, false) {
+            return;
+        }
+        process.pending.insert(signal);
+        (disposition, recipient)
+    };
+    if let Some(target) = recipient {
+        notify_recipient(&target, caller.tid(), signal, disposition);
     }
-    match target {
-        Target::Process => state.process.pending.insert(signal),
-        Target::Thread => state.thread.pending.insert(signal),
-    }
+}
+
+pub(crate) fn retarget_process_pending() {
+    wake_recipient_for(PROCESS.lock().pending, None);
+}
+
+pub(crate) fn has_unblocked(thread: &GuestThread) -> bool {
+    PROCESS.lock().first_deliverable(thread).is_some()
 }
 
 pub(crate) fn next_pending(pid: i32, current_sp: u64) -> Option<Outcome> {
-    let mut state = STATE.lock();
+    let thread = threads::current();
+    let mut process = PROCESS.lock();
     loop {
-        let info = state.take_deliverable(pid)?;
-        let action = state.action(info.signal);
-        match action.disposition {
+        let info = process.take_deliverable(&thread, pid)?;
+        let action = process.action(info.signal);
+        match process.effective(info.signal) {
             Disposition::Ignore => {}
             Disposition::Default => match info.signal.default_action() {
                 DefaultAction::Discard => {}
                 DefaultAction::Terminate => return Some(Outcome::Terminate(info.signal)),
             },
             Disposition::Handler(_) => {
-                return Some(state.prepare_handler(info, action, current_sp));
+                return Some(process.prepare_handler(&thread, info, action, current_sp));
             }
         }
     }
 }
 
 pub(crate) fn prepare_fault(info: SignalInfo, current_sp: u64) -> Outcome {
-    let mut state = STATE.lock();
-    if state.thread.mask.contains(info.signal) {
+    let thread = threads::current();
+    let mut process = PROCESS.lock();
+    if thread.signals.mask().contains(info.signal) {
         return Outcome::Terminate(info.signal);
     }
-    let action = state.action(info.signal);
-    match action.disposition {
+    let action = process.action(info.signal);
+    match process.effective(info.signal) {
         Disposition::Default | Disposition::Ignore => Outcome::Terminate(info.signal),
-        Disposition::Handler(_) => state.prepare_handler(info, action, current_sp),
+        Disposition::Handler(_) => process.prepare_handler(&thread, info, action, current_sp),
+    }
+}
+
+fn notify_recipient(
+    target: &GuestThread,
+    caller_tid: i32,
+    signal: Signal,
+    disposition: Disposition,
+) {
+    if terminates(signal, disposition) {
+        process_exit(u64::from(signal.exit_code()));
+    }
+    if target.tid() != caller_tid {
+        target.wake();
+    }
+}
+
+const fn terminates(signal: Signal, disposition: Disposition) -> bool {
+    matches!(disposition, Disposition::Default)
+        && matches!(signal.default_action(), DefaultAction::Terminate)
+}
+
+const fn discard_immediately(signal: Signal, disposition: Disposition, blocked: bool) -> bool {
+    matches!(disposition, Disposition::Ignore)
+        || (!blocked
+            && matches!(disposition, Disposition::Default)
+            && matches!(signal.default_action(), DefaultAction::Discard))
+}
+
+fn select_recipient(caller: &Arc<GuestThread>, signal: Signal) -> Option<Arc<GuestThread>> {
+    if !caller.signals.mask().contains(signal) {
+        return Some(Arc::clone(caller));
+    }
+    threads::with_threads(|table| {
+        table
+            .values()
+            .find(|thread| !thread.signals.mask().contains(signal))
+            .cloned()
+    })
+}
+
+fn on_mask_updated(thread: &GuestThread) {
+    let (fatal, blocked_process) = {
+        let process = PROCESS.lock();
+        let mask = thread.signals.mask();
+        let mut set = process
+            .pending
+            .union(thread.signals.pending())
+            .without(mask);
+        let mut fatal = None;
+        while let Some(signal) = set.lowest() {
+            set.remove(signal);
+            if terminates(signal, process.effective(signal)) {
+                fatal = Some(signal);
+                break;
+            }
+        }
+        (
+            fatal,
+            process.pending.without(process.pending.without(mask)),
+        )
+    };
+    if let Some(signal) = fatal {
+        process_exit(u64::from(signal.exit_code()));
+    }
+    wake_recipient_for(blocked_process, Some(thread.tid()));
+}
+
+fn wake_recipient_for(mut signals: SignalSet, skip_tid: Option<i32>) {
+    while let Some(signal) = signals.lowest() {
+        signals.remove(signal);
+        let recipient = threads::with_threads(|table| {
+            table
+                .values()
+                .find(|candidate| {
+                    skip_tid != Some(candidate.tid()) && !candidate.signals.mask().contains(signal)
+                })
+                .cloned()
+        });
+        if let Some(other) = recipient {
+            other.wake();
+        }
     }
 }

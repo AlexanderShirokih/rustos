@@ -14,51 +14,49 @@ use crate::{
 };
 
 pub(super) fn read(descriptor: u64, address: u64, length: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |open| {
-        allows(open, Direction::Read)?;
-        let buffer = memory::writable(address, length)?;
+    let open = descriptors::get(descriptor)?;
+    allows(&open, Direction::Read)?;
+    let buffer = memory::writable(address, length)?;
 
-        transferred(read_into(open, buffer)?)
-    })
+    transferred(read_into(&open, buffer)?)
 }
 
 pub(super) fn readv(descriptor: u64, vectors: u64, count: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |open| {
-        allows(open, Direction::Read)?;
-        let vectors = io_vectors(vectors, count)?;
-        // Отказ любого буфера отменяет весь вызов до первого чтения.
-        checked_total(&vectors, memory::writable)?;
+    let open = descriptors::get(descriptor)?;
+    allows(&open, Direction::Read)?;
+    let vectors = io_vectors(vectors, count)?;
+    // Отказ любого буфера отменяет весь вызов до первого чтения.
+    checked_total(&vectors, memory::writable)?;
 
-        each_vector(&vectors, |vector| {
-            read_into(open, memory::writable(vector.base, vector.length)?)
-        })
+    each_vector(&vectors, |vector| {
+        read_into(&open, memory::writable(vector.base, vector.length)?)
     })
 }
 
 pub(super) fn write(guest: &Guest, descriptor: u64, address: u64, length: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |open| {
-        allows(open, Direction::Write)?;
-        let bytes = memory::readable(address, length)?;
+    let open = descriptors::get(descriptor)?;
+    allows(&open, Direction::Write)?;
+    let bytes = memory::readable(address, length)?;
 
-        transferred(write_from(guest, open, bytes)?)
-    })
+    transferred(write_from(guest, &open, bytes)?)
 }
 
 pub(super) fn writev(guest: &Guest, descriptor: u64, vectors: u64, count: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |open| {
-        allows(open, Direction::Write)?;
-        let vectors = io_vectors(vectors, count)?;
-        // Отказ любого буфера отменяет весь вызов до первой записи.
-        checked_total(&vectors, memory::readable)?;
+    let open = descriptors::get(descriptor)?;
+    allows(&open, Direction::Write)?;
+    let vectors = io_vectors(vectors, count)?;
+    // Отказ любого буфера отменяет весь вызов до первой записи.
+    checked_total(&vectors, memory::readable)?;
 
-        each_vector(&vectors, |vector| {
-            write_from(guest, open, memory::readable(vector.base, vector.length)?)
-        })
+    each_vector(&vectors, |vector| {
+        write_from(guest, &open, memory::readable(vector.base, vector.length)?)
     })
 }
 
 pub(super) fn ioctl(descriptor: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |_| Err(ENOTTY))
+    let _ = descriptors::get(descriptor)?;
+
+    Err(ENOTTY)
 }
 
 pub(super) fn close(descriptor: u64) -> Result<u64, u64> {
@@ -77,10 +75,10 @@ fn allows(open: &Open, direction: Direction) -> Result<(), u64> {
     allowed.then_some(()).ok_or(errno(Errno::BadDescriptor))
 }
 
-fn read_into(open: &mut Open, buffer: &mut [u8]) -> Result<usize, u64> {
+fn read_into(open: &Open, buffer: &mut [u8]) -> Result<usize, u64> {
     match open {
         Open::Output(_) => Err(errno(Errno::BadDescriptor)),
-        Open::File(file) => file.description.read(buffer).map_err(errno),
+        Open::File(file) => file.description.lock().read(buffer).map_err(errno),
         Open::Input | Open::Device(Device::Null, _) => Ok(0),
         Open::Device(Device::Zero, _) => {
             buffer.fill(0);
@@ -95,7 +93,7 @@ fn read_into(open: &mut Open, buffer: &mut [u8]) -> Result<usize, u64> {
     }
 }
 
-fn write_from(guest: &Guest, open: &mut Open, bytes: &[u8]) -> Result<usize, u64> {
+fn write_from(guest: &Guest, open: &Open, bytes: &[u8]) -> Result<usize, u64> {
     match open {
         Open::Input => Err(errno(Errno::BadDescriptor)),
         Open::Output(stream) => {
@@ -103,7 +101,7 @@ fn write_from(guest: &Guest, open: &mut Open, bytes: &[u8]) -> Result<usize, u64
 
             Ok(bytes.len())
         }
-        Open::File(file) => file.description.write(bytes).map_err(errno),
+        Open::File(file) => file.description.lock().write(bytes).map_err(errno),
         Open::Device(..) => Ok(bytes.len()),
     }
 }
@@ -138,11 +136,12 @@ fn io_vectors(address: u64, count: u64) -> Result<Vec<IoVector>, u64> {
         .ok()
         .filter(|count| *count <= IO_VECTORS_MAX)
         .ok_or(errno(Errno::InvalidArgument))?;
-    let length =
-        u64::try_from(count * IoVector::BYTES).map_err(|_| errno(Errno::InvalidArgument))?;
+    let total = count * IoVector::BYTES;
+    let mut raw = alloc::vec![0_u8; total];
+    // Перенос может писать поверх массива гостя, поэтому элементы копируются до него.
+    memory::copy_from_guest(address, &mut raw)?;
 
-    // Перенос может писать поверх массива гостя, и элементы копируются до него.
-    Ok(IoVector::decode_all(memory::readable(address, length)?).collect())
+    Ok(IoVector::decode_all(&raw).collect())
 }
 
 fn checked_total<T>(

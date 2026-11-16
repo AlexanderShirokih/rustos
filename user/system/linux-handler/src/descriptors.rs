@@ -1,27 +1,29 @@
 //! Таблица дескрипторов гостя.
 
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 
 use ::linux_process::{Device, errno};
 use filesystem_abi::AccessMode;
 use filesystem_client::FileSystemEnvironment;
 use linux_personality_abi::OutputStream;
 use posix::{Description, DescriptorTable, Errno};
+use runtime::Mutex as RuntimeMutex;
 use spin::Mutex;
 
 const DESCRIPTORS_MAX: usize = 1024;
 
 static TABLE: Mutex<DescriptorTable<Open>> = Mutex::new(DescriptorTable::new(DESCRIPTORS_MAX));
 
+#[derive(Clone)]
 pub(crate) enum Open {
     Input,
     Output(OutputStream),
-    File(Box<File>),
+    File(Arc<File>),
     Device(Device, AccessMode),
 }
 
 pub(crate) struct File {
-    pub(crate) description: Description<FileSystemEnvironment>,
+    pub(crate) description: RuntimeMutex<Description<FileSystemEnvironment>>,
     pub(crate) access: AccessMode,
 }
 
@@ -55,13 +57,14 @@ pub(crate) fn insert(open: Open) -> Result<u64, u64> {
     u64::try_from(number).map_err(|_| errno(Errno::TooManyFiles))
 }
 
-pub(crate) fn with<T>(
-    descriptor: u64,
-    operation: impl FnOnce(&mut Open) -> Result<T, u64>,
-) -> Result<T, u64> {
+pub(crate) fn get(descriptor: u64) -> Result<Open, u64> {
     let number = number(descriptor)?;
 
-    operation(TABLE.lock().get_mut(number).map_err(errno)?)
+    TABLE
+        .lock()
+        .get_mut(number)
+        .map(|open| open.clone())
+        .map_err(errno)
 }
 
 pub(crate) fn close(descriptor: u64) -> Result<(), u64> {

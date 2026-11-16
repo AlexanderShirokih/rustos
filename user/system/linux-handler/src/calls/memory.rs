@@ -27,18 +27,17 @@ const EINVAL: u64 = errno(Errno::InvalidArgument);
 const ENOMEM: u64 = errno(Errno::OutOfMemory);
 
 pub(super) fn brk(address: u64) -> u64 {
-    let Some((end, appeared)) = layout::with(|layout| move_break(layout, address)) else {
-        return 0;
-    };
-    // Память шага выше прежней границы может хранить байты, записанные гостем до сокращения
-    // кучи.
-    for bytes in appeared {
-        if let Ok(bytes) = memory::writable(bytes.start, bytes.end - bytes.start) {
-            bytes.fill(0);
+    layout::with(|layout| {
+        let (end, appeared) = move_break(layout, address);
+        // Память шага выше прежней границы может хранить байты, записанные гостем до сокращения
+        // кучи, и обнуляется под тем же замком раскладки.
+        for bytes in appeared {
+            memory::zero_range(layout, bytes.start, bytes.end - bytes.start);
         }
-    }
 
-    end
+        end
+    })
+    .unwrap_or(0)
 }
 
 pub(super) fn mmap(address: u64, length: u64, prot: u64, flags: u64) -> Result<u64, u64> {

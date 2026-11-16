@@ -9,8 +9,8 @@ use core::{
 
 use kernel_objects::Signal;
 use runtime::{
-    Futex, Instant, JoinHandle, Timeout, futex_bucket, futex_wait, futex_wait_interleaved,
-    futex_wait_without_slot, futex_wake, futex_wake_all, spawn_owned, thread_yield,
+    Futex, Instant, JoinHandle, Timeout, Wake, futex_bucket, futex_wait, futex_wait_interleaved,
+    futex_wait_without_slot, futex_wake, futex_wake_all, futex_wake_at, spawn_owned, thread_yield,
 };
 use syscall::SIGNALED;
 
@@ -42,6 +42,7 @@ struct Pack {
 
 struct Handoff {
     futex: Futex,
+    stopped: AtomicU32,
     reached: Signal,
     wake_done: Signal,
     outcome: AtomicU32,
@@ -168,10 +169,13 @@ fn wake_all_releases_every_waiter() {
     test_harness::check!(released_in_time);
 }
 
-#[test_harness::test]
-fn wake_inside_the_park_window_is_not_lost() {
+fn run_interleaved_handoff(
+    expected_wake: Wake,
+    trigger: impl FnOnce(&Handoff) -> bool,
+) -> (bool, u32) {
     let shared = Arc::new(Handoff {
         futex: Futex::new(PARKED),
+        stopped: AtomicU32::new(0),
         reached: Signal::create().expect("create reached"),
         wake_done: Signal::create().expect("create wake_done"),
         outcome: AtomicU32::new(0),
@@ -180,14 +184,22 @@ fn wake_inside_the_park_window_is_not_lost() {
     let waiter = {
         let shared = Arc::clone(&shared);
         spawn_owned(move || {
-            let released = futex_wait_interleaved(&shared.futex, PARKED, PARK_LIMIT, || {
-                shared.reached.notify_all().expect("report the window");
-                shared
-                    .wake_done
-                    .wait(SIGNALED, JOIN_TIMEOUT)
-                    .expect("wake lands before the park");
-            });
-            shared.outcome.store(u32::from(released), Ordering::Release);
+            let outcome = futex_wait_interleaved(
+                &shared.futex,
+                PARKED,
+                PARK_LIMIT,
+                || shared.stopped.load(Ordering::SeqCst) != 0,
+                || {
+                    shared.reached.notify_all().expect("report the window");
+                    shared
+                        .wake_done
+                        .wait(SIGNALED, JOIN_TIMEOUT)
+                        .expect("wake lands before the park");
+                },
+            );
+            shared
+                .outcome
+                .store(u32::from(outcome == expected_wake), Ordering::Release);
             0
         })
         .expect("spawn waiter")
@@ -197,15 +209,36 @@ fn wake_inside_the_park_window_is_not_lost() {
         .reached
         .wait(SIGNALED, JOIN_TIMEOUT)
         .expect("waiter reaches the window");
-    let addressed = futex_wake(&shared.futex);
+    let triggered = trigger(&shared);
     shared.wake_done.notify_all().expect("release the waiter");
 
     waiter
         .join(JOIN_TIMEOUT)
         .expect("waiter joins before timeout");
 
+    (triggered, shared.outcome.load(Ordering::Acquire))
+}
+
+#[test_harness::test]
+fn wake_inside_the_park_window_is_not_lost() {
+    let (addressed, matched) =
+        run_interleaved_handoff(Wake::Woken, |shared| futex_wake(&shared.futex));
+
     test_harness::check!(addressed);
-    test_harness::check_eq!(shared.outcome.load(Ordering::Acquire), 1);
+    test_harness::check_eq!(matched, 1);
+}
+
+#[test_harness::test]
+fn stop_inside_the_park_window_with_wake_at_reports_stopped() {
+    let (detached, matched) = run_interleaved_handoff(Wake::Stopped, |shared| {
+        shared.stopped.store(1, Ordering::SeqCst);
+        futex_wake_at(core::ptr::from_ref(&shared.futex) as usize) == 1
+    });
+
+    test_harness::check!(detached);
+    test_harness::check_eq!(matched, 1);
+    test_harness::check_eq!(futex_wake_at(0), 0);
+    test_harness::check_eq!(futex_wake_at(2), 0);
 }
 
 #[test_harness::test]
@@ -250,9 +283,9 @@ fn a_waiter_without_a_slot_follows_the_value() {
         let pack = Arc::clone(&pack);
         spawn_owned(move || {
             pack.ready.fetch_add(1, Ordering::AcqRel);
-            let released = futex_wait_without_slot(&pack.futex, PARKED, PARK_LIMIT);
+            let outcome = futex_wait_without_slot(&pack.futex, PARKED, PARK_LIMIT, || false);
             pack.returned
-                .fetch_add(u32::from(released), Ordering::AcqRel);
+                .fetch_add(u32::from(outcome == Wake::Woken), Ordering::AcqRel);
             0
         })
         .expect("spawn waiter")
@@ -274,14 +307,32 @@ fn a_waiter_without_a_slot_follows_the_value() {
 #[test_harness::test]
 fn a_waiter_without_a_slot_reports_its_timeout() {
     let futex = Futex::new(PARKED);
+    let stopped = Arc::new(AtomicU32::new(0));
     let started = Instant::now();
 
-    test_harness::check!(!futex_wait_without_slot(
-        &futex,
-        PARKED,
-        Some(Duration::from_millis(50))
-    ));
+    test_harness::check_eq!(
+        futex_wait_without_slot(&futex, PARKED, Some(Duration::from_millis(50)), || false),
+        Wake::TimedOut
+    );
     test_harness::check!(Instant::now().since(started) >= Timeout::from_millis(40));
+
+    let waiter = {
+        let stopped = Arc::clone(&stopped);
+        spawn_owned(move || {
+            let local = Futex::new(PARKED);
+            u32::from(
+                futex_wait_without_slot(&local, PARKED, PARK_LIMIT, || {
+                    stopped.load(Ordering::Acquire) != 0
+                }) == Wake::Stopped,
+            )
+        })
+        .expect("spawn slotless waiter")
+    };
+    pause(20);
+    stopped.store(1, Ordering::Release);
+    waiter.wait(JOIN_TIMEOUT).expect("slotless waiter stops");
+    test_harness::check_eq!(waiter.exit_code(), Ok(1));
+    waiter.join(JOIN_TIMEOUT).expect("join slotless waiter");
 }
 
 fn colliding_pair(cells: &[Futex]) -> Option<(usize, usize)> {

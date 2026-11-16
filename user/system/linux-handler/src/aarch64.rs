@@ -52,6 +52,16 @@ pub(crate) fn initial_frame(pc: u64, sp: u64) -> GuestFrame {
     frame
 }
 
+pub(crate) fn clone_frame(parent: &GuestFrame, sp: u64, tls: Option<u64>) -> GuestFrame {
+    let mut frame = *parent;
+    frame.regs[CALL_ARGUMENT_REGISTER] = 0;
+    frame.sp = sp;
+    if let Some(tls) = tls {
+        frame.tpidr_el0 = tls;
+    }
+    frame
+}
+
 pub(crate) fn resume(frame: &GuestFrame) {
     // SAFETY: кадр описывает поток гостя с регистрами, стеком и `pc` внутри сегментов,
     // отображённых обработчиком, либо прерванное состояние, которое ядро сохранило в кадр.
@@ -64,8 +74,10 @@ extern "C" fn handle(frame: *mut UserExceptionFrame) -> ! {
     // возврата.
     let frame = unsafe { &mut *frame };
 
-    if frame.kind == UserExceptionKind::SYNCHRONOUS {
-        guest::handle(frame, exception(frame));
+    match frame.kind {
+        UserExceptionKind::SYNCHRONOUS => guest::handle(frame, exception(frame)),
+        UserExceptionKind::INTERRUPT => guest::handle_interrupt(frame),
+        _ => {}
     }
 
     resume(frame);
@@ -84,6 +96,10 @@ pub(crate) const fn call_arguments(frame: &GuestFrame) -> Arguments {
 
 pub(crate) const fn stack_pointer(frame: &GuestFrame) -> u64 {
     frame.sp
+}
+
+pub(crate) fn in_handler_tls(frame: &GuestFrame, handler_tls: usize) -> bool {
+    u64::try_from(handler_tls).is_ok_and(|tls| frame.tpidr_el0 == tls)
 }
 
 pub(crate) const fn fault_location(frame: &GuestFrame) -> (u64, u64) {
@@ -106,17 +122,9 @@ pub(crate) fn enter_signal(
     setup: &HandlerSetup,
     trap: Option<FaultTrap>,
 ) -> bool {
-    let Ok(length) = u64::try_from(SIGNAL_FRAME_BYTES) else {
-        return false;
-    };
-    let Ok(slice) = memory::writable(setup.frame_sp, length) else {
-        return false;
-    };
-    let Some(target) = slice.first_chunk_mut::<SIGNAL_FRAME_BYTES>() else {
-        return false;
-    };
+    let mut raw = [0_u8; SIGNAL_FRAME_BYTES];
     write_frame(
-        target,
+        &mut raw,
         &setup.info,
         &Context {
             frame,
@@ -125,6 +133,9 @@ pub(crate) fn enter_signal(
             esr: trap.map(|trap| trap.esr),
         },
     );
+    if memory::write_bytes(setup.frame_sp, &raw).is_err() {
+        return false;
+    }
 
     frame.regs[0] = u64::from(setup.info.signal.number());
     frame.regs[1] = setup.frame_sp;

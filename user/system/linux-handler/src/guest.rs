@@ -42,18 +42,13 @@ pub(crate) fn install(server: Handle<kind::Port>, pid: i32) {
 }
 
 pub(crate) fn handle(frame: &mut GuestFrame, exception: Exception) {
-    // `enter` заполняет состояние до регистрации обработчика.
-    let Some(guest) = GUEST.get() else {
-        process_exit(FAILED_EXIT_CODE.cast_unsigned().into())
-    };
+    crate::threads::settle_entry_frame(frame);
+    let guest = current_guest();
 
     match exception {
         Exception::Call => {
             call(frame, guest);
-            let sp = arch::stack_pointer(frame);
-            if let Some(outcome) = signals::next_pending(guest.pid(), sp) {
-                deliver(frame, guest, outcome, None);
-            }
+            deliver_pending(frame, guest);
         }
         Exception::Fault(trap) => {
             let mapped = trap.fault == Fault::MemoryAccess && layout::contains(trap.address);
@@ -64,6 +59,27 @@ pub(crate) fn handle(frame: &mut GuestFrame, exception: Exception) {
     }
 }
 
+pub(crate) fn handle_interrupt(frame: &mut GuestFrame) {
+    crate::threads::settle_entry_frame(frame);
+    let guest = current_guest();
+    deliver_pending(frame, guest);
+}
+
+fn current_guest() -> &'static Guest {
+    // `enter` заполняет состояние до регистрации обработчика.
+    let Some(guest) = GUEST.get() else {
+        process_exit(FAILED_EXIT_CODE.cast_unsigned().into())
+    };
+    guest
+}
+
+fn deliver_pending(frame: &mut GuestFrame, guest: &Guest) {
+    let sp = arch::stack_pointer(frame);
+    if let Some(outcome) = signals::next_pending(guest.pid(), sp) {
+        deliver(frame, guest, outcome, None);
+    }
+}
+
 fn call(frame: &mut GuestFrame, guest: &Guest) {
     let number = arch::call_number(frame);
     let arguments = arch::call_arguments(frame);
@@ -71,7 +87,7 @@ fn call(frame: &mut GuestFrame, guest: &Guest) {
     match Call::from_number(number) {
         Some(Call::RtSigreturn) => sigreturn(frame, guest),
         Some(call) => {
-            let result = calls::execute(call, arguments, arch::stack_pointer(frame), guest);
+            let result = calls::execute(call, arguments, frame, guest);
             arch::set_call_result(frame, result.unwrap_or_else(u64::wrapping_neg));
         }
         None => {

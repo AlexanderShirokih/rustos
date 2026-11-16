@@ -40,6 +40,7 @@ const MEMORY: &str = "/boot/testrunner/guests/memory";
 const TIME: &str = "/boot/testrunner/guests/time";
 const FILES: &str = "/boot/testrunner/guests/files";
 const SIGNALS: &str = "/boot/testrunner/guests/signals";
+const THREADS: &str = "/boot/testrunner/guests/threads";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
 const GUEST_FILE: &str = "/linux-guest-file";
@@ -50,6 +51,7 @@ const PASSED_EXIT_CODE: i32 = 42;
 const ABRT_EXIT_CODE: i32 = 134;
 const USR1_EXIT_CODE: i32 = 138;
 const SEGV_EXIT_CODE: i32 = 139;
+const TERM_EXIT_CODE: i32 = 143;
 const TSTP_EXIT_CODE: i32 = 148;
 const HELLO_LINE: &str = "hello from a Linux guest";
 const STDERR_TAIL: &str = "stderr tail without a newline";
@@ -471,6 +473,38 @@ fn linux_signals_deliver_frames_masks_and_fault_handlers() {
         ("stack-overflow", SEGV_EXIT_CODE),
     ] {
         let pid = stand.spawn_when_free(SIGNALS, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(expected)));
+    }
+}
+
+#[test_harness::test]
+fn linux_threads_futex_and_cross_thread_signals_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in [
+        "join",
+        "shared",
+        "fork",
+        "tids",
+        "futex-wait",
+        "mutex",
+        "condvar",
+        "futex-pi",
+        "pthread-kill-spin",
+        "clone-signal-race",
+        "kill-mask",
+        "futex-eintr",
+        "sleep-eintr",
+    ] {
+        let pid = stand.spawn_when_free(THREADS, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+
+    for (mode, expected) in [
+        ("main-exit", 7),
+        ("exit-group", 5),
+        ("sigterm-waiter", TERM_EXIT_CODE),
+    ] {
+        let pid = stand.spawn_when_free(THREADS, &[mode]);
         test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(expected)));
     }
 }

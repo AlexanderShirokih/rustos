@@ -102,5 +102,8 @@ ipc::protocol! {
 
         /// Секунды эпохи Unix по часам машины. `None` - службы часов нет.
         call async fn realtime() -> Option<u64>;
+
+        /// Идентификатор нового потока из пространства pid. `None` - значки исчерпаны.
+        call fn thread_id() -> Option<i32>;
     }
 }

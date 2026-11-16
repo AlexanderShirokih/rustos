@@ -2,7 +2,7 @@
 //! корня пространства имён, пути `/dev/null`, `/dev/zero` и `/dev/urandom` открывают узлы
 //! обработчика без обращения к файловой системе.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use ::linux_process::{
     AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, Device, ENAMETOOLONG, NodeClass, Opening, Stat, errno,
@@ -28,29 +28,32 @@ pub(super) fn openat(guest: &Guest, dirfd: u64, address: u64, flags: u64) -> Res
     let path = absolute_path(dirfd, address)?;
     let open = match Device::of_path(path.as_bytes()) {
         Some(device) => open_device(device, opening)?,
-        None => Open::File(Box::new(open_file(guest, &path, opening)?)),
+        None => Open::File(Arc::new(open_file(guest, &path, opening)?)),
     };
 
     descriptors::insert(open)
 }
 
 pub(super) fn lseek(descriptor: u64, offset: u64, from: u64) -> Result<u64, u64> {
-    descriptors::with(descriptor, |open| match open {
+    let open = descriptors::get(descriptor)?;
+    match open {
         Open::Input | Open::Output(_) => Err(errno(Errno::IllegalSeek)),
         Open::Device(..) => Ok(0),
         Open::File(file) => {
             let position = file
                 .description
+                .lock()
                 .seek(offset.cast_signed(), whence(from).map_err(errno)?)
                 .map_err(errno)?;
 
             Ok(position.cast_unsigned())
         }
-    })
+    }
 }
 
 pub(super) fn fstat(descriptor: u64, address: u64) -> Result<u64, u64> {
-    let stat = descriptors::with(descriptor, |open| stat_of(open))?;
+    let open = descriptors::get(descriptor)?;
+    let stat = stat_of(&open)?;
 
     store(address, &stat)
 }
@@ -107,7 +110,7 @@ fn open_file(guest: &Guest, path: &str, opening: Opening) -> Result<File, u64> {
     .map_err(errno)?;
 
     Ok(File {
-        description: Description::new(node, options.append),
+        description: runtime::Mutex::new(Description::new(node, options.append)),
         access: options.access,
     })
 }
@@ -116,7 +119,12 @@ fn stat_of(open: &Open) -> Result<Stat, u64> {
     match open {
         Open::Input | Open::Output(_) => Ok(Stat::new(NodeClass::Character { device: 0 }, 0, 0, 0)),
         Open::Device(device, _) => Ok(device_stat(*device)),
-        Open::File(file) => file.description.metadata().map(node_stat).map_err(errno),
+        Open::File(file) => file
+            .description
+            .lock()
+            .metadata()
+            .map(node_stat)
+            .map_err(errno),
     }
 }
 
@@ -178,19 +186,23 @@ fn absolute(dirfd: u64, path: Vec<u8>) -> Result<String, u64> {
 
 fn guest_path(address: u64) -> Result<Vec<u8>, u64> {
     let mut path = Vec::new();
+    let mut page = [0_u8; PAGE_SIZE];
     let mut cursor = address;
     while path.len() < PATH_MAX_BYTES {
         // Чтение не выходит за страницу с завершающим нулём, и следующая страница может быть
         // не отображена.
         let page_rest = PAGE_BYTES - cursor % PAGE_BYTES;
         let wanted = u64::try_from(PATH_MAX_BYTES - path.len()).unwrap_or(page_rest);
-        let bytes = memory::readable(cursor, page_rest.min(wanted))?;
-        if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
-            path.extend_from_slice(bytes.get(..end).unwrap_or_default());
+        let chunk_len =
+            usize::try_from(page_rest.min(wanted)).map_err(|_| ::linux_process::EFAULT)?;
+        let chunk = page.get_mut(..chunk_len).ok_or(::linux_process::EFAULT)?;
+        memory::copy_from_guest(cursor, chunk)?;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            path.extend_from_slice(chunk.get(..end).unwrap_or_default());
 
             return Ok(path);
         }
-        path.extend_from_slice(bytes);
+        path.extend_from_slice(chunk);
         cursor = cursor.saturating_add(page_rest.min(wanted));
     }
 

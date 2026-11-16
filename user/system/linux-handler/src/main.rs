@@ -7,6 +7,7 @@
 //! завершает процесс кодом [`START_FAILED_EXIT_CODE`].
 #![no_std]
 #![no_main]
+#![feature(thread_local)]
 
 extern crate alloc;
 
@@ -20,6 +21,7 @@ mod layout;
 mod memory;
 mod signals;
 mod start;
+mod threads;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;

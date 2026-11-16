@@ -347,6 +347,10 @@ impl linux_process::Service<Delivery> for Server {
     async fn realtime(&self, _frame: &Delivery) -> Option<u64> {
         self.clock().await?.now().await.ok()
     }
+
+    fn thread_id(&self, _frame: &Delivery) -> Option<i32> {
+        i32::try_from(self.processes.create_badge().get()).ok()
+    }
 }
 
 fn log_output(pid: u64, stream: OutputStream, line: &str) {

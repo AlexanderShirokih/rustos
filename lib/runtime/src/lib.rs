@@ -34,8 +34,8 @@ mod tls_block;
 pub(crate) use atomic_handle::restore;
 pub use clock::{Instant, install_realtime, realtime};
 pub use futex::{
-    Futex, futex_bucket, futex_wait, futex_wait_interleaved, futex_wait_without_slot, futex_wake,
-    futex_wake_all,
+    Futex, Wake, futex_bucket, futex_wait, futex_wait_interleaved, futex_wait_until,
+    futex_wait_without_slot, futex_wake, futex_wake_all, futex_wake_at,
 };
 pub use heap::{ProcessHeap, alloc, dealloc};
 pub use imports::start_component;

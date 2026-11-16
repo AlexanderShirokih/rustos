@@ -24,6 +24,7 @@ mod mmap;
 mod program;
 mod signal;
 mod stack;
+mod thread;
 mod time;
 
 pub use abi::{
@@ -45,6 +46,7 @@ pub use signal::{
     SI_KERNEL, SI_TKILL, SI_USER, Signal, SignalInfo, SignalSet, TRAP_BRKPT,
 };
 pub use stack::{StackError, StackInput, write_initial_stack};
+pub use thread::{CloneFlags, EINTR, FUTEX_CLOCK_REALTIME, FUTEX_PRIVATE_FLAG, FutexOperation};
 pub use time::{
     Clock, GETRANDOM_BYTES_MAX, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, TIMER_ABSTIME, Timespec,
     Timeval,

@@ -1,10 +1,10 @@
-//! Вызовы действий, масок, альтернативного стека, посылки сигналов себе и идентификаторов
-//! процесса и потока.
+//! Вызовы действий, масок, альтернативного стека, посылки сигналов потокам и процессу, а также
+//! идентификаторов процесса и потока.
 
 use ::linux_process::{Action, AltStack, AltStackError, ESRCH, MaskHow, Signal, SignalSet, errno};
 use posix::Errno;
 
-use crate::{guest::Guest, memory, signals};
+use crate::{guest::Guest, memory, signals, threads};
 
 const EINVAL: u64 = errno(Errno::InvalidArgument);
 const ENOMEM: u64 = errno(Errno::OutOfMemory);
@@ -86,7 +86,7 @@ pub(super) fn kill(guest: &Guest, pid: u64, signal: u64) -> Result<u64, u64> {
         return Err(ESRCH);
     }
     if let Some(signal) = signal {
-        signals::enqueue(signal, signals::Target::Process);
+        signals::send_to_process(signal);
     }
 
     Ok(0)
@@ -108,11 +108,12 @@ pub(super) fn tgkill(
         return Err(EINVAL);
     }
     let signal = parse_kill_signal(signal)?;
-    if thread != guest.pid() || (group != -1 && group != guest.pid()) {
+    if group != -1 && group != guest.pid() {
         return Err(ESRCH);
     }
+    let target = threads::find(thread).ok_or(ESRCH)?;
     if let Some(signal) = signal {
-        signals::enqueue(signal, signals::Target::Thread);
+        signals::send_to_thread(&target, signal);
     }
 
     Ok(0)
@@ -120,6 +121,10 @@ pub(super) fn tgkill(
 
 pub(super) const fn getpid(guest: &Guest) -> u64 {
     guest.pid().cast_unsigned() as u64
+}
+
+pub(super) fn gettid() -> u64 {
+    threads::gettid()
 }
 
 fn parse_altstack(address: u64, on_stack: bool) -> Result<AltStack, u64> {

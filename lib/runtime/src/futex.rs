@@ -41,6 +41,14 @@ pub type SmallFutex = AtomicU32;
 /// Значение [`SmallFutex`].
 pub type SmallPrimitive = u32;
 
+/// Исход ожидания [`futex_wait_until`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    Woken,
+    TimedOut,
+    Stopped,
+}
+
 const BUCKETS: usize = 8;
 
 const SLOTS: u32 = 31;
@@ -149,38 +157,50 @@ impl Deadline {
 /// пробуждение по его адресу. `None` - ждать бессрочно. `false` - истёк
 /// `timeout`, `true` - любой другой исход (в том числе ложное пробуждение).
 pub fn futex_wait(futex: &Futex, expected: Primitive, timeout: Option<Duration>) -> bool {
-    wait_until(futex, expected, &Deadline::after(timeout), || {})
+    futex_wait_until(futex, expected, timeout, || false) != Wake::TimedOut
+}
+
+/// Как [`futex_wait`], но возвращает [`Wake::Stopped`], когда `stop` истинно.
+pub fn futex_wait_until(
+    futex: &Futex,
+    expected: Primitive,
+    timeout: Option<Duration>,
+    stop: impl Fn() -> bool,
+) -> Wake {
+    wait_until(futex, expected, &Deadline::after(timeout), stop, || {})
 }
 
 pub(crate) fn wait_deadline(futex: &Futex, expected: Primitive, deadline: &Deadline) -> bool {
-    wait_until(futex, expected, deadline, || {})
+    wait_until(futex, expected, deadline, || false, || {}) != Wake::TimedOut
 }
 
-/// Тестовый разрез [`futex_wait`]: `between` вызывается в окне между проверкой
-/// значения и парковкой.
+/// Тестовый разрез [`futex_wait_until`]: `between` вызывается в окне между
+/// проверкой значения и парковкой.
 #[doc(hidden)]
 pub fn futex_wait_interleaved(
     futex: &Futex,
     expected: Primitive,
     timeout: Option<Duration>,
+    stop: impl Fn() -> bool,
     between: impl FnOnce(),
-) -> bool {
-    wait_until(futex, expected, &Deadline::after(timeout), between)
+) -> Wake {
+    wait_until(futex, expected, &Deadline::after(timeout), stop, between)
 }
 
-/// Тестовый разрез [`futex_wait`]: ожидание без слота в бакете - путь, на
+/// Тестовый разрез [`futex_wait_until`]: ожидание без слота в бакете - путь, на
 /// который сходит waiter, когда слоты бакета заняты.
 #[doc(hidden)]
 pub fn futex_wait_without_slot(
     futex: &Futex,
     expected: Primitive,
     timeout: Option<Duration>,
-) -> bool {
+    stop: impl Fn() -> bool,
+) -> Wake {
     let bucket = bucket_for(address_of(futex));
     let deadline = Deadline::after(timeout);
 
     loop {
-        if let Some(outcome) = slotless_round(futex, expected, bucket, &deadline) {
+        if let Some(outcome) = slotless_round(futex, expected, bucket, &deadline, &stop) {
             return outcome;
         }
     }
@@ -194,20 +214,30 @@ pub fn futex_bucket(futex: &Futex) -> usize {
 
 /// Будит ждущих по адресу `futex`. `true`, если пробуждение кому-то адресовано.
 pub fn futex_wake(futex: &Futex) -> bool {
-    wake_published(futex) != 0
+    wake_published(address_of(futex)) != 0
 }
 
 /// Будит всех ждущих по адресу `futex`.
 pub fn futex_wake_all(futex: &Futex) {
-    wake_published(futex);
+    wake_published(address_of(futex));
+}
+
+/// Будит ждущих по адресу `address`, кратному 4 и отличному от нуля.
+/// Возвращает число снятых слотов.
+pub fn futex_wake_at(address: usize) -> u32 {
+    if address == 0 || !address.is_multiple_of(align_of::<Futex>()) {
+        return 0;
+    }
+    wake_published(address as u64).count_ones()
 }
 
 fn wait_until(
     futex: &Futex,
     expected: Primitive,
     deadline: &Deadline,
+    stop: impl Fn() -> bool,
     between: impl FnOnce(),
-) -> bool {
+) -> Wake {
     let address = address_of(futex);
     let bucket = bucket_for(address);
     let mut between = Some(between);
@@ -224,14 +254,14 @@ fn wait_until(
                 futex,
                 expected,
             };
-            let woken = park(&parked, deadline, &mut between);
+            let outcome = park(&parked, deadline, &stop, &mut between);
             if let Some(taken) = bucket.slots.get(slot as usize) {
                 taken.store(SLOT_FREE, Release);
             }
-            return woken;
+            return outcome;
         }
 
-        if let Some(outcome) = slotless_round(futex, expected, bucket, deadline) {
+        if let Some(outcome) = slotless_round(futex, expected, bucket, deadline, &stop) {
             return outcome;
         }
     }
@@ -242,13 +272,17 @@ fn slotless_round(
     expected: Primitive,
     bucket: &Bucket,
     deadline: &Deadline,
-) -> Option<bool> {
+    stop: impl Fn() -> bool,
+) -> Option<Wake> {
+    if stop() {
+        return Some(Wake::Stopped);
+    }
     if futex.load(SeqCst) != expected {
-        return Some(true);
+        return Some(Wake::Woken);
     }
 
     let Some(remaining) = deadline.remaining() else {
-        return Some(false);
+        return Some(Wake::TimedOut);
     };
 
     match bucket.signal() {
@@ -261,10 +295,15 @@ fn slotless_round(
     None
 }
 
-fn park(parked: &Parked<'_>, deadline: &Deadline, between: &mut Option<impl FnOnce()>) -> bool {
+fn park(
+    parked: &Parked<'_>,
+    deadline: &Deadline,
+    stop: impl Fn() -> bool,
+    between: &mut Option<impl FnOnce()>,
+) -> Wake {
     let bit = 1 << parked.slot;
     let Some(slot) = parked.bucket.slots.get(parked.slot as usize) else {
-        return false;
+        return Wake::TimedOut;
     };
 
     loop {
@@ -275,23 +314,33 @@ fn park(parked: &Parked<'_>, deadline: &Deadline, between: &mut Option<impl FnOn
         slot.store(parked.address, Release);
         fence(SeqCst);
 
+        if stop() {
+            take_slot(slot, parked.address);
+            return Wake::Stopped;
+        }
         if parked.futex.load(SeqCst) != parked.expected {
             take_slot(slot, parked.address);
-            return true;
+            return Wake::Woken;
         }
         if let Some(run) = between.take() {
             run();
         }
 
         let Some(remaining) = deadline.remaining() else {
-            return !take_slot(slot, parked.address);
+            return if take_slot(slot, parked.address) {
+                Wake::TimedOut
+            } else if stop() {
+                Wake::Stopped
+            } else {
+                Wake::Woken
+            };
         };
         let outcome = signal_wait_one(parked.signal, bit, remaining);
         if !take_slot(slot, parked.address) {
-            return true;
+            return if stop() { Wake::Stopped } else { Wake::Woken };
         }
         if outcome == SYSCALL_RETURN_TIMEOUT {
-            return false;
+            return Wake::TimedOut;
         }
     }
 }
@@ -304,12 +353,11 @@ fn take_slot(slot: &AtomicU64, expected: u64) -> bool {
             .is_ok()
 }
 
-fn wake_published(futex: &Futex) -> u32 {
-    let address = address_of(futex);
+fn wake_published(address: u64) -> u32 {
     let bucket = bucket_for(address);
 
-    // Ждущий публикует слот до чтения значения, будящий меняет значение до
-    // чтения слотов. Общий порядок SeqCst не даёт разойтись обеим парам.
+    // Ждущий публикует слот до чтения значения и условия остановки, будящий меняет
+    // их до чтения слотов. Общий порядок SeqCst не даёт разойтись обеим парам.
     fence(SeqCst);
     let mask = bucket.detach(address);
     if mask != 0

@@ -32,10 +32,12 @@ const AARCH64_FSTAT: u64 = 80;
 const AARCH64_EXIT: u64 = 93;
 const AARCH64_EXIT_GROUP: u64 = 94;
 const AARCH64_SET_TID_ADDRESS: u64 = 96;
+const AARCH64_FUTEX: u64 = 98;
 const AARCH64_NANOSLEEP: u64 = 101;
 const AARCH64_CLOCK_GETTIME: u64 = 113;
 const AARCH64_CLOCK_GETRES: u64 = 114;
 const AARCH64_CLOCK_NANOSLEEP: u64 = 115;
+const AARCH64_SCHED_YIELD: u64 = 124;
 const AARCH64_KILL: u64 = 129;
 const AARCH64_TKILL: u64 = 130;
 const AARCH64_TGKILL: u64 = 131;
@@ -49,6 +51,7 @@ const AARCH64_GETPID: u64 = 172;
 const AARCH64_GETTID: u64 = 178;
 const AARCH64_BRK: u64 = 214;
 const AARCH64_MUNMAP: u64 = 215;
+const AARCH64_CLONE: u64 = 220;
 const AARCH64_MMAP: u64 = 222;
 const AARCH64_MPROTECT: u64 = 226;
 const AARCH64_GETRANDOM: u64 = 278;
@@ -92,10 +95,12 @@ pub enum Call {
     Exit,
     ExitGroup,
     SetTidAddress,
+    Futex,
     Nanosleep,
     ClockGettime,
     ClockGetres,
     ClockNanosleep,
+    SchedYield,
     Kill,
     Tkill,
     Tgkill,
@@ -110,6 +115,7 @@ pub enum Call {
     Getrandom,
     Brk,
     Munmap,
+    Clone,
     Mmap,
     Mprotect,
 }
@@ -149,10 +155,12 @@ impl Call {
             AARCH64_EXIT => Some(Self::Exit),
             AARCH64_EXIT_GROUP => Some(Self::ExitGroup),
             AARCH64_SET_TID_ADDRESS => Some(Self::SetTidAddress),
+            AARCH64_FUTEX => Some(Self::Futex),
             AARCH64_NANOSLEEP => Some(Self::Nanosleep),
             AARCH64_CLOCK_GETTIME => Some(Self::ClockGettime),
             AARCH64_CLOCK_GETRES => Some(Self::ClockGetres),
             AARCH64_CLOCK_NANOSLEEP => Some(Self::ClockNanosleep),
+            AARCH64_SCHED_YIELD => Some(Self::SchedYield),
             AARCH64_KILL => Some(Self::Kill),
             AARCH64_TKILL => Some(Self::Tkill),
             AARCH64_TGKILL => Some(Self::Tgkill),
@@ -166,6 +174,7 @@ impl Call {
             AARCH64_GETTID => Some(Self::Gettid),
             AARCH64_BRK => Some(Self::Brk),
             AARCH64_MUNMAP => Some(Self::Munmap),
+            AARCH64_CLONE => Some(Self::Clone),
             AARCH64_MMAP => Some(Self::Mmap),
             AARCH64_MPROTECT => Some(Self::Mprotect),
             AARCH64_GETRANDOM => Some(Self::Getrandom),
@@ -268,6 +277,7 @@ mod tests {
         assert_eq!(Call::from_number(93), Some(Call::Exit));
         assert_eq!(Call::from_number(94), Some(Call::ExitGroup));
         assert_eq!(Call::from_number(96), Some(Call::SetTidAddress));
+        assert_eq!(Call::from_number(98), Some(Call::Futex));
         assert_eq!(Call::from_number(29), Some(Call::Ioctl));
         assert_eq!(Call::from_number(57), Some(Call::Close));
         assert_eq!(Call::from_number(63), Some(Call::Read));
@@ -278,6 +288,7 @@ mod tests {
         assert_eq!(Call::from_number(113), Some(Call::ClockGettime));
         assert_eq!(Call::from_number(114), Some(Call::ClockGetres));
         assert_eq!(Call::from_number(115), Some(Call::ClockNanosleep));
+        assert_eq!(Call::from_number(124), Some(Call::SchedYield));
         assert_eq!(Call::from_number(129), Some(Call::Kill));
         assert_eq!(Call::from_number(130), Some(Call::Tkill));
         assert_eq!(Call::from_number(131), Some(Call::Tgkill));
@@ -291,6 +302,7 @@ mod tests {
         assert_eq!(Call::from_number(178), Some(Call::Gettid));
         assert_eq!(Call::from_number(214), Some(Call::Brk));
         assert_eq!(Call::from_number(215), Some(Call::Munmap));
+        assert_eq!(Call::from_number(220), Some(Call::Clone));
         assert_eq!(Call::from_number(222), Some(Call::Mmap));
         assert_eq!(Call::from_number(226), Some(Call::Mprotect));
         assert_eq!(Call::from_number(278), Some(Call::Getrandom));

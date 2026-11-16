@@ -5,7 +5,7 @@
 use filesystem_client::{FileSystem, FileSystemEnvironment};
 use kernel_objects::Session;
 use posix::Errno;
-use spin::Mutex;
+use runtime::Mutex;
 
 use crate::guest::Guest;
 
