@@ -11,6 +11,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
     process::Command,
 };
 
@@ -71,11 +72,16 @@ pub(crate) fn run() -> Result<()> {
         .env("CARGO_PROFILE_DEV_PANIC", "unwind");
 
     let mut reported = BTreeSet::new();
-    let status = shell::run_streaming(&mut command, "cargo test", |line| {
+    let streamed = shell::run_streaming(&mut command, "cargo test", |line| {
         if let Some(name) = passed_test(line) {
             reported.insert(name.to_owned());
         }
+
+        ControlFlow::Continue(())
     })?;
+    let shell::Streamed::Exited(status) = streamed else {
+        bail!("Race tests were stopped before they exited");
+    };
     if !status.success() {
         bail!("Race tests failed with {status}");
     }

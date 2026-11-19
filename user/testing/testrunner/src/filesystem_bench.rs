@@ -6,11 +6,14 @@ use alloc::{format, vec};
 use filesystem_abi::{AccessMode, OpenFlags, Path};
 use filesystem_client::FileSystem;
 use kernel_objects::{Mapping, Resource, Session};
-use runtime::{Instant, MemoryAccess, UserMemFlags};
+use runtime::{MemoryAccess, UserMemFlags};
 use syscall::Rights;
 use userland::USERLAND_PAGE_SIZE;
 
-use crate::filesystem::{connect, open, ram_session, root_view};
+use crate::{
+    bench::nanos_per_op,
+    filesystem::{connect, open, ram_session, root_view},
+};
 
 const SIZES: [usize; 3] = [64, 4096, 64 * 1024];
 
@@ -20,15 +23,6 @@ fn rounds_for(size: usize) -> u64 {
         1025..=8192 => 64,
         _ => 16,
     }
-}
-
-fn nanos_per_op(rounds: u64, mut operation: impl FnMut()) -> u64 {
-    crate::bench::settle();
-    let start = Instant::now();
-    for _ in 0..rounds {
-        operation();
-    }
-    Instant::now().as_nanos().saturating_sub(start.as_nanos()) / rounds
 }
 
 #[test_harness::test(bench)]

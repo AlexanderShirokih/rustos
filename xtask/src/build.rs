@@ -2,15 +2,12 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Args;
 use userland_image_tool::ExtraFile;
 
 use crate::{
-    artifacts::{BootImageVersion, build_android, build_binary},
-    context::{BootFormat, BuildContext},
-    ext4_images,
-    shell::execute_commands,
+    artifacts::build_boot_artifact, context::BuildContext, ext4_images, shell::execute_commands,
     userland,
 };
 
@@ -47,12 +44,7 @@ pub(crate) fn run(args: BuildArgs) -> Result<()> {
     )?;
     ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
 
-    let output = match ctx.spec.boot.format {
-        BootFormat::LinuxArm64 => build_binary(&ctx)?,
-        BootFormat::AndroidBootV1 => build_android(&ctx, BootImageVersion::V1)?,
-        BootFormat::AndroidBootV2 => build_android(&ctx, BootImageVersion::V2)?,
-        BootFormat::Uefi => bail!("UEFI boot not implemented yet"),
-    };
+    let output = build_boot_artifact(&ctx)?;
     println!("Done: {}", output.display());
 
     if args.run {

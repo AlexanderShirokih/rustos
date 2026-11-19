@@ -16,7 +16,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BootImageVersion {
+enum BootImageVersion {
     V1,
     V2,
 }
@@ -231,13 +231,22 @@ fn pad_file(path: &Path, min_size: u64) -> Result<()> {
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-pub(crate) fn build_binary(ctx: &BuildContext) -> Result<PathBuf> {
+pub(crate) fn build_boot_artifact(ctx: &BuildContext) -> Result<PathBuf> {
+    match ctx.spec.boot.format {
+        BootFormat::LinuxArm64 => build_binary(ctx),
+        BootFormat::AndroidBootV1 => build_android(ctx, BootImageVersion::V1),
+        BootFormat::AndroidBootV2 => build_android(ctx, BootImageVersion::V2),
+        BootFormat::Uefi => bail!("UEFI boot not implemented yet"),
+    }
+}
+
+fn build_binary(ctx: &BuildContext) -> Result<PathBuf> {
     cargo_build(ctx)?;
     make_kernel_bin(ctx)?;
     Ok(ctx.kernel_bin())
 }
 
-pub(crate) fn build_android(ctx: &BuildContext, version: BootImageVersion) -> Result<PathBuf> {
+fn build_android(ctx: &BuildContext, version: BootImageVersion) -> Result<PathBuf> {
     cargo_build(ctx)?;
     make_kernel_bin(ctx)?;
     make_kernel_gz(ctx)?;

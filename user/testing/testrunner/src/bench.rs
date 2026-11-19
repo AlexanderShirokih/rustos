@@ -36,3 +36,14 @@ pub(crate) fn settle() {
         }
     }
 }
+
+pub(crate) fn nanos_per_op(rounds: u64, mut operation: impl FnMut()) -> u64 {
+    settle();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        operation();
+    }
+    let elapsed = Instant::now().as_nanos().saturating_sub(start.as_nanos());
+
+    elapsed / rounds
+}

@@ -28,7 +28,7 @@ use crate::{
 };
 
 const EXCEPTION_FIXTURE: &str = "/exception-fixture/exec";
-const RETURN_FAILED_EXIT_CODE: u64 = 0xE0;
+pub(crate) const RETURN_FAILED_EXIT_CODE: u64 = 0xE0;
 
 const EC_SHIFT: u64 = 26;
 const EC_MASK: u64 = 0x3F;

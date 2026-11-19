@@ -6,7 +6,7 @@
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::hint::black_box;
 
-use runtime::Instant;
+use crate::bench::nanos_per_op;
 
 const SIZES: [usize; 6] = [32, 256, 2048, 4096, 16 * 1024, 64 * 1024];
 
@@ -18,16 +18,6 @@ fn rounds_for(size: usize) -> u64 {
         2049..=16384 => 128,
         _ => 32,
     }
-}
-
-fn nanos_per_op(rounds: u64, mut operation: impl FnMut()) -> u64 {
-    crate::bench::settle();
-    let start = Instant::now();
-    for _ in 0..rounds {
-        operation();
-    }
-    let elapsed = Instant::now().as_nanos().saturating_sub(start.as_nanos());
-    elapsed / rounds
 }
 
 fn layout_of(size: usize) -> Layout {

@@ -1,7 +1,9 @@
-//! Двухпроходные QEMU-тесты: pass "kernel" и pass "userland".
+//! Проходы testrunner на машине спеки, pass "kernel" и pass "userland". Проход заканчивается на
+//! маркере `[TEST-DONE]` или `[TEST-FAIL]`, и команда запуска получает SIGTERM.
 
 use std::{
     fs,
+    ops::ControlFlow,
     os::unix::process::ExitStatusExt as _,
     path::Path,
     process::{Command, ExitStatus},
@@ -11,7 +13,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use userland_image_tool::{BuildEnvironment, ExtraFile};
 
-use crate::{artifacts::build_binary, context::BuildContext, ext4_images, shell, userland};
+use crate::{
+    artifacts::build_boot_artifact,
+    context::BuildContext,
+    ext4_images,
+    shell::{self, Streamed},
+    userland,
+};
 
 pub(crate) const DEFAULT_SPEC: &str = "devices/spec/qemu-aarch64-test.yaml";
 
@@ -43,7 +51,7 @@ pub(crate) struct StressRun {
     pub(crate) timeout: u64,
 }
 
-struct QemuPass<'a> {
+struct TestPass<'a> {
     label: &'a str,
     spec: &'a Path,
     machine: Option<Machine>,
@@ -66,7 +74,7 @@ pub(crate) fn qemu_test(
 ) -> Result<()> {
     let image = Path::new(TESTRUNNER_IMAGE);
     let filter_file = filter_file(filter)?;
-    let kernel = qemu_test_pass(QemuPass {
+    let kernel = test_pass(TestPass {
         label: "kernel",
         spec,
         machine: None,
@@ -80,7 +88,7 @@ pub(crate) fn qemu_test(
         expected_epochs: None,
         durations,
     })?;
-    let userland = qemu_test_pass(QemuPass {
+    let userland = test_pass(TestPass {
         label: "userland",
         spec,
         machine: None,
@@ -99,7 +107,7 @@ pub(crate) fn qemu_test(
 
 pub(crate) fn qemu_bench(timeout: u64, spec: &Path, filter: Option<&str>) -> Result<()> {
     let filter_file = filter_file(filter)?;
-    let ran = qemu_test_pass(QemuPass {
+    let ran = test_pass(TestPass {
         label: "bench",
         spec,
         machine: None,
@@ -154,7 +162,7 @@ pub(crate) fn qemu_stress(run: StressRun) -> Result<()> {
         machine.cpus, machine.memory_mib
     );
 
-    qemu_test_pass(QemuPass {
+    test_pass(TestPass {
         label: "stress",
         spec: Path::new(DEFAULT_SPEC),
         machine: Some(machine),
@@ -236,8 +244,8 @@ fn expected_epochs(steps: u64, epoch: u64) -> u64 {
     steps.div_ceil(epoch)
 }
 
-fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
-    let QemuPass {
+fn test_pass(pass: TestPass<'_>) -> Result<usize> {
+    let TestPass {
         label,
         spec,
         machine,
@@ -251,7 +259,7 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
         expected_epochs,
         durations,
     } = pass;
-    println!("=== qemu-test pass: {label} ===");
+    println!("=== test pass: {label} ===");
 
     let vars = machine
         .map(|machine| {
@@ -272,24 +280,28 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
         files,
     )?;
     ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
-    build_binary(&ctx)?;
+    build_boot_artifact(&ctx)?;
 
-    let qemu_cmd = ctx
+    let run_cmd = ctx
         .spec
         .run
         .first()
         .with_context(|| format!("No run commands in {}", spec.display()))?;
 
+    // Плата не выключается после прохода. `exec` делает `timeout` прямым потомком, и
+    // остановка по маркеру доходит до команды запуска.
     let mut command = Command::new("sh");
     command
-        .args(["-c", &format!("timeout {timeout} {qemu_cmd}")])
+        .args(["-c", &format!("exec timeout {timeout} {run_cmd}")])
         .current_dir(&ctx.project_root);
 
     let mut markers = TestMarkers::default();
     let mut timings = TestTimings::default();
-    let status = shell::run_streaming(&mut command, "QEMU", |line| {
+    let streamed = shell::run_streaming(&mut command, "test pass", |line| {
         markers.observe(line);
         timings.observe(line, Instant::now());
+
+        markers.finished()
     })?;
     let place = match (timings.running(), &markers.stress_started) {
         (Some(test), Some(seed)) => format!(" during {test} ({seed})"),
@@ -303,14 +315,16 @@ fn qemu_test_pass(pass: QemuPass<'_>) -> Result<usize> {
         }
     }
 
-    if !status.success() {
+    if let Streamed::Exited(status) = streamed
+        && !status.success()
+    {
         if let Some(refusal) = markers.expiry_refusal(label) {
             bail!(refusal);
         }
         if status.code() == Some(124) {
-            bail!("QEMU pass '{label}' timed out after {timeout}s{place}");
+            bail!("Pass '{label}' timed out after {timeout}s{place}");
         }
-        bail!("QEMU pass '{label}' {}{place}", exit_description(status));
+        bail!("Pass '{label}' {}{place}", exit_description(status));
     }
 
     markers.verify(label, filtered, expected_seeds, expected_epochs)
@@ -402,12 +416,20 @@ impl TestMarkers {
         }
     }
 
+    fn finished(&self) -> ControlFlow<()> {
+        if self.done.is_some() || self.failed > 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
     fn expiry_refusal(&self, label: &str) -> Option<String> {
         // Истечение отведённого операции времени не находка, и вердикт
         // называет его отдельно от нарушенного утверждения.
         self.stress_expiry.as_ref().map(|line| {
             format!(
-                "QEMU pass '{label}': a stress operation ran out of its allotted time, \
+                "Pass '{label}': a stress operation ran out of its allotted time, \
                  not a violated assertion: {line}"
             )
         })
@@ -424,27 +446,24 @@ impl TestMarkers {
             bail!(refusal);
         }
         if self.failed > 0 {
-            bail!(
-                "QEMU pass '{label}': {} tests reported TEST-FAIL",
-                self.failed
-            );
+            bail!("Pass '{label}': {} tests reported TEST-FAIL", self.failed);
         }
         let Some(announced) = self.announced else {
-            bail!("QEMU pass '{label}': TEST-RUN marker not found");
+            bail!("Pass '{label}': TEST-RUN marker not found");
         };
         if announced == 0 && !filtered {
-            bail!("QEMU pass '{label}': TEST-RUN announced no tests for this profile");
+            bail!("Pass '{label}': TEST-RUN announced no tests for this profile");
         }
         if self.done != Some(announced) {
             bail!(
-                "QEMU pass '{label}': TEST-DONE does not match TEST-RUN ({:?} != {announced}) - \
+                "Pass '{label}': TEST-DONE does not match TEST-RUN ({:?} != {announced}) - \
                  the run was cut short",
                 self.done
             );
         }
         if self.started != announced || self.passed + self.skipped != announced {
             bail!(
-                "QEMU pass '{label}': of {announced} tests {} started, {} passed and {} \
+                "Pass '{label}': of {announced} tests {} started, {} passed and {} \
                  skipped - some tests ended without a verdict",
                 self.started,
                 self.passed,
@@ -457,7 +476,7 @@ impl TestMarkers {
             let expected = usize::try_from(seeds).unwrap_or(usize::MAX) * announced;
             if self.stress_seeds != expected {
                 bail!(
-                    "QEMU pass '{label}': {} of {expected} stress seeds reported STRESS-PASS",
+                    "Pass '{label}': {} of {expected} stress seeds reported STRESS-PASS",
                     self.stress_seeds
                 );
             }
@@ -468,13 +487,13 @@ impl TestMarkers {
             let expected = usize::try_from(epochs).unwrap_or(usize::MAX);
             if self.stress_epochs != expected {
                 bail!(
-                    "QEMU pass '{label}': {} of {expected} stress epochs reported STRESS-EPOCH",
+                    "Pass '{label}': {} of {expected} stress epochs reported STRESS-EPOCH",
                     self.stress_epochs
                 );
             }
         }
         println!(
-            "qemu-test pass '{label}': {} tests passed, {} skipped",
+            "Pass '{label}': {} tests passed, {} skipped",
             self.passed, self.skipped
         );
         Ok(announced)
@@ -559,6 +578,21 @@ mod tests {
         assert_eq!(markers.started, 3);
         assert_eq!(markers.passed, 3);
         assert_eq!(markers.verify("kernel", false, None, None).ok(), Some(3));
+    }
+
+    #[test]
+    fn the_pass_finishes_on_done_or_on_a_failure() {
+        let mut lines = full_run(2);
+        let done = lines.pop().expect("a full run ends with TEST-DONE");
+        let mut markers = observe_all(&borrow(&lines));
+        assert!(markers.finished().is_continue());
+
+        markers.observe(&done);
+        assert!(markers.finished().is_break());
+
+        let mut failed = TestMarkers::default();
+        failed.observe("[TEST-FAIL: boom] at a.rs:1");
+        assert!(failed.finished().is_break());
     }
 
     #[test]

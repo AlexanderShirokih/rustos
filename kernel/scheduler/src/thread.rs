@@ -263,6 +263,8 @@ impl<A: ArchContext> Thread<A> {
     }
 
     fn interrupt_handler(&self) -> Option<UserExceptionHandler> {
+        // Поток в обработке получает событие после возврата в код пользователя, и его ожидания
+        // запрос не снимает.
         self.exception_handler.filter(|_| !self.handling_exception)
     }
 

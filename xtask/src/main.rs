@@ -54,7 +54,7 @@ enum Commands {
     Check(CheckArgs),
     /// Build the kernel for a device
     Build(BuildArgs),
-    /// Run the QEMU integration tests
+    /// Run the testrunner integration tests on the spec machine
     QemuTest {
         /// Run only the tests whose path contains this substring
         filter: Option<String>,
@@ -68,7 +68,7 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         durations: usize,
     },
-    /// Run the userspace benchmarks in QEMU
+    /// Run the userspace benchmarks on the spec machine
     Bench {
         /// Run only the benchmarks whose path contains this substring
         filter: Option<String>,
