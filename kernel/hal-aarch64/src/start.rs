@@ -25,6 +25,7 @@ mod consts;
 mod cpu;
 mod exception;
 mod memory;
+mod memory_routines;
 #[cfg(not(test))]
 mod panic;
 mod power;

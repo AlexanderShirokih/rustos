@@ -8,6 +8,7 @@ mod exception;
 mod kheap;
 mod layout;
 mod lower_half;
+mod memory_routines;
 mod page_flags;
 mod probe_va;
 mod smp;

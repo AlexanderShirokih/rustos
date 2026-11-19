@@ -33,6 +33,8 @@ kernelspace = { path = "../kernelspace" }
 kbase = { path = "../base" }
 klog = { path = "../log" }
 memory = { path = "../memory" }
+memory-routines = { path = "../../lib/memory-routines" }
+memory-routines-test = { path = "../../lib/memory-routines-test" }
 process = { path = "../process" }
 scheduler = { path = "../scheduler" }
 syscall = { path = "../../lib/syscall" }

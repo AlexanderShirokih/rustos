@@ -6,7 +6,6 @@ use crate::memory::regs::{
     common::{EL1, ExceptionLevel},
     id_aa64mmfr0::{AsidWidth, IdAa64Mmfr0},
     mair::MemoryAttributeIndirectionRegister,
-    sctlr,
     sctlr::SystemControlRegister,
     tcr,
     tcr::{TranslationControlRegister, TtbrSel},
@@ -23,14 +22,6 @@ pub(crate) trait MmuConfig {
     fn lower_half_config(&self, asid_width: AsidWidth) -> AddressSpaceConfig<LowerHalf>;
 
     fn higher_half_config(&self, asid_width: AsidWidth) -> AddressSpaceConfig<HigherHalf>;
-
-    fn mmu_config(&self) -> sctlr::SctlrBits {
-        sctlr::SctlrBits::combine(&[
-            sctlr::SctlrBit::Mmu,
-            sctlr::SctlrBit::DCache,
-            sctlr::SctlrBit::ICache,
-        ])
-    }
 }
 
 pub(crate) struct NormalDualSpaceConfig {
@@ -109,12 +100,9 @@ impl Mmu<EL1> {
         // 5) Сброс TLB
         Tlb::invalidate();
 
-        // 6) Включение MMU + кэшей. Проверка выравнивания снимается явно: невыровненные
-        // обращения к обычной памяти разрешены на EL0 и EL1 при любом состоянии от загрузчика.
-        Sctlr::update(
-            config.mmu_config(),
-            sctlr::SctlrBits::combine(&[sctlr::SctlrBit::AlignmentCheck]),
-        );
+        // 6) Включение MMU и кэшей. Регистр пишется целиком, и невыровненные обращения к
+        // обычной памяти разрешены на EL0 и EL1 при любом состоянии от загрузчика.
+        Sctlr::enable_translation();
 
         // 7) Барьер после изменения всех регистров
         Self::full_system_barrier();

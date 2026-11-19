@@ -1,9 +1,6 @@
-//! Копирование и заполнение памяти для кода компилятора и библиотеки C: `memcpy`, `memmove` и
-//! `memset`. Процедуры обращаются к памяти невыровненными парными и векторными обращениями и
-//! годятся только для обычной памяти. Определения перекрывают слабые символы `compiler_builtins`.
-//!
-//! Тела процедур в `memcpy.s` и `memset.s` - Arm Optimized Routines в редакции picolibc 1.8.12
-//! под лицензией MIT.
+//! Символы `memcpy`, `memmove` и `memset` программы для кода компилятора и библиотеки C.
+//! Определения перекрывают слабые символы `compiler_builtins` и переходят на процедуры
+//! `memory-routines`.
 
 use core::{
     arch::naked_asm,
@@ -17,7 +14,7 @@ unsafe extern "C" fn memcpy(
     _source: *const c_void,
     _count: usize,
 ) -> *mut c_void {
-    naked_asm!(include_str!("memcpy.s"))
+    naked_asm!("b {copy}", copy = sym memory_routines::copy)
 }
 
 #[unsafe(no_mangle)]
@@ -27,10 +24,7 @@ unsafe extern "C" fn memmove(
     _source: *const c_void,
     _count: usize,
 ) -> *mut c_void {
-    // Копия до 128 байт загружает весь диапазон в регистры до первой записи, длинная копия при
-    // приёмнике выше источника с перекрытием идёт с конца, и вход `memcpy` обслуживает
-    // перекрывающиеся диапазоны.
-    naked_asm!("b {copy}", copy = sym memcpy)
+    naked_asm!("b {copy}", copy = sym memory_routines::copy)
 }
 
 #[unsafe(no_mangle)]
@@ -40,5 +34,5 @@ unsafe extern "C" fn memset(
     _value: c_int,
     _count: usize,
 ) -> *mut c_void {
-    naked_asm!(include_str!("memset.s"))
+    naked_asm!("b {fill}", fill = sym memory_routines::fill)
 }

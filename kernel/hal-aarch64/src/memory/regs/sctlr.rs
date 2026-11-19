@@ -1,44 +1,120 @@
 //! System Control Register (SCTLR).
 //!
-//! Управляет MMU, кэшами и проверкой выравнивания обращений к памяти.
+//! Управляет MMU, кэшами, проверками выравнивания и доступом EL0 к инструкциям кэша и ожидания.
+//! Ядро пишет регистр целиком на входе CPU и при включении трансляции.
+
+use core::arch::naked_asm;
 
 use crate::{
     combine_bits,
     memory::regs::common::{EL1, ExceptionLevel},
-    read_sysreg, write_sysreg,
+    write_sysreg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SctlrBit {
     Mmu,
-    AlignmentCheck,
     DCache,
+    StackAlignment,
+    UserStackAlignment,
     ICache,
+    UserZeroBlock,
+    UserCacheType,
+    UserWaitForInterrupt,
+    UserWaitForEvent,
+    UserCacheMaintenance,
 }
 
 impl SctlrBit {
-    const fn encode(self) -> u64 {
+    pub(crate) const fn position(self) -> u32 {
         match self {
-            SctlrBit::Mmu => 1 << 0,
-            SctlrBit::AlignmentCheck => 1 << 1,
-            SctlrBit::DCache => 1 << 2,
-            SctlrBit::ICache => 1 << 12,
+            SctlrBit::Mmu => 0,
+            SctlrBit::DCache => 2,
+            SctlrBit::StackAlignment => 3,
+            SctlrBit::UserStackAlignment => 4,
+            SctlrBit::ICache => 12,
+            SctlrBit::UserZeroBlock => 14,
+            SctlrBit::UserCacheType => 15,
+            SctlrBit::UserWaitForInterrupt => 16,
+            SctlrBit::UserWaitForEvent => 18,
+            SctlrBit::UserCacheMaintenance => 26,
         }
+    }
+
+    const fn encode(self) -> u64 {
+        1 << self.position()
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+const RESERVED_ONE: u64 =
+    1 << 7 | 1 << 8 | 1 << 11 | 1 << 20 | 1 << 22 | 1 << 23 | 1 << 28 | 1 << 29;
+
+/// Тело голой процедуры, которое переходит на `on` при включённой трансляции адресов этого CPU
+/// и на `off` при выключенной. Портит `x3`, остальные регистры и стек не трогает.
+#[macro_export]
+macro_rules! branch_by_translation {
+    (on = $on:path, off = $off:path $(,)?) => {
+        ::core::arch::naked_asm!(
+            "mrs x3, sctlr_el1",
+            "tbz x3, #{translation}, 2f",
+            "b {on}",
+            "2:",
+            "b {off}",
+            translation = const $crate::memory::regs::sctlr::SctlrBit::Mmu.position(),
+            on = sym $on,
+            off = sym $off,
+        )
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SctlrBits(u64);
 
 impl SctlrBits {
-    pub(crate) const fn combine(bits: &[SctlrBit]) -> SctlrBits {
-        SctlrBits(combine_bits!(bits))
-    }
+    const BEFORE_TRANSLATION: SctlrBits = SctlrBits(
+        // Архитектура резервирует эти биты единицей на CPU без расширения, дающего биту
+        // смысл. Ядро этими расширениями не пользуется и пишет единицу на любом CPU.
+        RESERVED_ONE
+            | combine_bits!(&[
+                SctlrBit::StackAlignment,
+                SctlrBit::UserStackAlignment,
+                SctlrBit::UserZeroBlock,
+                SctlrBit::UserCacheType,
+                SctlrBit::UserWaitForInterrupt,
+                SctlrBit::UserWaitForEvent,
+                SctlrBit::UserCacheMaintenance,
+            ]),
+    );
+
+    pub(crate) const WITH_TRANSLATION: SctlrBits = SctlrBits(
+        Self::BEFORE_TRANSLATION.0
+            | combine_bits!(&[SctlrBit::Mmu, SctlrBit::DCache, SctlrBit::ICache]),
+    );
 
     #[cfg(feature = "kernel-tests")]
-    pub(crate) const fn contains(self, bit: SctlrBit) -> bool {
-        self.0 & bit.encode() != 0
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
     }
+}
+
+const _: () = assert!(
+    SctlrBits::BEFORE_TRANSLATION.0 >> 32 == 0,
+    "write_before_translation loads the value with two 16-bit moves"
+);
+
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn write_before_translation() {
+    // Вход CPU вызывает процедуру инструкцией `bl` до появления стека. Процедура портит только
+    // `x0` и `x30`.
+    naked_asm!(
+        "movz   x0, #{low}",
+        "movk   x0, #{high}, lsl #16",
+        "msr    sctlr_el1, x0",
+        "isb",
+        "ret",
+        low = const SctlrBits::BEFORE_TRANSLATION.0 & 0xFFFF,
+        high = const SctlrBits::BEFORE_TRANSLATION.0 >> 16,
+    )
 }
 
 pub(crate) struct SystemControlRegister<EL: ExceptionLevel> {
@@ -49,16 +125,12 @@ impl SystemControlRegister<EL1> {
     #[cfg(feature = "kernel-tests")]
     pub(crate) fn read() -> SctlrBits {
         // SAFETY: Чтение SCTLR_EL1 допустимо на EL1 и не меняет состояние.
-        SctlrBits(unsafe { read_sysreg!(sctlr_el1) })
+        SctlrBits(unsafe { crate::read_sysreg!(sctlr_el1) })
     }
 
-    pub(crate) fn update(enable: SctlrBits, disable: SctlrBits) {
-        // SAFETY: Чтение и запись SCTLR_EL1 допустимы на EL1. Новое значение берёт текущее,
-        // снимает биты `disable` и ставит биты `enable`. Остальные биты сохраняются, и
-        // MMU-инварианты не нарушаются.
-        unsafe {
-            let value = read_sysreg!(sctlr_el1);
-            write_sysreg!(sctlr_el1, (value & !disable.0) | enable.0);
-        }
+    pub(crate) fn enable_translation() {
+        // SAFETY: запись SCTLR_EL1 допустима на EL1. Значение включает трансляцию, и
+        // `Mmu::enable` пишет его после таблиц, TCR_EL1 и MAIR_EL1.
+        unsafe { write_sysreg!(sctlr_el1, SctlrBits::WITH_TRANSLATION.0) };
     }
 }

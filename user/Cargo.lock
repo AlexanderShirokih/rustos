@@ -3196,6 +3196,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-routines"
+version = "0.1.0"
+
+[[package]]
+name = "memory-routines-test"
+version = "0.1.0"
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4485,6 +4493,7 @@ dependencies = [
  "io",
  "ipc",
  "log-abi",
+ "memory-routines",
  "syscall",
  "syscall-user",
 ]
@@ -5216,6 +5225,7 @@ dependencies = [
  "log-abi",
  "log-relay",
  "managed-component",
+ "memory-routines-test",
  "mmio",
  "pci-abi",
  "pinctrl-msm",

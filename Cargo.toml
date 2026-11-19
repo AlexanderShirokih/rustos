@@ -22,6 +22,8 @@ members = [
     "lib/linux-process",
     "lib/mmio",
     "lib/log-abi",
+    "lib/memory-routines",
+    "lib/memory-routines-test",
     "lib/pci-abi",
     "lib/platform-abi",
     "lib/posix",

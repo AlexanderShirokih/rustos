@@ -45,6 +45,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-routines"
+version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "runtime"
 version = "0.1.0"
 dependencies = [
@@ -53,6 +60,7 @@ dependencies = [
  "io",
  "ipc",
  "log-abi",
+ "memory-routines",
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
  "syscall",

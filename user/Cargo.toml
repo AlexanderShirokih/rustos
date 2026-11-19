@@ -118,6 +118,7 @@ ipc = { path = "../lib/ipc" }
 kernel-objects = { path = "../lib/kernel-objects" }
 linux-personality-abi = { path = "../lib/linux-personality-abi" }
 linux-process = { path = "../lib/linux-process" }
+memory-routines-test = { path = "../lib/memory-routines-test" }
 mmio = { path = "../lib/mmio" }
 log-abi = { path = "../lib/log-abi" }
 pins-abi = { path = "../lib/pins-abi" }

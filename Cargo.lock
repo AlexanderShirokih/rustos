@@ -402,6 +402,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-routines"
+version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
+
+[[package]]
+name = "memory-routines-test"
+version = "0.1.0"
+
+[[package]]
 name = "mmio"
 version = "0.1.0"
 dependencies = [

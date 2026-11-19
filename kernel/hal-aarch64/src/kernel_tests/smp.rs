@@ -7,7 +7,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use capability::{ParkState, WaitToken};
@@ -15,7 +15,17 @@ use kernelspace::syscall_bridge;
 use memory::frame_allocator::FrameCount;
 use scheduler::{ArchCpu, SchedulerServiceExt, SpawnConfig, with_preemption_disabled};
 
-use crate::{memory::address_space_factory::FrameAllocatorImpl, sched::Aarch64Cpu, smp};
+use crate::{
+    memory::{
+        address_space_factory::FrameAllocatorImpl,
+        regs::{
+            common::EL1,
+            sctlr::{SctlrBits, SystemControlRegister},
+        },
+    },
+    sched::Aarch64Cpu,
+    smp,
+};
 
 const BARRIER_SPINS: usize = 50_000_000;
 
@@ -26,6 +36,7 @@ const PARK_TIMEOUT_NS: u64 = 5_000_000_000;
 
 struct Run {
     cpus: AtomicU32,
+    foreign_control: AtomicU64,
     arrived: AtomicUsize,
     done: AtomicUsize,
 }
@@ -34,6 +45,7 @@ impl Run {
     fn new() -> Self {
         Self {
             cpus: AtomicU32::new(0),
+            foreign_control: AtomicU64::new(0),
             arrived: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
         }
@@ -41,6 +53,12 @@ impl Run {
 
     fn work(&self, expected: usize) {
         self.cpus.fetch_or(current_cpu_bit(), Ordering::Relaxed);
+
+        let control = SystemControlRegister::<EL1>::read();
+        if control != SctlrBits::WITH_TRANSLATION {
+            self.foreign_control.store(control.raw(), Ordering::Relaxed);
+        }
+
         self.arrived.fetch_add(1, Ordering::Release);
 
         spin_while(|| self.arrived.load(Ordering::Acquire) < expected);
@@ -181,6 +199,22 @@ fn threads_run_on_every_online_cpu() {
         used.count_ones() as usize,
         online,
         "threads must reach every online CPU, mask {used:#x} of {online} CPU(s)"
+    );
+}
+
+#[test_harness::test]
+fn every_online_cpu_holds_the_kernel_system_control_value() {
+    let Some(run) = run_workers() else {
+        panic!("worker threads did not finish in time");
+    };
+
+    let foreign = run.foreign_control.load(Ordering::Relaxed);
+
+    assert_eq!(
+        foreign,
+        0,
+        "SCTLR_EL1 of a CPU is {foreign:#x}, the kernel writes {:#x}",
+        SctlrBits::WITH_TRANSLATION.raw()
     );
 }
 

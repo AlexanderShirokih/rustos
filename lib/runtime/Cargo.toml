@@ -28,6 +28,7 @@ rustc-dep-of-std = [
     "io/rustc-dep-of-std",
     "ipc/rustc-dep-of-std",
     "log-abi/rustc-dep-of-std",
+    "memory-routines/rustc-dep-of-std",
     "syscall/rustc-dep-of-std",
     "syscall-user/rustc-dep-of-std",
 ]
@@ -38,6 +39,7 @@ entropy = { path = "../entropy" }
 io = { path = "../io" }
 ipc = { path = "../ipc" }
 log-abi = { path = "../log-abi" }
+memory-routines = { path = "../memory-routines" }
 syscall = { path = "../syscall" }
 syscall-user = { path = "../syscall-user" }
 core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }

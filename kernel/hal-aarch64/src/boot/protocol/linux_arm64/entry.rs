@@ -10,6 +10,7 @@ use crate::{
         _bss_end, _bss_start, _stack_bottom, _stack_top, BOOT_STACK_FILL, boot_main,
     },
     consts::CNTKCTL_EL1_USER_COUNTER,
+    memory::regs::sctlr::write_before_translation,
 };
 
 #[unsafe(no_mangle)]
@@ -28,6 +29,11 @@ pub(crate) extern "C" fn _start() {
         // HCR_EL2: EL1 в AArch64
         "mov    x0, #(1 << 31)",
         "msr    hcr_el2, x0",
+        "isb",
+
+        // EL1 начинает с выключенной трансляцией. Запись идёт после `isb`: при HCR_EL2.E2H
+        // имя `sctlr_el1` на EL2 обращается к SCTLR_EL2.
+        "bl     {control_before_translation}",
 
         // Отключение ловушек SIMD/FP
         "mov    x0, #0x33ff",
@@ -44,12 +50,16 @@ pub(crate) extern "C" fn _start() {
         // SPSR_EL2: возврат в EL1h, DAIF masked
         "mov    x0, #0x3c5",
         "msr    spsr_el2, x0",
-        "adr    x0, 1f",
+        "adr    x0, 3f",
         "msr    elr_el2, x0",
         "eret",
 
-        // EL1
+        // Вход сразу на EL1 минует блок EL2 и пишет регистр здесь.
         "1:",
+        "bl     {control_before_translation}",
+
+        // EL1
+        "3:",
 
         // Инициализация SP_EL1 (физический адрес через adrp)
         "msr    spsel, #1",
@@ -131,6 +141,7 @@ pub(crate) extern "C" fn _start() {
         "wfe",
         "b      20b",
 
+        control_before_translation = sym write_before_translation,
         bss_start       = sym _bss_start,
         bss_end         = sym _bss_end,
         stack_bottom    = sym _stack_bottom,

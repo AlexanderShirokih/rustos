@@ -103,6 +103,8 @@ dependencies = [
  "kernelspace",
  "klog",
  "memory",
+ "memory-routines",
+ "memory-routines-test",
  "process",
  "scheduler",
  "serde",
@@ -238,6 +240,14 @@ dependencies = [
  "spin",
  "syscall",
 ]
+
+[[package]]
+name = "memory-routines"
+version = "0.1.0"
+
+[[package]]
+name = "memory-routines-test"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

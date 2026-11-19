@@ -24,6 +24,7 @@ short-quantum = []
 kernel-tests = [
     "kernelspace/kernel-tests",
     "dep:test-harness",
+    "dep:memory-routines-test",
 ]
 
 [dependencies]
@@ -39,12 +40,14 @@ scheduler = { workspace = true }
 syscall = { workspace = true }
 syscall-kernel = { workspace = true }
 memory = { workspace = true }
+memory-routines = { workspace = true }
 process = { workspace = true }
 kbase = { workspace = true }
 fdt = { workspace = true }
 io = { workspace = true }
 klog = { workspace = true }
 spin = { workspace = true }
+memory-routines-test = { workspace = true, optional = true }
 test-harness = { workspace = true, optional = true }
 
 [build-dependencies]

@@ -1,0 +1,9 @@
+[package]
+license.workspace = true
+name = "memory-routines-test"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

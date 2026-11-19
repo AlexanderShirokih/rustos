@@ -1,17 +1,6 @@
 //! Проверка выравнивания обращений после включения MMU.
 #![allow(unsafe_code)]
 
-use crate::memory::regs::{
-    common::EL1,
-    sctlr::{SctlrBit, SystemControlRegister},
-};
-
-#[test_harness::test]
-fn alignment_check_is_off_after_mmu_enable() {
-    let control = SystemControlRegister::<EL1>::read();
-    test_harness::check!(!control.contains(SctlrBit::AlignmentCheck));
-}
-
 #[test_harness::test]
 fn unaligned_load_from_normal_memory_returns_its_bytes() {
     let bytes: [u8; 16] = [

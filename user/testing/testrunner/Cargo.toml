@@ -308,6 +308,7 @@ ipc = { workspace = true }
 linux-personality-abi = { workspace = true }
 log-abi = { workspace = true }
 log-relay = { workspace = true }
+memory-routines-test = { workspace = true }
 pinctrl-msm = { path = "../../system/pinctrl-msm" }
 pinctrl-spmi-gpio = { path = "../../system/pinctrl-spmi-gpio" }
 pins-abi = { workspace = true }

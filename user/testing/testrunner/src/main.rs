@@ -43,6 +43,7 @@ mod async_component_protocol;
 mod bench;
 mod boot_fdt;
 mod c_selftest;
+mod cache_instructions;
 mod child_steps_protocol;
 mod clock;
 mod clocks;

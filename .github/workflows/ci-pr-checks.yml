@@ -48,6 +48,7 @@ jobs:
               - lib/component-abi/**
               - lib/ipc/**
               - lib/log-abi/**
+              - lib/memory-routines/**
               - lib/syscall/**
               - user/examples/hello-std/**
               - user/Cargo.toml
