@@ -1,19 +1,20 @@
 //! Кадр исключения EL0, который ядро кладёт на стек обработчика исключений потока.
 //!
 //! Раскладка `#[repr(C)]` совпадает с сериализованной little-endian формой. Ядро пишет
-//! и читает кадр байтами через [`UserExceptionFrame::to_bytes`] и
-//! [`UserExceptionFrame::from_bytes`], а обработчик обращается к нему как к структуре.
+//! и читает кадр байтами через [`UserExceptionFrame::as_bytes`] и
+//! [`UserExceptionFrame::as_bytes_mut`], а обработчик обращается к нему как к структуре.
 
 /// Размер кадра в байтах. Кадр лежит на стеке по адресу, кратному 16.
 pub const USER_EXCEPTION_FRAME_SIZE: usize = 832;
 
-const WORD_BYTES: usize = 8;
+const REG_COUNT: usize = 31;
 const VECTOR_COUNT: usize = 32;
 const SIMD_OFFSET: usize = 320;
-const WORD_COUNT: usize = SIMD_OFFSET / WORD_BYTES;
 
+const _: () = assert!(cfg!(target_endian = "little"));
 const _: () = assert!(size_of::<UserExceptionFrame>() == USER_EXCEPTION_FRAME_SIZE);
 const _: () = assert!(align_of::<UserExceptionFrame>() == 16);
+const _: () = assert!(core::mem::offset_of!(UserExceptionFrame, regs) == 0);
 const _: () = assert!(core::mem::offset_of!(UserExceptionFrame, sp) == 248);
 const _: () = assert!(core::mem::offset_of!(UserExceptionFrame, pc) == 256);
 const _: () = assert!(core::mem::offset_of!(UserExceptionFrame, pstate) == 264);
@@ -34,7 +35,7 @@ const _: () = assert!(core::mem::offset_of!(UserExceptionFrame, simd) == SIMD_OF
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserExceptionFrame {
     /// Регистры общего назначения `x0`-`x30`.
-    pub regs: [u64; 31],
+    pub regs: [u64; REG_COUNT],
     /// Указатель стека EL0.
     pub sp: u64,
     /// Адрес инструкции, с которой поток продолжит работу.
@@ -62,7 +63,7 @@ pub struct UserExceptionKind(u64);
 impl UserExceptionFrame {
     pub const fn zeroed() -> Self {
         Self {
-            regs: [0; 31],
+            regs: [0; REG_COUNT],
             sp: 0,
             pc: 0,
             pstate: 0,
@@ -76,72 +77,20 @@ impl UserExceptionFrame {
         }
     }
 
-    pub fn to_bytes(&self) -> [u8; USER_EXCEPTION_FRAME_SIZE] {
-        let words = self.regs.iter().copied().chain([
-            self.sp,
-            self.pc,
-            self.pstate,
-            self.tpidr_el0,
-            self.fpcr,
-            self.fpsr,
-            self.esr,
-            self.far,
-            self.kind.0,
-        ]);
-        let vector_halves = self.simd.iter().flat_map(|vector| halves(*vector));
-
-        let mut bytes = [0u8; USER_EXCEPTION_FRAME_SIZE];
-        let (chunks, _) = bytes.as_chunks_mut::<WORD_BYTES>();
-        for (chunk, word) in chunks.iter_mut().zip(words.chain(vector_halves)) {
-            *chunk = word.to_le_bytes();
-        }
-
-        bytes
+    /// Байтовое представление кадра в little-endian без копирования.
+    #[allow(unsafe_code)]
+    pub fn as_bytes(&self) -> &[u8; USER_EXCEPTION_FRAME_SIZE] {
+        // SAFETY: смещения и размер выше подтверждают отсутствие padding. Все поля
+        // инициализированы, платформа little-endian, ссылка заимствует память `self`.
+        unsafe { &*core::ptr::from_ref(self).cast::<[u8; USER_EXCEPTION_FRAME_SIZE]>() }
     }
 
-    pub fn from_bytes(bytes: &[u8; USER_EXCEPTION_FRAME_SIZE]) -> Self {
-        let (chunks, _) = bytes.as_chunks::<WORD_BYTES>();
-        let mut values = chunks.iter().map(|chunk| u64::from_le_bytes(*chunk));
-
-        let mut words = [0u64; WORD_COUNT];
-        for (word, value) in words.iter_mut().zip(values.by_ref()) {
-            *word = value;
-        }
-        let mut vector_halves = [0u64; VECTOR_COUNT * 2];
-        for (half, value) in vector_halves.iter_mut().zip(values) {
-            *half = value;
-        }
-        let mut simd = [0u128; VECTOR_COUNT];
-        for (vector, [low, high]) in simd.iter_mut().zip(vector_halves.as_chunks::<2>().0) {
-            *vector = u128::from(*low) | (u128::from(*high) << 64);
-        }
-
-        let [
-            regs @ ..,
-            sp,
-            pc,
-            pstate,
-            tpidr_el0,
-            fp_control,
-            fp_status,
-            esr,
-            far,
-            kind,
-        ] = words;
-
-        Self {
-            regs,
-            sp,
-            pc,
-            pstate,
-            tpidr_el0,
-            fpcr: fp_control,
-            fpsr: fp_status,
-            esr,
-            far,
-            kind: UserExceptionKind(kind),
-            simd,
-        }
+    /// Изменяемое байтовое представление кадра. Любой набор байтов допустим.
+    #[allow(unsafe_code)]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; USER_EXCEPTION_FRAME_SIZE] {
+        // SAFETY: кадр без padding состоит из u64, u128 и прозрачного UserExceptionKind(u64).
+        // Любой набор бит допустим для этих типов; ссылка заимствует `self` эксклюзивно.
+        unsafe { &mut *core::ptr::from_mut(self).cast::<[u8; USER_EXCEPTION_FRAME_SIZE]>() }
     }
 }
 
@@ -155,11 +104,6 @@ impl UserExceptionKind {
     pub const fn raw(self) -> u64 {
         self.0
     }
-}
-
-#[allow(clippy::cast_possible_truncation)]
-const fn halves(vector: u128) -> [u64; 2] {
-    [vector as u64, (vector >> 64) as u64]
 }
 
 #[cfg(test)]
@@ -185,14 +129,17 @@ mod tests {
             *vector = (u128::from(!(index as u64)) << 64) | index as u128;
         }
 
-        assert_eq!(UserExceptionFrame::from_bytes(&frame.to_bytes()), frame);
+        let mut restored = UserExceptionFrame::zeroed();
+        restored.as_bytes_mut().copy_from_slice(frame.as_bytes());
+
+        assert_eq!(restored, frame);
     }
 
     #[test]
     fn zeroed_frame_is_all_zero_bytes() {
         assert_eq!(
-            UserExceptionFrame::zeroed().to_bytes(),
-            [0; USER_EXCEPTION_FRAME_SIZE]
+            UserExceptionFrame::zeroed().as_bytes(),
+            &[0; USER_EXCEPTION_FRAME_SIZE]
         );
     }
 
@@ -203,10 +150,52 @@ mod tests {
         frame.kind = UserExceptionKind(0x22);
         frame.simd[1] = (0x44 << 64) | 0x33;
 
-        let bytes = frame.to_bytes();
+        let bytes = frame.as_bytes();
         assert_eq!(bytes[8], 0x11);
         assert_eq!(bytes[312], 0x22);
         assert_eq!(bytes[SIMD_OFFSET + 16], 0x33);
         assert_eq!(bytes[SIMD_OFFSET + 24], 0x44);
+    }
+
+    #[test]
+    fn a_mutable_byte_view_accepts_every_bit_pattern_in_little_endian_order() {
+        let mut frame = UserExceptionFrame::zeroed();
+        let mut bytes = [0u8; USER_EXCEPTION_FRAME_SIZE];
+        for (byte, value) in bytes.iter_mut().zip((0..=u8::MAX).cycle()) {
+            *byte = value;
+        }
+        frame.as_bytes_mut().copy_from_slice(&bytes);
+
+        let words = bytes.as_chunks::<8>().0;
+        let expected_words = words.iter().take(40).map(|word| u64::from_le_bytes(*word));
+        let scalars = [
+            frame.sp,
+            frame.pc,
+            frame.pstate,
+            frame.tpidr_el0,
+            frame.fpcr,
+            frame.fpsr,
+            frame.esr,
+            frame.far,
+            frame.kind.raw(),
+        ];
+        assert!(
+            frame
+                .regs
+                .iter()
+                .chain(&scalars)
+                .copied()
+                .eq(expected_words)
+        );
+        for (vector, bytes) in frame
+            .simd
+            .iter()
+            .zip(bytes[SIMD_OFFSET..].as_chunks::<16>().0)
+        {
+            assert_eq!(*vector, u128::from_le_bytes(*bytes));
+        }
+        frame.as_bytes_mut().fill(0xff);
+        assert_eq!(frame.kind.raw(), u64::MAX);
+        assert_eq!(frame.simd, [u128::MAX; VECTOR_COUNT]);
     }
 }

@@ -19,11 +19,13 @@ use userland::USERLAND_PAGE_SIZE;
 
 use crate::{
     exception_fixture_protocol::{
-        ExceptionOrder, FAULT_IN_HANDLER, FAULT_WITHOUT_HANDLER, HANDLER_RETURNED_EXIT_CODE,
-        MAP_FAILED_EXIT_CODE, REGISTER_FAILED_EXIT_CODE, SURVIVED_EXIT_CODE, SVC_ZERO_IN_HANDLER,
-        UNKNOWN_MODE_EXIT_CODE, UNMAPPED_HANDLER_STACK,
+        ExceptionOrder, FAULT_IN_HANDLER, FAULT_ON_HANDLER_STACK, FAULT_WITHOUT_HANDLER,
+        HANDLER_RETURNED_EXIT_CODE, MAP_FAILED_EXIT_CODE, REGISTER_FAILED_EXIT_CODE,
+        RETURN_ONTO_HANDLER_STACK, SURVIVED_EXIT_CODE, SVC_ZERO_AT_HANDLER_STACK_TOP,
+        SVC_ZERO_IN_HANDLER, UNKNOWN_MODE_EXIT_CODE, UNMAPPED_HANDLER_STACK,
+        WRITE_TO_HANDLER_STACK_GUARD,
     },
-    exception_handler::{Handler, thread_pointer},
+    exception_handler::{Handler, leave_handling, thread_pointer},
     fixture::{JOIN_TIMEOUT, spawn_entry},
 };
 
@@ -53,8 +55,10 @@ const RESUMED_X21: u64 = 0x5EED_0021;
 const MODE_RESUME: u32 = 0;
 const MODE_FORGE_PSTATE: u32 = 1;
 const MODE_NATIVE_CALL: u32 = 2;
+const MODE_LEAVE: u32 = 3;
 
 static MODE: AtomicU32 = AtomicU32::new(MODE_RESUME);
+static DELIVERIES: AtomicU32 = AtomicU32::new(0);
 static DELIVERED: Mutex<Option<Delivery>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
@@ -73,6 +77,7 @@ struct LinuxCall {
 
 fn register(mode: u32) -> Handler {
     MODE.store(mode, Relaxed);
+    DELIVERIES.store(0, Relaxed);
     *DELIVERED.lock() = None;
 
     Handler::register(handler_entry)
@@ -114,6 +119,10 @@ extern "C" fn handle(
         entry_thread_pointer,
         native_result,
     });
+    DELIVERIES.fetch_add(1, Relaxed);
+    if mode == MODE_LEAVE {
+        leave_handling(frame)
+    }
 
     // SAFETY: кадр описывает прерванный поток, у которого обработчик сдвинул `pc` за
     // инструкцию исключения либо записал результат вызова в `x0`.
@@ -198,6 +207,30 @@ fn linux_call(vectors: &[u128; 32]) -> LinuxCall {
     }
 
     LinuxCall { result, next_pc }
+}
+
+fn two_linux_calls() {
+    // SAFETY: обработчик в режиме `MODE_LEAVE` возвращает поток своими инструкциями с
+    // `x19`-`x30` и `sp` кадра. Остальные регистры объявлены изменяемыми.
+    unsafe {
+        asm!("svc #0", "svc #0", clobber_abi("C"));
+    }
+}
+
+fn linux_call_at(sp: u64) {
+    // SAFETY: блок возвращает `sp` из `x20`, который обработчик в режиме `MODE_LEAVE`
+    // загружает из кадра вместе с `sp` вызова. Вызов стек не трогает.
+    unsafe {
+        asm!(
+            "mov x20, sp",
+            "mov sp, {sp}",
+            "svc #0",
+            "mov sp, x20",
+            sp = in(reg) sp,
+            out("x20") _,
+            clobber_abi("C"),
+        );
+    }
 }
 
 fn faulting_load() -> u64 {
@@ -344,6 +377,23 @@ fn handler_makes_native_calls() {
 }
 
 #[test_harness::test]
+fn handler_left_by_its_own_instructions_receives_the_next_exception() {
+    let _handler = register(MODE_LEAVE);
+    two_linux_calls();
+
+    test_harness::check_eq!(DELIVERIES.load(Relaxed), 2);
+}
+
+#[test_harness::test]
+fn exception_at_the_lower_bound_of_the_handler_stack_reaches_the_handler() {
+    let handler = register(MODE_LEAVE);
+    linux_call_at(handler.stack_bottom());
+
+    test_harness::check_eq!(DELIVERIES.load(Relaxed), 1);
+    test_harness::check_eq!(take_delivery().frame.sp, handler.stack_bottom());
+}
+
+#[test_harness::test]
 fn exception_return_outside_handling_resumes_at_the_frame() {
     let mut frame = UserExceptionFrame::zeroed();
     frame.regs[9] = RESUMED_X9;
@@ -411,6 +461,10 @@ fn unhandled_exceptions_exit_like_a_fault_without_handler() {
         FAULT_IN_HANDLER,
         SVC_ZERO_IN_HANDLER,
         UNMAPPED_HANDLER_STACK,
+        FAULT_ON_HANDLER_STACK,
+        SVC_ZERO_AT_HANDLER_STACK_TOP,
+        WRITE_TO_HANDLER_STACK_GUARD,
+        RETURN_ONTO_HANDLER_STACK,
     ] {
         test_harness::check_eq!(run_exception_fixture(mode), fault_exit);
     }

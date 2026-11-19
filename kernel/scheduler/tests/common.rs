@@ -38,6 +38,7 @@ const PAGE_SIZE: usize = memory::PAGE_SIZE.get();
 
 thread_local! {
     static SWITCH_COUNT: Cell<usize> = const { Cell::new(0) };
+    static USER_STACK_POINTER: Cell<u64> = const { Cell::new(0) };
     static PREEMPTION_ENABLED: Cell<bool> = const { Cell::new(true) };
     static CURRENT_CPU: Cell<usize> = const { Cell::new(0) };
     static CPU_LOCAL_PTRS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -133,6 +134,10 @@ impl ArchContext for MockContext {
     fn init_user(_entry: scheduler::UserEntry) -> Self {
         Self
     }
+
+    unsafe fn user_stack_pointer(_kernel_stack_top: core::ptr::NonNull<u8>) -> u64 {
+        USER_STACK_POINTER.with(Cell::get)
+    }
 }
 
 impl ArchCpu for MockCpu {
@@ -198,11 +203,16 @@ pub(crate) fn va_range(start: usize, size: usize) -> MemoryRange<PageAlignedVirt
 
 pub(crate) fn reset_switches() {
     SWITCH_COUNT.with(|c| c.set(0));
+    USER_STACK_POINTER.with(|c| c.set(0));
     PREEMPTION_ENABLED.with(|c| c.set(true));
     CURRENT_CPU.with(|c| c.set(0));
     CPU_LOCAL_PTRS.with(|c| c.borrow_mut().clear());
     RESCHEDULES.with(|c| c.borrow_mut().clear());
     ADDRESS_SPACE_SWITCHES.with(|c| c.borrow_mut().clear());
+}
+
+pub(crate) fn set_user_stack_pointer(sp: u64) {
+    USER_STACK_POINTER.with(|c| c.set(sp));
 }
 
 pub(crate) fn set_current_cpu(id: CpuId) {

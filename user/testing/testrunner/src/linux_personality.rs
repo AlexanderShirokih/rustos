@@ -41,6 +41,7 @@ const TIME: &str = "/boot/testrunner/guests/time";
 const FILES: &str = "/boot/testrunner/guests/files";
 const SIGNALS: &str = "/boot/testrunner/guests/signals";
 const THREADS: &str = "/boot/testrunner/guests/threads";
+const CALLS: &str = "/boot/testrunner/guests/calls";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
 const GUEST_FILE: &str = "/linux-guest-file";
@@ -54,6 +55,7 @@ const SEGV_EXIT_CODE: i32 = 139;
 const TERM_EXIT_CODE: i32 = 143;
 const TSTP_EXIT_CODE: i32 = 148;
 const HELLO_LINE: &str = "hello from a Linux guest";
+const WRITTEN_LINE: &str = "written from one call site";
 const STDERR_TAIL: &str = "stderr tail without a newline";
 const KEPT_LINE: &str = "accessible pages kept";
 
@@ -368,6 +370,49 @@ fn linux_memory_calls_answer_like_linux() {
 }
 
 #[test_harness::test]
+fn linux_calls_from_one_site_answer_like_linux() {
+    let stand = Stand::start();
+    for mode in [
+        "repeat",
+        "replaced",
+        "registers",
+        "outside",
+        "sleep",
+        "unavailable-stack",
+        "interrupted-calls",
+    ] {
+        let pid = stand.spawn_when_free(CALLS, &[mode]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+}
+
+#[test_harness::test]
+fn linux_waiting_call_from_a_replaced_site_reaches_the_server() {
+    let stand = Stand::start();
+    let pid = stand.spawn(CALLS, &["waiting"]).expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    let prefix = format!("pid {pid} stdout: ");
+    test_harness::check_eq!(
+        Stand::server_lines(&prefix),
+        [format!("{prefix}{WRITTEN_LINE}")]
+    );
+}
+
+#[test_harness::test(bench)]
+fn bench_linux_guest_call() {
+    let stand = Stand::start();
+    let pid = stand.spawn(CALLS, &["bench"]).expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    let prefix = format!("pid {pid} stdout: ");
+    for line in Stand::server_lines(&prefix) {
+        let numbers = line.trim_start_matches(prefix.as_str());
+        test_harness::report!("linux guest call {numbers}");
+    }
+}
+
+#[test_harness::test]
 fn linux_access_to_a_page_without_rights_exits_by_segmentation_fault() {
     let stand = Stand::start();
     for mode in ["guard", "unmap-middle"] {
@@ -458,6 +503,8 @@ fn linux_signals_deliver_frames_masks_and_fault_handlers() {
         "altstack",
         "preserve-reg",
         "sigchld",
+        "replaced-site",
+        "stub-fault",
         "foreign-pid",
     ] {
         let pid = stand.spawn_when_free(SIGNALS, &[mode]);

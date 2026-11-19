@@ -201,6 +201,13 @@ pub trait ArchContext: Sized + Send + 'static {
     /// Задаёт адрес IPC-буфера, видимый потоку в user-режиме. `None` снимает адрес. Новое
     /// значение действует со следующего переключения на поток.
     fn set_ipc_buffer(&mut self, _va: Option<VirtualAddress>) {}
+
+    /// `sp` кода пользователя из кадра входа под вершиной стека ядра.
+    ///
+    /// # Safety
+    /// `kernel_stack_top` - вершина стека ядра текущего потока, и поток вошёл в ядро из кода
+    /// пользователя.
+    unsafe fn user_stack_pointer(kernel_stack_top: NonNull<u8>) -> u64;
 }
 
 /// Платформенный слой не принял per-CPU состояние планировщика.

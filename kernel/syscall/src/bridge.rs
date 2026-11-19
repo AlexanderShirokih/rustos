@@ -210,7 +210,8 @@ pub fn dispatch(frame: &mut dyn SyscallFrame) {
             frame.set_return(encode_return(r));
         }
         SyscallOp::ThreadExceptionHandlerSet => {
-            let r = sys_exception_handler_set(frame.arg(0), frame.arg(1), frame.arg(2));
+            let r =
+                sys_exception_handler_set(frame.arg(0), frame.arg(1), frame.arg(2), frame.arg(3));
             frame.set_return(encode_return(r));
         }
         SyscallOp::ThreadExceptionReturn => {

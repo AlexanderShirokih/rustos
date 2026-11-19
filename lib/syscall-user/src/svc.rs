@@ -954,17 +954,31 @@ pub fn entropy_mix(words: [u64; 4]) -> i64 {
 ///
 /// # Safety
 ///
-/// До снятия обработчика память ниже его вершины стека принадлежит обработчику. Ядро пишет
-/// туда кадр [`UserExceptionFrame`] при исключении потока, а обработчик работает на этом
-/// стеке. Вход обработчика принимает адрес кадра в `x0` и `sp` и не возвращается.
+/// До снятия обработчика его стек принадлежит обработчику, и `sp` остального кода потока в
+/// этот стек не попадает. Ядро пишет под вершину кадр [`UserExceptionFrame`] при исключении
+/// потока, а обработчик работает на этом стеке. Вход обработчика принимает адрес кадра в `x0`
+/// и `sp` и не возвращается.
 pub unsafe fn thread_exception_handler_set(handler: Option<&UserExceptionHandler>) -> i64 {
-    let (entry, stack_top, tls) = handler.map_or((0, 0, 0), |handler| {
-        (handler.entry(), handler.stack_top(), handler.tls())
+    let (entry, stack_top, stack_bytes, tls) = handler.map_or((0, 0, 0, 0), |handler| {
+        (
+            handler.entry(),
+            handler.stack_top(),
+            handler.stack_bytes(),
+            handler.tls(),
+        )
     });
 
-    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x2. Память не передаётся
+    // SAFETY: svc-immediate содержит номер операции, аргументы в x0..x3. Память не передаётся
     // ядру, владение стеком обработчика гарантирует вызывающий по контракту `unsafe fn`.
-    unsafe { svc!(SyscallOp::ThreadExceptionHandlerSet, entry, stack_top, tls) }
+    unsafe {
+        svc!(
+            SyscallOp::ThreadExceptionHandlerSet,
+            entry,
+            stack_top,
+            stack_bytes,
+            tls
+        )
+    }
 }
 
 /// Загружает регистровое состояние потока из `frame` и продолжает поток с `frame.pc`.

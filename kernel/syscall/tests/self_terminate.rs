@@ -115,10 +115,6 @@ impl SyscallRuntime for SelfRuntime {
         None
     }
     fn set_current_exception_handler(&self, _handler: Option<UserExceptionHandler>) {}
-    fn current_handling_exception(&self) -> bool {
-        false
-    }
-    fn set_current_handling_exception(&self, _handling: bool) {}
     fn thread_in_current_process(&self, _t: &Arc<ThreadObject>) -> Option<bool> {
         *self.thread_in_current_process.lock().unwrap()
     }

@@ -2,7 +2,8 @@
 //! получает память.
 //!
 //! Закрытие handle региона снимает его отображение. Части одного отображения в таблице делят
-//! handle, и он закрывается вместе с последней частью.
+//! handle, и он закрывается вместе с последней частью. Handle исполняемого сегмента образа
+//! держит ещё область заглушек, и он остаётся открытым до конца процесса.
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -11,6 +12,8 @@ use io::MemoryRange;
 use kernel_objects::{MemoryRegion, Resource};
 use spin::{Mutex, Once};
 use syscall::{PAGE_SIZE, PageAlignedU64, UserMemFlags};
+
+use crate::stubs::Stubs;
 
 pub(crate) const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
@@ -22,7 +25,7 @@ static LAYOUT: Once<Mutex<Layout>> = Once::new();
 pub(crate) enum Backing {
     Reserve,
     Allocated,
-    Region { _handle: Arc<MemoryRegion> },
+    Region { handle: Arc<MemoryRegion> },
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Areas {
@@ -36,6 +39,7 @@ pub(crate) struct Layout {
     pub(crate) table: MappingTable<Backing>,
     pub(crate) resource: Resource,
     pub(crate) heap: Heap,
+    pub(crate) stubs: Stubs,
 }
 pub(crate) struct Heap {
     pub(crate) area: Pages,
@@ -47,6 +51,7 @@ pub(crate) fn install(
     resource: Resource,
     areas: Areas,
     placed: Vec<Mapping<Backing>>,
+    stubs: Stubs,
 ) -> Result<(), MappingError> {
     let mut table = MappingTable::new(&[areas.program, areas.stack, areas.heap, areas.mappings]);
     for mapping in placed {
@@ -63,6 +68,7 @@ pub(crate) fn install(
             table,
             resource,
             heap,
+            stubs,
         })
     });
 

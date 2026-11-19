@@ -2,6 +2,7 @@
 //! получателя.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use ::linux_process::{
     Action, AltStack, DefaultAction, Disposition, InfoDetail, MaskHow, SA_NODEFER, SA_ONSTACK,
@@ -18,6 +19,7 @@ use crate::{
 const SIGNAL_COUNT: usize = 64;
 
 static PROCESS: Mutex<ProcessSignals> = Mutex::new(ProcessSignals::new());
+static PROCESS_PENDING: AtomicU64 = AtomicU64::new(0);
 
 struct ProcessSignals {
     actions: [Action; SIGNAL_COUNT],
@@ -69,6 +71,7 @@ impl ProcessSignals {
         *slot = action;
         if action.disposition == Disposition::Ignore {
             self.pending.remove(signal);
+            self.publish_pending();
         }
 
         previous
@@ -98,6 +101,10 @@ impl ProcessSignals {
         None
     }
 
+    fn publish_pending(&self) {
+        PROCESS_PENDING.store(self.pending.bits(), SeqCst);
+    }
+
     fn take_deliverable(&mut self, thread: &GuestThread, pid: i32) -> Option<SignalInfo> {
         let combined = self
             .pending
@@ -105,12 +112,12 @@ impl ProcessSignals {
             .without(thread.signals.mask());
         let signal = combined.lowest()?;
         let code = if thread.signals.remove_pending(signal) {
-            self.pending.remove(signal);
             SI_TKILL
         } else {
-            self.pending.remove(signal);
             SI_USER
         };
+        self.pending.remove(signal);
+        self.publish_pending();
 
         Some(SignalInfo {
             signal,
@@ -255,6 +262,7 @@ pub(crate) fn send_to_process(signal: Signal) {
             return;
         }
         process.pending.insert(signal);
+        process.publish_pending();
         (disposition, recipient)
     };
     if let Some(target) = recipient {
@@ -271,6 +279,22 @@ pub(crate) fn has_unblocked(thread: &GuestThread) -> bool {
 }
 
 pub(crate) fn next_pending(pid: i32, current_sp: u64) -> Option<Outcome> {
+    // Точка доставки стоит после каждого вызова гостя, и вызов без доставляемых сигналов лок
+    // не берёт. Сброс `notified` идёт до чтения наборов, поэтому сигнал, поставленный после
+    // чтения, снова поднимет признак, и его увидит возврат в заглушку. Копию набора процесса
+    // `ProcessSignals` обновляет под локом при каждом изменении.
+    let idle = threads::with_current(|thread| {
+        thread.notified.store(0, SeqCst);
+        SignalSet::from_bits(PROCESS_PENDING.load(SeqCst))
+            .union(thread.signals.pending())
+            .without(thread.signals.mask())
+            .lowest()
+            .is_none()
+    });
+    if idle {
+        return None;
+    }
+
     let thread = threads::current();
     let mut process = PROCESS.lock();
     loop {

@@ -23,6 +23,7 @@ const PATH_MAX_BYTES: usize = 4096;
 
 const PAGE_BYTES: u64 = PAGE_SIZE as u64;
 
+#[inline(never)]
 pub(super) fn openat(guest: &Guest, dirfd: u64, address: u64, flags: u64) -> Result<u64, u64> {
     let opening = open_options(flags).map_err(errno)?;
     let path = absolute_path(dirfd, address)?;

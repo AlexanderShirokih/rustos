@@ -52,10 +52,6 @@ pub trait SyscallRuntime: Send + Sync {
     /// Ставит обработчик исключений текущего потока либо снимает его при `None`.
     fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>);
 
-    fn current_handling_exception(&self) -> bool;
-
-    fn set_current_handling_exception(&self, handling: bool);
-
     /// Принадлежит ли поток процессу текущего потока. `None`, если поток или текущий поток
     /// уже убран из таблицы потоков.
     fn thread_in_current_process(&self, thread: &Arc<ThreadObject>) -> Option<bool>;
@@ -75,8 +71,8 @@ pub trait SyscallRuntime: Send + Sync {
     fn interrupt_thread(&self, thread: &Arc<ThreadObject>);
 
     /// Опрос возврата текущего потока в код пользователя. Поток с запросом выхода завершается
-    /// здесь. Возвращает обработчик, если потоку досталось событие прерывания. Поток к этому
-    /// моменту находится в обработке, а запрос прерывания снят.
+    /// здесь. Возвращает обработчик, если потоку досталось событие прерывания. Запрос
+    /// прерывания к этому моменту снят.
     fn user_return(&self) -> Option<UserExceptionHandler>;
 
     /// Ставит потоку запрос выхода. Поток завершается на границе возврата в код пользователя,

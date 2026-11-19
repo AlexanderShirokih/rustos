@@ -3,7 +3,8 @@
 //!
 //! Обработчик считает события прерывания и запоминает кадр последнего. Синхронное исключение
 //! `brk` переводит поток в обработку и исполняет действие теста. Поток в обработке не получает
-//! событий, и его ожидания запрос прерывания не снимает.
+//! событий, и его ожидания запрос прерывания не снимает. С `LEAVES_BY_ITSELF` обработчик
+//! выводит поток из обработки своими инструкциями, без входа в ядро.
 
 use alloc::vec::Vec;
 use core::{
@@ -20,10 +21,10 @@ use runtime::{
     thread_exception_return, thread_interrupt, thread_terminate, thread_yield,
 };
 use spin::Mutex;
-use syscall::{Rights, SIGNALED, SyscallError, UserExceptionFrame, UserExceptionKind};
+use syscall::{Rights, SIGNALED, SyscallError, SyscallOp, UserExceptionFrame, UserExceptionKind};
 
 use crate::{
-    exception_handler::Handler,
+    exception_handler::{Handler, leave_handling},
     fixture::{Fixture, JOIN_TIMEOUT},
     fixture_protocol::{OP_INTERRUPT_CALLER, OP_READ_SLOT, READ_REPLY_LEN, encode_request},
     ipc_raw,
@@ -36,10 +37,13 @@ const INTERRUPT_TIMEOUT: Timeout = Timeout::from_secs(5);
 const UNINTERRUPTED_WAIT_TIMEOUT: Timeout = Timeout::from_millis(5);
 const JOINED_THREAD_LIFETIME: Timeout = Timeout::from_millis(20);
 const SLOT_READ_TIMEOUT: Timeout = Timeout::from_secs(5);
+const IPC_BUFFER_ADDR: u16 = SyscallOp::ThreadIpcBufferAddr as u16;
+const SIGNAL_WAIT_ONE: u16 = SyscallOp::SignalWaitOne as u16;
 
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 static LAST_INTERRUPT: Mutex<Option<UserExceptionFrame>> = Mutex::new(None);
 static IN_HANDLING: Mutex<Option<fn()>> = Mutex::new(None);
+static LEAVES_BY_ITSELF: AtomicBool = AtomicBool::new(false);
 static WAIT_RESULTS: Mutex<Vec<Option<SyscallError>>> = Mutex::new(Vec::new());
 static LOOP_READY: AtomicBool = AtomicBool::new(false);
 static LOOP_STOP: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +71,9 @@ extern "C" fn handle(frame: *mut UserExceptionFrame) -> ! {
         if let Some(action) = action {
             action();
         }
+        if LEAVES_BY_ITSELF.load(Relaxed) {
+            leave_handling(frame)
+        }
     }
 
     // SAFETY: после `brk` обработчик сдвинул `pc` за инструкцию, а событие прерывания
@@ -83,7 +90,13 @@ fn reset(in_handling: Option<fn()>) {
     INTERRUPTS.store(0, Relaxed);
     *LAST_INTERRUPT.lock() = None;
     *IN_HANDLING.lock() = in_handling;
+    LEAVES_BY_ITSELF.store(false, Relaxed);
     WAIT_RESULTS.lock().clear();
+}
+
+fn reset_leaving_by_itself(in_handling: fn()) {
+    reset(Some(in_handling));
+    LEAVES_BY_ITSELF.store(true, Relaxed);
 }
 
 fn take_interrupt() -> UserExceptionFrame {
@@ -166,6 +179,118 @@ fn interrupt_in_handling_keeps_its_waits_and_follows_the_handler_return() {
     test_harness::check_eq!([frame.esr, frame.far], [0, 0]);
 }
 
+struct LeftHandling {
+    after_brk: u64,
+    after_call: u64,
+    result: i64,
+}
+
+fn leave_handling_and_call<const CALL: u16>(
+    stack: Option<u64>,
+    arguments: [u64; 3],
+) -> LeftHandling {
+    let (after_brk, after_call): (u64, u64);
+    let result: i64;
+    // SAFETY: `brk` уходит в обработчик, который исполняет действие теста и возвращает поток
+    // своими инструкциями с `x19`-`x30` и `sp` кадра, поэтому входы блока лежат в этих
+    // регистрах. Остальные регистры объявлены изменяемыми. Блок возвращает `sp` из `x25`, а
+    // вызов на другом стеке его память не трогает.
+    unsafe {
+        asm!(
+            "adr x20, 1f",
+            "adr x21, 2f",
+            "brk #0",
+            "1:",
+            "mov x25, sp",
+            "cbz x26, 3f",
+            "mov sp, x26",
+            "3:",
+            "mov x0, x22",
+            "mov x1, x23",
+            "mov x2, x24",
+            "svc #{call}",
+            "2:",
+            "mov sp, x25",
+            call = const CALL,
+            out("x20") after_brk,
+            out("x21") after_call,
+            in("x22") arguments[0],
+            in("x23") arguments[1],
+            in("x24") arguments[2],
+            out("x25") _,
+            in("x26") stack.unwrap_or(0),
+            lateout("x0") result,
+            clobber_abi("C"),
+        );
+    }
+
+    LeftHandling {
+        after_brk,
+        after_call,
+        result,
+    }
+}
+
+fn wait_arguments(signal: &Signal, timeout: Timeout) -> [u64; 3] {
+    [
+        u64::from(signal.as_raw().raw()),
+        u64::from(SIGNALED),
+        timeout.raw(),
+    ]
+}
+
+#[test_harness::test]
+fn interrupt_in_handling_left_without_the_kernel_follows_the_next_kernel_return() {
+    reset_leaving_by_itself(interrupt_self);
+    let _handler = register();
+
+    let left = leave_handling_and_call::<IPC_BUFFER_ADDR>(None, [0; 3]);
+
+    test_harness::check_eq!(INTERRUPTS.load(Acquire), 1);
+    let pc = take_interrupt().pc;
+    test_harness::check!(left.after_brk <= pc && pc <= left.after_call);
+}
+
+#[test_harness::test]
+fn wait_after_handling_left_without_the_kernel_is_interrupted() {
+    reset_leaving_by_itself(interrupt_self);
+    let signal = Signal::create().expect("signal");
+    let _handler = register();
+
+    let left = leave_handling_and_call::<SIGNAL_WAIT_ONE>(
+        None,
+        wait_arguments(&signal, UNINTERRUPTED_WAIT_TIMEOUT),
+    );
+
+    // Прерывание процессора между выходом из обработки и вызовом доставляет событие до
+    // ожидания, и тогда ожидание доживает до срока.
+    let expected = if take_interrupt().pc == left.after_call {
+        SyscallError::Interrupted
+    } else {
+        SyscallError::Timeout
+    };
+    test_harness::check_eq!(SyscallError::from_return(left.result), Some(expected));
+}
+
+#[test_harness::test]
+fn wait_on_the_handler_stack_reentered_without_the_kernel_is_not_interrupted() {
+    reset_leaving_by_itself(interrupt_self);
+    let signal = Signal::create().expect("signal");
+    let handler = register();
+
+    let left = leave_handling_and_call::<SIGNAL_WAIT_ONE>(
+        Some(handler.stack_top()),
+        wait_arguments(&signal, UNINTERRUPTED_WAIT_TIMEOUT),
+    );
+    test_harness::check_eq!(
+        SyscallError::from_return(left.result),
+        Some(SyscallError::Timeout)
+    );
+
+    thread_yield();
+    test_harness::check_eq!(INTERRUPTS.load(Acquire), 1);
+}
+
 #[test_harness::test]
 fn interrupt_before_registration_keeps_waits_and_reaches_the_new_handler() {
     reset(None);
@@ -229,6 +354,39 @@ fn interrupt_of_a_running_thread_reaches_its_handler_inside_the_loop() {
     }
 
     test_harness::check_eq!(thread_interrupt(worker.handle()), 0);
+    await_interrupts(1);
+    LOOP_STOP.store(1, Release);
+
+    worker.wait(JOIN_TIMEOUT).expect("looping thread finishes");
+    test_harness::check_eq!(worker.exit_code(), Ok(1));
+    worker
+        .join(Timeout::POLL)
+        .expect("release the looping thread");
+}
+
+#[test_harness::test]
+fn interrupt_in_handling_left_without_the_kernel_reaches_a_thread_that_makes_no_calls() {
+    reset_leaving_by_itself(interrupt_self);
+    LOOP_READY.store(false, Relaxed);
+    LOOP_STOP.store(0, Relaxed);
+
+    let worker = spawn_owned(|| {
+        let _handler = register();
+        // SAFETY: `brk` уходит в обработчик, который ставит потоку запрос прерывания и
+        // возвращает поток своими инструкциями с `x19`-`x30` и `sp` кадра. Остальные регистры
+        // объявлены изменяемыми.
+        unsafe {
+            asm!("brk #0", clobber_abi("C"));
+        }
+        spin_until_stopped();
+
+        INTERRUPTS.load(Acquire)
+    })
+    .expect("spawn the looping thread");
+    while !LOOP_READY.load(Acquire) {
+        thread_yield();
+    }
+
     await_interrupts(1);
     LOOP_STOP.store(1, Release);
 

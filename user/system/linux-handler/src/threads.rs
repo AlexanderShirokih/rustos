@@ -19,7 +19,7 @@ use runtime::{
     thread_self,
 };
 use spin::Mutex;
-use syscall::{Rights, UserExceptionHandler, kind};
+use syscall::{PAGE_SIZE, Rights, UserExceptionHandler, kind};
 
 use crate::{
     arch::{self, GuestFrame},
@@ -56,6 +56,7 @@ pub(crate) struct GuestThread {
     pub(crate) signals: ThreadSignals,
     sleep: Futex,
     waiting_address: AtomicU64,
+    pub(crate) notified: AtomicU64,
 }
 
 pub(crate) struct ThreadSignals {
@@ -92,6 +93,7 @@ impl GuestThread {
             signals: ThreadSignals::new(mask),
             sleep: Futex::new(0),
             waiting_address: AtomicU64::new(0),
+            notified: AtomicU64::new(0),
         })
     }
 
@@ -100,6 +102,7 @@ impl GuestThread {
     }
 
     pub(crate) fn wake(&self) {
+        self.notified.store(1, SeqCst);
         let _ = thread_interrupt(self.thread.as_raw());
         let address = self.waiting_address.load(SeqCst);
         if address != 0
@@ -168,6 +171,13 @@ pub(crate) fn install_main(pid: i32) -> Result<(), ()> {
     Ok(())
 }
 
+pub(crate) fn with_current<R>(f: impl FnOnce(&GuestThread) -> R) -> R {
+    match CURRENT.borrow().as_ref() {
+        Some(holder) => f(&holder.record),
+        None => fail_thread(),
+    }
+}
+
 pub(crate) fn current() -> Arc<GuestThread> {
     match CURRENT.borrow().as_ref() {
         Some(holder) => Arc::clone(&holder.record),
@@ -210,6 +220,7 @@ pub(crate) fn find(tid: i32) -> Option<Arc<GuestThread>> {
     THREADS.lock().get(&tid).cloned()
 }
 
+#[inline(never)]
 pub(crate) fn clone_thread(
     frame: &GuestFrame,
     arguments: [u64; 6],
@@ -292,6 +303,7 @@ fn clone_entry(handoff: Arc<CloneBootstrap>) -> u32 {
 
     let tid = payload.record.tid();
     CLEAR_TID.set(payload.clear_tid_address);
+    let stack_bottom = payload.join.stack().addr().get();
     *CURRENT.borrow_mut() = Some(Holder {
         record: payload.record,
         join: Some(payload.join),
@@ -300,24 +312,35 @@ fn clone_entry(handoff: Arc<CloneBootstrap>) -> u32 {
         let _ = memory::write_bytes(address, &tid.to_le_bytes());
     }
 
-    enter_guest_on_current_stack(&payload.frame)
+    enter_guest_on_current_stack(&payload.frame, stack_bottom)
 }
 
 #[allow(unsafe_code)]
-fn enter_guest_on_current_stack(frame: &GuestFrame) -> ! {
+fn enter_guest_on_current_stack(frame: &GuestFrame, stack_bottom: usize) -> ! {
     // Кадры входа мертвы после `ThreadExceptionReturn`, поэтому вершина стека обработчика лежит
     // ниже `frame`, а событие прерывания до перехода в гостя подменяет свой кадр из
     // `INITIAL_FRAME`.
     let anchor = ptr::from_ref(frame).addr();
-    let stack_top = (anchor - anchor % STACK_ALIGN) as u64;
+    let stack_top = anchor - anchor % STACK_ALIGN;
+    // Стек регистрируется вместе с защитной страницей под ним. Переполнение оставляет `sp` в
+    // обработке, и ядро завершает процесс, не записывая кадр поверх живого стека.
+    let stack_bytes = stack_top - (stack_bottom - PAGE_SIZE);
     let Some(handler) = u64::try_from(runtime::thread_pointer())
         .ok()
         .and_then(|tls| {
-            UserExceptionHandler::new(arch::handler_entry as *const () as u64, stack_top, tls)
+            UserExceptionHandler::new(
+                arch::handler_entry as *const () as u64,
+                stack_top as u64,
+                stack_bytes as u64,
+                tls,
+            )
         })
     else {
         fail_thread()
     };
+    if !arch::install_call_slot(handler.stack_top(), handler.tls()) {
+        fail_thread();
+    }
 
     *INITIAL_FRAME.borrow_mut() = Some(*frame);
     // Поток не встаёт на блокирующие ожидания между регистрацией обработчика и входом в гостя,
@@ -350,6 +373,7 @@ pub(crate) fn exit_thread(status: u64) -> ! {
     }
     signals::retarget_process_pending();
 
+    arch::remove_call_slot();
     let holder = CURRENT.borrow_mut().take();
     drop(me);
     if let Some(join) = holder.and_then(|holder| holder.join) {

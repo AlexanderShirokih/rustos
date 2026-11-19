@@ -110,6 +110,10 @@ impl ArchContext for MockContext {
     fn init_user(_entry: scheduler::UserEntry) -> Self {
         Self
     }
+
+    unsafe fn user_stack_pointer(_kernel_stack_top: core::ptr::NonNull<u8>) -> u64 {
+        0
+    }
 }
 
 impl ArchCpu for MockCpu {

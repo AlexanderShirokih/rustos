@@ -131,6 +131,16 @@ impl ArchContext for Aarch64Context {
     fn set_ipc_buffer(&mut self, va: Option<VirtualAddress>) {
         self.ipc_buffer_va = va.map_or(0, |va| va.as_usize() as u64);
     }
+
+    unsafe fn user_stack_pointer(kernel_stack_top: NonNull<u8>) -> u64 {
+        let top = kernel_stack_top.as_ptr() as usize & !0xF;
+        let frame = (top - size_of::<ExceptionFrame>()) as *const ExceptionFrame;
+
+        // SAFETY: по контракту поток вошёл в ядро из кода пользователя. Вход кладёт кадр под
+        // выровненную вершину стека ядра, и кадр лежит там до возврата в код пользователя.
+        // Поток текущий, поэтому другой CPU кадр не пишет.
+        unsafe { (*frame).sp_el0 }
+    }
 }
 
 #[unsafe(naked)]

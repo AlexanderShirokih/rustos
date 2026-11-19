@@ -1,16 +1,16 @@
 //! Доставка синхронных исключений EL0 и события прерывания обработчику потока и возврат из
 //! обработчика.
 //!
-//! Решение о доставке синхронного исключения, признак обработки, размещение кадра и
-//! копирование в память пользователя лежат здесь. Событие прерывания выдаёт рантайм
+//! Решение о доставке синхронного исключения, размещение кадра и копирование в память
+//! пользователя лежат здесь. Поток находится в обработке, пока его `sp` лежит в стеке
+//! обработчика ([`UserExceptionHandler::stack_contains`]). Событие прерывания выдаёт рантайм
 //! ([`crate::SyscallRuntime::user_return`]). Перенос регистрового состояния между кадром
 //! исключения ядра и [`UserExceptionFrame`] и допустимый `PSTATE` задаёт платформа через
 //! [`UserExceptionContext`].
 
 use memory::{UserVmContext, memory_mapper::UserCopyError, virtual_address::VirtualAddress};
 use syscall::{
-    SyscallError, USER_EXCEPTION_FRAME_SIZE, UserExceptionFrame, UserExceptionHandler,
-    UserExceptionKind, UserFrameAddress,
+    SyscallError, UserExceptionFrame, UserExceptionHandler, UserExceptionKind, UserFrameAddress,
 };
 
 use super::{
@@ -58,21 +58,17 @@ pub enum DeliveryRefusal {
 pub fn deliver_user_exception(
     context: &mut dyn UserExceptionContext,
 ) -> Result<(), DeliveryRefusal> {
-    let runtime = syscall_runtime();
-    if runtime.current_handling_exception() {
-        return Err(DeliveryRefusal::Handling);
-    }
-
-    let handler = runtime
+    let handler = syscall_runtime()
         .current_exception_handler()
         .ok_or(DeliveryRefusal::NoHandler)?;
 
     let mut frame = context.save_user_state();
+    if handler.stack_contains(frame.sp) {
+        return Err(DeliveryRefusal::Handling);
+    }
     frame.kind = UserExceptionKind::SYNCHRONOUS;
-    enter_handler(context, &handler, &frame)?;
-    runtime.set_current_handling_exception(true);
 
-    Ok(())
+    enter_handler(context, &handler, &frame)
 }
 
 /// Возврат текущего потока в код пользователя. Поток с запросом выхода завершается здесь.
@@ -116,12 +112,13 @@ fn enter_handler(
 pub(crate) fn sys_exception_handler_set(
     entry: u64,
     stack_top: u64,
+    stack_bytes: u64,
     tls: u64,
 ) -> Result<u64, SyscallError> {
     let handler = match entry {
         0 => None,
         _ => Some(
-            UserExceptionHandler::new(entry, stack_top, tls)
+            UserExceptionHandler::new(entry, stack_top, stack_bytes, tls)
                 .ok_or(SyscallError::InvalidArgument)?,
         ),
     };
@@ -135,12 +132,13 @@ pub(crate) fn sys_exception_return(
     frame_va: u64,
 ) -> Result<(), SyscallError> {
     let address = UserFrameAddress::new(frame_va).ok_or(SyscallError::InvalidArgument)?;
-    let runtime = syscall_runtime();
-    let user_vm = runtime.current_user_vm().ok_or(SyscallError::WrongType)?;
-    let frame = copy_frame_in(&user_vm, address).map_err(user_copy_err)?;
+    let user_vm = syscall_runtime()
+        .current_user_vm()
+        .ok_or(SyscallError::WrongType)?;
+    let mut frame = UserExceptionFrame::zeroed();
+    copy_frame_in(&user_vm, address, &mut frame).map_err(user_copy_err)?;
 
     context.load_user_state(&frame);
-    runtime.set_current_handling_exception(false);
 
     Ok(())
 }
@@ -152,7 +150,7 @@ fn copy_frame_out(
 ) -> Result<WrittenFrame, UserCopyError> {
     user_vm
         .mapper()
-        .copy_user_out(virtual_address(address)?, &frame.to_bytes())?;
+        .copy_user_out(virtual_address(address)?, frame.as_bytes())?;
 
     Ok(WrittenFrame(address))
 }
@@ -160,13 +158,11 @@ fn copy_frame_out(
 fn copy_frame_in(
     user_vm: &UserVmContext,
     address: UserFrameAddress,
-) -> Result<UserExceptionFrame, UserCopyError> {
-    let mut bytes = [0u8; USER_EXCEPTION_FRAME_SIZE];
+    frame: &mut UserExceptionFrame,
+) -> Result<(), UserCopyError> {
     user_vm
         .mapper()
-        .copy_user_in(virtual_address(address)?, &mut bytes)?;
-
-    Ok(UserExceptionFrame::from_bytes(&bytes))
+        .copy_user_in(virtual_address(address)?, frame.as_bytes_mut())
 }
 
 impl WrittenFrame {

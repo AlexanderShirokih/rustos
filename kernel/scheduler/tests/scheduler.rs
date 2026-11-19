@@ -19,8 +19,8 @@ use scheduler::{
 
 use crate::common::{
     CountingFrameAllocator, MockContext, MockTimer, MockTimerSource, preemption_enabled,
-    reset_switches, set_current_cpu, switch_count, take_address_space_switches, take_reschedules,
-    va_range, with_simulated_irq,
+    reset_switches, set_current_cpu, set_user_stack_pointer, switch_count,
+    take_address_space_switches, take_reschedules, va_range, with_simulated_irq,
 };
 
 type TestScheduler = Scheduler<MockContext, MockTimerSource, Uninit>;
@@ -3276,30 +3276,36 @@ fn a_ready_thread_of_higher_priority_cancels_the_handoff() {
 }
 
 #[test]
-fn exception_handler_and_handling_belong_to_the_current_thread() {
+fn exception_handler_belongs_to_the_current_thread() {
     reset_switches();
     let scheduler = TestScheduler::new(MockTimerSource(MockTimer::new()), TEST_CONFIG)
         .bootstrap()
         .ok()
         .expect("bootstrap must succeed in tests");
     let handle = scheduler.handle();
-    let handler = syscall::UserExceptionHandler::new(0x4000_1000, 0x4002_0000, 0x4003_0040)
-        .expect("valid handler");
+    let handler = test_handler();
     handle.set_current_exception_handler(Some(handler));
-    handle.set_current_handling_exception(true);
     assert_eq!(handle.current_exception_handler(), Some(handler));
-    assert!(handle.current_handling_exception());
 
     let spawned = scheduler.spawn(SpawnConfig::new("spawned"), || {}).unwrap();
     let running = scheduler.run();
     assert_eq!(running.current(), Some(spawned));
     assert_eq!(handle.current_exception_handler(), None);
-    assert!(!handle.current_handling_exception());
 }
 
+const HANDLER_STACK_TOP: u64 = 0x4002_0000;
+const HANDLER_STACK_BYTES: u64 = 0x1000;
+const HANDLING_SP: u64 = HANDLER_STACK_TOP - 0x400;
+const OUTSIDE_SP: u64 = HANDLER_STACK_TOP - HANDLER_STACK_BYTES;
+
 fn test_handler() -> syscall::UserExceptionHandler {
-    syscall::UserExceptionHandler::new(0x4000_1000, 0x4002_0000, 0x4003_0040)
-        .expect("valid handler")
+    syscall::UserExceptionHandler::new(
+        0x4000_1000,
+        HANDLER_STACK_TOP,
+        HANDLER_STACK_BYTES,
+        0x4003_0040,
+    )
+    .expect("valid handler")
 }
 
 #[test]
@@ -3349,8 +3355,6 @@ fn interrupt_request_cancels_one_armed_wait_and_is_delivered_at_the_boundary() {
     ));
 
     assert_eq!(handle.user_return(), Some(test_handler()));
-    assert!(handle.current_handling_exception());
-    handle.set_current_handling_exception(false);
     assert_eq!(handle.user_return(), None, "delivery removes the request");
 }
 
@@ -3368,7 +3372,7 @@ fn interrupt_request_keeps_the_waits_of_a_thread_in_handling() {
     let running = scheduler.run();
     let handle = running.handle();
     handle.set_current_exception_handler(Some(test_handler()));
-    handle.set_current_handling_exception(true);
+    set_user_stack_pointer(HANDLING_SP);
 
     let armed = SchedulerLockProbe::new(&handle);
     capability::KernelRuntime::set_blocked_cancel(
@@ -3396,8 +3400,40 @@ fn interrupt_request_keeps_the_waits_of_a_thread_in_handling() {
         "the thread in handling gets no event"
     );
 
-    handle.set_current_handling_exception(false);
+    set_user_stack_pointer(OUTSIDE_SP);
     assert_eq!(handle.user_return(), Some(test_handler()));
+}
+
+#[test]
+fn interrupt_request_from_another_cpu_uses_the_decision_taken_when_the_wait_was_armed() {
+    for (armed_sp, requested_sp, canceled) in
+        [(OUTSIDE_SP, HANDLING_SP, 1), (HANDLING_SP, OUTSIDE_SP, 0)]
+    {
+        reset_switches();
+        let scheduler = make_scheduler_with_factory(MockTimer::new(), new_factory_static());
+        let victim = scheduler
+            .spawn(
+                SpawnConfig::new("victim").address_space(SpawnAddressSpace::User),
+                || {},
+            )
+            .expect("spawn victim");
+        let victim_object = scheduler.thread_object_for(victim).expect("victim target");
+        let running = scheduler.run();
+        let handle = running.handle();
+        handle.set_current_exception_handler(Some(test_handler()));
+
+        set_user_stack_pointer(armed_sp);
+        let probe = SchedulerLockProbe::new(&handle);
+        capability::KernelRuntime::set_blocked_cancel(
+            &handle,
+            probe.clone() as Arc<dyn capability::CancelTarget>,
+        );
+        // Запрос приходит, когда на CPU отправителя лежит `sp` другого потока.
+        set_user_stack_pointer(requested_sp);
+        handle.interrupt_thread(&victim_object);
+
+        assert_eq!(probe.calls(), canceled);
+    }
 }
 
 #[test]
@@ -3414,7 +3450,7 @@ fn exit_request_cancels_the_wait_of_a_thread_in_handling() {
     let running = scheduler.run();
     let handle = running.handle();
     handle.set_current_exception_handler(Some(test_handler()));
-    handle.set_current_handling_exception(true);
+    set_user_stack_pointer(HANDLING_SP);
 
     let probe = SchedulerLockProbe::new(&handle);
     capability::KernelRuntime::set_blocked_cancel(

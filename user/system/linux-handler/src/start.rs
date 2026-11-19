@@ -21,6 +21,7 @@ use crate::{
     arch::{self, GuestFrame},
     descriptors, guest,
     layout::{self, Areas, Backing, PAGE_BYTES, Pages},
+    stubs::{self, Stubs, Text},
     threads,
 };
 
@@ -53,7 +54,8 @@ fn launch(server: &Port) -> Result<GuestFrame, Failed> {
     let block = LaunchBlock::decode(mapping.as_bytes()).ok_or(Failed)?;
     let program = ::linux_process::decode(block.program()).map_err(|_| Failed)?;
 
-    let (base, mut placed) = place(&resource, &program)?;
+    let (base, mut placed, stub_area) = place(&resource, &program)?;
+    let stubs = Stubs::create(&resource, stub_area, texts(&placed)).ok_or(Failed)?;
     let (sp, stack) = guest_stack(&resource, &block, &program, base)?;
     placed.push(Mapping {
         pages: stack,
@@ -70,7 +72,7 @@ fn launch(server: &Port) -> Result<GuestFrame, Failed> {
     threads::install_main(block.pid()).map_err(|()| Failed)?;
     guest::install(server.as_raw(), block.pid());
     register(&resource)?;
-    layout::install(resource, areas, placed).map_err(|_| Failed)?;
+    layout::install(resource, areas, placed, stubs).map_err(|_| Failed)?;
 
     let entry = base.checked_add(program.entry()).ok_or(Failed)?;
 
@@ -80,7 +82,7 @@ fn launch(server: &Port) -> Result<GuestFrame, Failed> {
 fn place(
     resource: &Resource,
     program: &LinuxProgram<'_>,
-) -> Result<(u64, Vec<Mapping<Backing>>), Failed> {
+) -> Result<(u64, Vec<Mapping<Backing>>, Pages), Failed> {
     let Placement::Relocatable { align } = program.placement() else {
         return Err(Failed);
     };
@@ -89,12 +91,35 @@ fn place(
     for segment in program.segments() {
         placed.extend(map_segment(resource, &segment, base)?);
     }
+    let stub_area = pages(
+        shifted(program.span(), base)?.end().get(),
+        stubs::AREA_BYTES,
+    )?;
 
-    Ok((base, placed))
+    Ok((base, placed, stub_area))
+}
+
+fn texts(placed: &[Mapping<Backing>]) -> Vec<Text> {
+    placed
+        .iter()
+        .filter(|mapping| mapping.access == Access::ReadExecute)
+        .filter_map(|mapping| match &mapping.backing {
+            Backing::Region { handle } => Some(Text {
+                pages: mapping.pages,
+                region: handle.clone(),
+            }),
+            Backing::Reserve | Backing::Allocated => None,
+        })
+        .collect()
 }
 
 fn reserve_at_aligned_base(span: Pages, align: u64) -> Result<u64, Failed> {
-    let size = span.size().get();
+    // Резерв образа продолжается областью заглушек, и переход с места образа достаёт до неё.
+    let size = span
+        .size()
+        .get()
+        .checked_add(stubs::AREA_BYTES)
+        .ok_or(Failed)?;
     let reserved_bytes = size
         .checked_add(align.checked_sub(PAGE_BYTES).ok_or(Failed)?)
         .ok_or(Failed)?;
@@ -151,7 +176,7 @@ fn map_segment(
         pages,
         access: segment.access,
         backing: Backing::Region {
-            _handle: Arc::new(region),
+            handle: Arc::new(region),
         },
     }))
 }
@@ -214,18 +239,25 @@ fn guest_stack(
 fn register(resource: &Resource) -> Result<(), Failed> {
     let bottom = guarded_stack_bottom(resource, HANDLER_STACK_BYTES)?;
     let top = bottom.checked_add(HANDLER_STACK_BYTES).ok_or(Failed)?;
+    // Стек регистрируется вместе с охранной страницей под ним. Переполнение оставляет `sp` в
+    // обработке, и ядро завершает процесс, не записывая кадр поверх живого стека.
     let handler = UserExceptionHandler::new(
         arch::handler_entry as *const () as u64,
         top,
+        HANDLER_STACK_BYTES.checked_add(PAGE_BYTES).ok_or(Failed)?,
         u64::try_from(runtime::thread_pointer()).map_err(|_| Failed)?,
     )
     .ok_or(Failed)?;
 
-    // SAFETY: стек обработчика отображён до конца процесса, а вход не возвращается.
-    match unsafe { runtime::thread_exception_handler_set(Some(&handler)) } {
-        0 => Ok(()),
-        _ => Err(Failed),
+    if !arch::install_call_slot(top, handler.tls()) {
+        return Err(Failed);
     }
+    // SAFETY: стек обработчика отображён до конца процесса, а вход не возвращается.
+    if unsafe { runtime::thread_exception_handler_set(Some(&handler)) } != 0 {
+        return Err(Failed);
+    }
+
+    Ok(())
 }
 
 fn guarded_stack_bottom(resource: &Resource, bytes: u64) -> Result<u64, Failed> {

@@ -119,14 +119,6 @@ where
         self.handle.set_current_exception_handler(handler);
     }
 
-    fn current_handling_exception(&self) -> bool {
-        self.handle.current_handling_exception()
-    }
-
-    fn set_current_handling_exception(&self, handling: bool) {
-        self.handle.set_current_handling_exception(handling);
-    }
-
     fn thread_in_current_process(&self, thread: &Arc<ThreadObject>) -> Option<bool> {
         self.handle.thread_in_current_process(thread)
     }

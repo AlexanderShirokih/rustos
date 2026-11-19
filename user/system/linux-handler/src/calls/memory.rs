@@ -226,7 +226,7 @@ fn map_region(layout: &Layout, pages: Pages, flags: UserMemFlags) -> Result<Back
     }
 
     Ok(Backing::Region {
-        _handle: Arc::new(region),
+        handle: Arc::new(region),
     })
 }
 

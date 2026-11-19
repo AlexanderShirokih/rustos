@@ -21,11 +21,27 @@ enum {
 #define PAGE 4096UL
 #define ALTSTACK_BYTES 16384UL
 #define PRESERVED_X9 0x5eedcafe12345678UL
+#define SUPERVISOR_CALL 0xd4000001U
 
 static volatile sig_atomic_t usr1_count, usr2_count, trap_count;
 static volatile sig_atomic_t last_code, mask_has_usr1, mask_has_usr2, altstack_eperm;
 static volatile uintptr_t last_pc, last_lr, last_addr, handler_sp, nested_sp, trap_target;
 static sigjmp_buf jump_env;
+
+long kill_site(long pid, long sig);
+extern const unsigned int kill_site_instruction;
+
+__asm__(
+    ".text\n"
+    ".globl kill_site\n"
+    ".type kill_site, %function\n"
+    "kill_site:\n"
+    "    mov x8, #129\n" /* SYS_kill */
+    ".globl kill_site_instruction\n"
+    "kill_site_instruction:\n"
+    "    svc #0\n"
+    "    ret\n"
+    ".size kill_site, . - kill_site\n");
 
 static int checked(int passed)
 {
@@ -65,6 +81,14 @@ static void on_segv_jump(int sig, siginfo_t *info, void *ucontext)
     (void)ucontext;
     last_code = info->si_code;
     last_addr = (uintptr_t)info->si_addr;
+    siglongjmp(jump_env, 1);
+}
+
+static void on_segv_pc_jump(int sig, siginfo_t *info, void *ucontext)
+{
+    (void)sig;
+    last_addr = (uintptr_t)info->si_addr;
+    last_pc = (uintptr_t)((ucontext_t *)ucontext)->uc_mcontext.pc;
     siglongjmp(jump_env, 1);
 }
 
@@ -412,6 +436,51 @@ static int mode_preserve_reg(void)
     return checked(ret == 0 && usr1_count == 1 && kept == PRESERVED_X9);
 }
 
+static int mode_replaced_site(void)
+{
+    usr1_count = 0;
+    if (install_siginfo(SIGUSR1, on_usr1_info, 0) != 0)
+        return CHECK_FAILED;
+    long pid = syscall(SYS_getpid);
+    /* Нулевой сигнал только проверяет адресата, и первый вызов заменяет место. */
+    volatile const unsigned int *site = &kill_site_instruction;
+    if (kill_site(pid, 0) != 0 || *site == SUPERVISOR_CALL)
+        return CHECK_FAILED;
+
+    /* Оба обработчика возвращаются через одно место `rt_sigreturn` в musl. */
+    uintptr_t after_site = (uintptr_t)&kill_site_instruction + 4;
+    for (int round = 1; round <= 2; round++) {
+        last_pc = 0;
+        if (kill_site(pid, SIGUSR1) != 0 || usr1_count != round || last_pc != after_site)
+            return CHECK_FAILED;
+    }
+    return PASSED;
+}
+
+static int mode_stub_fault(void)
+{
+    static char alt[ALTSTACK_BYTES];
+    stack_t ss = {.ss_sp = alt, .ss_flags = 0, .ss_size = sizeof alt};
+    long pid = syscall(SYS_getpid);
+    volatile const unsigned int *site = &kill_site_instruction;
+    if (sigaltstack(&ss, NULL) != 0 ||
+        install_siginfo(SIGSEGV, on_segv_pc_jump, SA_ONSTACK) != 0 || kill_site(pid, 0) != 0 ||
+        *site == SUPERVISOR_CALL)
+        return CHECK_FAILED;
+
+    long result = -1;
+    if (sigsetjmp(jump_env, 1) == 0) {
+        __asm__ volatile("mov x19, sp\n\tmov x9, #0\n\tmov sp, x9\n\t"
+                         "mov x0, %[pid]\n\tmov x1, #0\n\tmov x8, %[nr]\n\t"
+                         "bl kill_site_instruction\n\tmov sp, x19\n\tmov %[result], x0\n\t"
+                         : [result] "=r"(result)
+                         : [pid] "r"(pid), [nr] "i"(SYS_kill)
+                         : "x0", "x1", "x8", "x9", "x19", "x30", "memory");
+        return checked(result == 0);
+    }
+    return CHECK_FAILED;
+}
+
 static int mode_foreign_pid(void)
 {
     pid_t self = getpid();
@@ -481,6 +550,10 @@ int main(int argc, char **argv)
                        raise(SIGCONT) == 0);
     if (strcmp(mode, "sigtstp") == 0)
         return (void)raise(SIGTSTP), CHECK_FAILED;
+    if (strcmp(mode, "replaced-site") == 0)
+        return mode_replaced_site();
+    if (strcmp(mode, "stub-fault") == 0)
+        return mode_stub_fault();
     if (strcmp(mode, "foreign-pid") == 0)
         return mode_foreign_pid();
     if (strcmp(mode, "stack-overflow") == 0)

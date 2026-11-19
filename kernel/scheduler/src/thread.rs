@@ -37,6 +37,11 @@ pub(crate) enum UserReturn {
     Interrupt(UserExceptionHandler),
 }
 
+struct BlockedWait {
+    cancel: Arc<dyn CancelTarget>,
+    interruptible: bool,
+}
+
 pub struct Thread<A: ArchContext> {
     id: ThreadId,
     process: ProcessId,
@@ -49,11 +54,10 @@ pub struct Thread<A: ArchContext> {
     name: &'static str,
     target: Arc<ThreadObject>,
     ipc_buffer: Option<MemoryRange<PageAlignedVirtualAddress>>,
-    blocked_cancel: Option<Arc<dyn CancelTarget>>,
+    blocked: Option<BlockedWait>,
     requests: ThreadRequests,
     deferred_cleanup: usize,
     exception_handler: Option<UserExceptionHandler>,
-    handling_exception: bool,
 }
 
 impl<A: ArchContext> Thread<A> {
@@ -78,11 +82,10 @@ impl<A: ArchContext> Thread<A> {
             name,
             target: ThreadObject::new(),
             ipc_buffer: None,
-            blocked_cancel: None,
+            blocked: None,
             requests: ThreadRequests::default(),
             deferred_cleanup: 0,
             exception_handler: None,
-            handling_exception: false,
         }
     }
 
@@ -162,17 +165,22 @@ impl<A: ArchContext> Thread<A> {
         self.ipc_buffer.take()
     }
 
-    /// Привязывает cancel-хук активной блокировки. Возвращает хук обратно, если запрос потока
-    /// снимает и это ожидание.
-    pub fn arm_blocked_cancel(
+    pub(crate) fn arm_blocked_cancel(
         &mut self,
         cancel: Arc<dyn CancelTarget>,
     ) -> Option<Arc<dyn CancelTarget>> {
-        if self.wait_canceled_by_request() {
+        // Запрос с другого CPU застаёт поток в ядре и его `sp` прочитать не может. Поток в
+        // ядре не меняет ни `sp` кода пользователя, ни обработчик, поэтому решение на всё
+        // ожидание принимается здесь.
+        let interruptible = self.interrupt_handler().is_some();
+        if self.wait_canceled_by_request(interruptible) {
             return Some(cancel);
         }
 
-        self.blocked_cancel = Some(cancel);
+        self.blocked = Some(BlockedWait {
+            cancel,
+            interruptible,
+        });
 
         None
     }
@@ -180,7 +188,7 @@ impl<A: ArchContext> Thread<A> {
     /// Снимает cancel-хук блокировки после её разрешения. `canceled` - ожидание разрешила
     /// отмена. `true`, если эту отмену вызвал запрос прерывания.
     pub fn disarm_blocked_cancel(&mut self, canceled: bool) -> bool {
-        self.blocked_cancel = None;
+        self.blocked = None;
         if self.requests.interrupt != Some(InterruptRequest::WaitInterrupted) {
             return false;
         }
@@ -198,11 +206,12 @@ impl<A: ArchContext> Thread<A> {
 
     /// Изымает cancel-хук блокировки, которую снимает поставленный потоку запрос.
     pub fn take_requested_cancel(&mut self) -> Option<Arc<dyn CancelTarget>> {
-        if self.blocked_cancel.is_none() || !self.wait_canceled_by_request() {
+        let interruptible = self.blocked.as_ref()?.interruptible;
+        if !self.wait_canceled_by_request(interruptible) {
             return None;
         }
 
-        self.blocked_cancel.take()
+        self.blocked.take().map(|wait| wait.cancel)
     }
 
     /// Код выхода, с которым поток завершится на границе возврата в код пользователя.
@@ -241,19 +250,16 @@ impl<A: ArchContext> Thread<A> {
         };
 
         self.requests.interrupt = None;
-        self.handling_exception = true;
 
         UserReturn::Interrupt(handler)
     }
 
-    fn wait_canceled_by_request(&mut self) -> bool {
+    fn wait_canceled_by_request(&mut self, interruptible: bool) -> bool {
         if self.requests.exit.is_some() {
             return true;
         }
 
-        if self.interrupt_handler().is_none()
-            || self.requests.interrupt != Some(InterruptRequest::Pending)
-        {
+        if !interruptible || self.requests.interrupt != Some(InterruptRequest::Pending) {
             return false;
         }
 
@@ -262,10 +268,18 @@ impl<A: ArchContext> Thread<A> {
         true
     }
 
+    #[allow(unsafe_code)]
     fn interrupt_handler(&self) -> Option<UserExceptionHandler> {
-        // Поток в обработке получает событие после возврата в код пользователя, и его ожидания
-        // запрос не снимает.
-        self.exception_handler.filter(|_| !self.handling_exception)
+        // Поток в обработке получает событие на возврате в код пользователя вне обработки, и
+        // его ожидания запрос не снимает.
+        self.exception_handler.filter(|handler| {
+            // SAFETY: обработчик регистрирует сам поток системным вызовом, поэтому поток с
+            // обработчиком вошёл в ядро из кода пользователя. Метод зовут опрос возврата и
+            // постановка ожидания, оба для текущего потока.
+            let sp = unsafe { A::user_stack_pointer(self.stack.top()) };
+
+            !handler.stack_contains(sp)
+        })
     }
 
     /// Обработчик исключений потока. Новый поток создаётся без обработчика.
@@ -275,15 +289,6 @@ impl<A: ArchContext> Thread<A> {
 
     pub fn set_exception_handler(&mut self, handler: Option<UserExceptionHandler>) {
         self.exception_handler = handler;
-    }
-
-    /// Признак стоит от доставки исключения до возврата из обработчика.
-    pub fn handling_exception(&self) -> bool {
-        self.handling_exception
-    }
-
-    pub fn set_handling_exception(&mut self, handling: bool) {
-        self.handling_exception = handling;
     }
 
     pub(super) fn defer_cleanup(&mut self) {

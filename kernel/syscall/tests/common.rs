@@ -44,7 +44,6 @@ pub(crate) struct StubSyscallRuntime {
     ipc_buffer_va: Mutex<Option<u64>>,
     frame_allocator: Mutex<Option<&'static (dyn FrameAllocator + Send + Sync)>>,
     exception_handler: Mutex<Option<UserExceptionHandler>>,
-    handling_exception: Mutex<bool>,
     interrupt_pending: Mutex<bool>,
     interrupted: Mutex<Vec<Arc<ThreadObject>>>,
 }
@@ -116,10 +115,6 @@ impl StubSyscallRuntime {
         *self.ipc_buffer_va.lock().unwrap() = Some(va);
     }
 
-    pub(crate) fn set_handling_exception(&self, handling: bool) {
-        *self.handling_exception.lock().unwrap() = handling;
-    }
-
     pub(crate) fn set_interrupt_pending(&self, pending: bool) {
         *self.interrupt_pending.lock().unwrap() = pending;
     }
@@ -159,12 +154,6 @@ impl SyscallRuntime for StubSyscallRuntime {
     fn set_current_exception_handler(&self, handler: Option<UserExceptionHandler>) {
         *self.exception_handler.lock().unwrap() = handler;
     }
-    fn current_handling_exception(&self) -> bool {
-        *self.handling_exception.lock().unwrap()
-    }
-    fn set_current_handling_exception(&self, handling: bool) {
-        self.set_handling_exception(handling);
-    }
     fn thread_in_current_process(&self, _thread: &Arc<ThreadObject>) -> Option<bool> {
         None
     }
@@ -183,15 +172,8 @@ impl SyscallRuntime for StubSyscallRuntime {
     }
     fn user_return(&self) -> Option<UserExceptionHandler> {
         let handler = self.current_exception_handler()?;
-        if self.current_handling_exception() {
-            return None;
-        }
-        if !core::mem::take(&mut *self.interrupt_pending.lock().unwrap()) {
-            return None;
-        }
-        self.set_handling_exception(true);
 
-        Some(handler)
+        core::mem::take(&mut *self.interrupt_pending.lock().unwrap()).then_some(handler)
     }
     fn terminate_thread(&self, _thread: &Arc<ThreadObject>, _code: i32) -> Result<(), IpcError> {
         Ok(())

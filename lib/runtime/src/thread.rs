@@ -351,6 +351,12 @@ impl JoinHandle {
         self.thread.as_raw()
     }
 
+    /// Нижняя граница стека потока. Под ней лежит защитная страница.
+    #[must_use]
+    pub const fn stack(&self) -> NonNull<u8> {
+        self.stack
+    }
+
     /// Ждёт терминации потока до `timeout`. Ожидание, снятое запросом прерывания потока,
     /// продолжается с остатком срока.
     pub fn wait(&self, timeout: Timeout) -> Result<(), SyscallError> {
