@@ -4,6 +4,7 @@
 //! Таблица флагов по имени архитектуры - единственная платформенная часть подготовки.
 //! Библиотека собирается позиционно-независимой под компоновку гостя в static-pie.
 
+mod busybox;
 mod program;
 
 use std::{
@@ -15,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-pub(crate) use self::program::image_files;
+pub(crate) use self::{busybox::volume_files, program::image_files};
 use crate::{
     context::{lock_tree, project_root},
     fetch::{self, Format, Pin},
@@ -63,6 +64,7 @@ const BUILTINS_OPTIONS: &[&str] = &[
 pub(crate) struct Sysroot {
     pub(crate) dir: PathBuf,
     pub(crate) cflags: Vec<String>,
+    pub(crate) stamp: String,
 }
 
 struct GuestFlags {
@@ -93,19 +95,20 @@ pub(crate) fn materialize(arch: &str, force: bool) -> Result<Sysroot> {
     let _lock = lock_tree(&root.join(LOCK), "guest-sysroot")?;
 
     let tools = probe_tools()?;
+    let stamp = stamp_for(&MUSL_RELEASE, &LLVM_RELEASE, &tools, flags);
     let sysroot = Sysroot {
         dir: root.join(SYSROOT_DIR).join(flags.name),
         cflags: cflags(flags),
+        stamp,
     };
     let stamp_path = sysroot.dir.join(".stamp");
-    let stamp = stamp_for(&MUSL_RELEASE, &LLVM_RELEASE, &tools, flags);
-    if !force && libc_src::stamp_matches(&stamp_path, &stamp) {
+    if !force && libc_src::stamp_matches(&stamp_path, &sysroot.stamp) {
         return Ok(sysroot);
     }
 
     build_sysroot(&root, flags, &tools.archiver, &sysroot.dir, force)?;
 
-    fs::write(&stamp_path, &stamp)
+    fs::write(&stamp_path, &sysroot.stamp)
         .with_context(|| format!("Failed to write {}", stamp_path.display()))?;
     println!(
         "guest-sysroot: {MUSL_TREE} and the compiler-rt builtins built under {}",

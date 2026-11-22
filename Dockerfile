@@ -16,10 +16,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 #   cmake             — сборка рантаймов C++ LLVM из релизного архива (xtask libc-src)
 #   make              — сборка musl гостевых программ из релизного архива (xtask guest-sysroot)
 #   unzip             — распаковка архивов стороннего кода (xtask third-party)
+#   bzip2             — распаковка архива BusyBox (xtask, том гостевой программы)
 #   e2fsprogs         — образы ext4 host-тестов и seeds fuzz-цели (mke2fs, e2fsck)
 RUN echo "deb http://deb.debian.org/debian bookworm-backports main" \
         > /etc/apt/sources.list.d/bookworm-backports.list \
     && apt-get update && apt-get install -y --no-install-recommends \
+        bzip2 \
         ca-certificates \
         cmake \
         curl \

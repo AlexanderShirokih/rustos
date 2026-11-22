@@ -12,8 +12,9 @@ use ::linux_process::Call;
 
 use crate::{
     arch::{self, GuestFrame},
+    comm,
     guest::{Arguments, Guest},
-    threads,
+    start, threads,
 };
 
 pub(crate) fn execute(
@@ -38,6 +39,8 @@ pub(crate) fn execute(
         Call::Writev => io::writev(guest, first, second, third),
         Call::Ioctl => io::ioctl(first),
         Call::Close => io::close(first),
+        Call::Dup3 => io::dup3(first, second, third),
+        Call::Fcntl => io::fcntl(first, second, third),
         Call::Brk => Ok(memory::brk(first)),
         Call::Mmap => memory::mmap(first, second, third, fourth),
         Call::Munmap => memory::munmap(first, second),
@@ -51,6 +54,10 @@ pub(crate) fn execute(
         Call::Openat => files::openat(guest, first, second, third),
         Call::Lseek => files::lseek(first, second, third),
         Call::Fstat => files::fstat(first, second),
+        Call::Getdents64 => files::getdents64(first, second, third),
+        Call::Getcwd => files::getcwd(first, second),
+        Call::Mkdirat => files::mkdirat(guest, first, second),
+        Call::Unlinkat => files::unlinkat(guest, first, second, third),
         Call::Newfstatat => files::newfstatat(guest, first, second, third, fourth),
         Call::RtSigaction => signal::rt_sigaction(first, second, third, fourth),
         Call::RtSigprocmask => signal::rt_sigprocmask(first, second, third, fourth),
@@ -61,6 +68,10 @@ pub(crate) fn execute(
         Call::Tgkill => signal::tgkill(guest, first, second, third),
         Call::Getpid => Ok(signal::getpid(guest)),
         Call::Gettid => Ok(signal::gettid()),
+        Call::Prctl => comm::prctl(first, second),
+        Call::Getppid => Ok(process::PARENT_PROCESS_ID),
+        Call::Getuid | Call::Geteuid => Ok(start::USER_ID),
+        Call::Getgid | Call::Getegid => Ok(start::GROUP_ID),
         // `rt_sigreturn` обрабатывается в `guest::call` мимо записи результата.
         Call::RtSigreturn => Ok(0),
     }

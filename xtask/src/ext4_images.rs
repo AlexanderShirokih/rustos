@@ -2,6 +2,10 @@
 //!
 //! Каталог образов host-тестов передаёт тестам переменная `MOLECULAR_EXT4_FIXTURES` из `[env]`
 //! корневого `.cargo/config.toml`, и путь в ней совпадает с `TEST_IMAGES_DIR`.
+//!
+//! Том `storage` собирается из каталога `source` и гостевых программ, которые реестр гостей
+//! называет этому каталогу. С гостями том собирается из копии каталога в `target/build`, и
+//! каталог-источник остаётся прежним.
 
 use std::{
     collections::BTreeMap,
@@ -13,10 +17,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use userland_image_tool::ExtraFile;
 
 use crate::{
     context::{Volume, VolumeFormat, storage_image},
-    shell,
+    guest, shell,
 };
 
 const TEST_IMAGES_DIR: &str = "target/ext4-fixtures";
@@ -151,28 +156,96 @@ pub(crate) fn write_test_images(root: &Path) -> Result<()> {
     )
 }
 
-pub(crate) fn build_storage(root: &Path, storage: &BTreeMap<String, Volume>) -> Result<()> {
+pub(crate) fn build_storage(
+    root: &Path,
+    storage: &BTreeMap<String, Volume>,
+    arch: &str,
+) -> Result<()> {
     if storage.is_empty() {
         return Ok(());
     }
 
     let tools = E2fsprogs::find()?;
     for (name, volume) in storage {
-        let tree = root.join(&volume.source);
-        let image = root.join(storage_image(name));
-        if image.exists() {
-            fs::remove_file(&image)
-                .with_context(|| format!("Failed to remove {}", image.display()))?;
-        } else if let Some(dir) = image.parent() {
-            create_dir(dir)?;
-        }
+        let guests = guest::volume_files(root, &volume.source, arch)?;
+        build_storage_volume(&tools, root, name, volume, &guests)?;
+    }
 
-        let size = format!("{}K", (tree_bytes(&tree)? * 2 + VOLUME_SLACK_BYTES) / 1024);
-        match volume.format {
-            VolumeFormat::Ext4 => {
-                tools.build_volume(&tree, &image, &size, &["-b", "4096"])?;
-                tools.shrink(&image)?;
-            }
+    Ok(())
+}
+
+fn build_storage_volume(
+    tools: &E2fsprogs,
+    root: &Path,
+    name: &str,
+    volume: &Volume,
+    guests: &[ExtraFile],
+) -> Result<()> {
+    let image = root.join(storage_image(name));
+    if image.exists() {
+        fs::remove_file(&image).with_context(|| format!("Failed to remove {}", image.display()))?;
+    } else if let Some(dir) = image.parent() {
+        create_dir(dir)?;
+    }
+
+    let source = root.join(&volume.source);
+    let tree = if guests.is_empty() {
+        source
+    } else {
+        let tree = image.with_file_name(format!("storage-{name}-tree"));
+        recreate(&tree)?;
+        copy_tree(&source, &tree)?;
+        for guest in guests {
+            place_guest(root, &tree, guest)?;
+        }
+        tree
+    };
+
+    let size = format!("{}K", (tree_bytes(&tree)? * 2 + VOLUME_SLACK_BYTES) / 1024);
+    match volume.format {
+        VolumeFormat::Ext4 => {
+            tools.build_volume(&tree, &image, &size, &["-b", "4096"])?;
+            tools.shrink(&image)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn place_guest(root: &Path, tree: &Path, guest: &ExtraFile) -> Result<()> {
+    let target = tree.join(guest.path.trim_start_matches('/'));
+    if let Some(dir) = target.parent() {
+        create_dir(dir)?;
+    }
+    let source = root.join(&guest.source);
+    fs::copy(&source, &target).with_context(|| {
+        format!(
+            "Failed to copy {} to {}",
+            source.display(),
+            target.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in
+        fs::read_dir(source).with_context(|| format!("Failed to read {}", source.display()))?
+    {
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            create_dir(&destination)?;
+            copy_tree(&entry.path(), &destination)?;
+        } else if kind.is_symlink() {
+            let link = fs::read_link(entry.path())?;
+            std::os::unix::fs::symlink(&link, &destination)
+                .with_context(|| format!("Failed to create {}", destination.display()))?;
+        } else {
+            fs::copy(entry.path(), &destination)
+                .with_context(|| format!("Failed to copy {}", entry.path().display()))?;
         }
     }
 
@@ -302,8 +375,8 @@ mod tests {
             },
         )]);
 
-        build_storage(&root, &storage).unwrap();
-        build_storage(&root, &storage).unwrap();
+        build_storage(&root, &storage, "aarch64").unwrap();
+        build_storage(&root, &storage, "aarch64").unwrap();
         let image = fs::read(root.join(storage_image("data"))).unwrap();
         let volume = complete(Ext4Volume::open(MemorySource::new(image.clone(), 512))).unwrap();
         let directory = complete(volume.inode(ROOT_INODE)).unwrap();
@@ -317,6 +390,39 @@ mod tests {
             "{}",
             image.len()
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_storage_volume_with_a_guest_holds_it_beside_the_directory_files() {
+        let root = temp_dir("storage-guest");
+        let tree = root.join("tree");
+        create_dir(&tree.join("dir")).unwrap();
+        fs::write(tree.join("hello.txt"), b"hello\n").unwrap();
+        fs::write(root.join("guest"), b"guest program").unwrap();
+        let volume = Volume {
+            format: VolumeFormat::Ext4,
+            source: PathBuf::from("tree"),
+        };
+        let guests = [ExtraFile {
+            path: String::from("/bin/busybox"),
+            source: PathBuf::from("guest"),
+        }];
+
+        let tools = E2fsprogs::find().unwrap();
+        build_storage_volume(&tools, &root, "data", &volume, &guests).unwrap();
+        let image = fs::read(root.join(storage_image("data"))).unwrap();
+        let volume = complete(Ext4Volume::open(MemorySource::new(image, 512))).unwrap();
+        let directory = complete(volume.inode(ROOT_INODE)).unwrap();
+        let hello = complete(volume.find(&directory, b"hello.txt")).unwrap();
+        let bin = complete(volume.find(&directory, b"bin")).unwrap().unwrap();
+        let bin = complete(volume.inode(bin)).unwrap();
+        let program = complete(volume.find(&bin, b"busybox")).unwrap();
+
+        assert!(hello.is_some());
+        assert!(program.is_some());
+        assert!(!tree.join("bin").exists());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -279,7 +279,7 @@ fn test_pass(pass: TestPass<'_>) -> Result<usize> {
         environment,
         files,
     )?;
-    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
+    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage, &ctx.arch.name)?;
     build_boot_artifact(&ctx)?;
 
     let run_cmd = ctx

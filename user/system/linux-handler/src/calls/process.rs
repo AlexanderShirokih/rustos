@@ -6,6 +6,8 @@ use crate::threads;
 
 const EXIT_STATUS_MASK: u64 = 0xff;
 
+pub(super) const PARENT_PROCESS_ID: u64 = 0;
+
 pub(super) fn exit(status: u64) -> ! {
     threads::exit_thread(status)
 }

@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use ::linux_process::{AltStack, CloneFlags, ENOSYS, Signal, SignalSet, errno};
+use ::linux_process::{AltStack, COMM_BYTES, CloneFlags, ENOSYS, Signal, SignalSet, errno};
 use posix::Errno;
 use runtime::{
     Futex, IssuedHandle, JoinHandle, Priority, Timeout, Wake, futex_wait, futex_wait_until,
@@ -40,6 +40,8 @@ static EXITED: Mutex<Vec<JoinHandle>> = Mutex::new(Vec::new());
 static CURRENT: RefCell<Option<Holder>> = RefCell::new(None);
 #[thread_local]
 static ALT_STACK: Cell<AltStack> = Cell::new(AltStack::DISABLED);
+#[thread_local]
+static COMM: Cell<[u8; COMM_BYTES]> = Cell::new([0; COMM_BYTES]);
 #[thread_local]
 static CLEAR_TID: Cell<u64> = Cell::new(0);
 #[thread_local]
@@ -75,6 +77,7 @@ struct ClonePayload {
     frame: GuestFrame,
     child_tid_address: Option<u64>,
     clear_tid_address: u64,
+    comm: [u8; COMM_BYTES],
 }
 
 struct WaitingGuard<'a>(&'a AtomicU64);
@@ -202,6 +205,14 @@ pub(crate) fn set_altstack(stack: AltStack) {
     ALT_STACK.set(stack);
 }
 
+pub(crate) fn comm() -> [u8; COMM_BYTES] {
+    COMM.get()
+}
+
+pub(crate) fn set_comm(name: [u8; COMM_BYTES]) {
+    COMM.set(name);
+}
+
 pub(crate) fn set_tid_address(address: u64) -> u64 {
     CLEAR_TID.set(address);
 
@@ -285,6 +296,8 @@ pub(crate) fn clone_thread(
         } else {
             0
         },
+        // Новый поток начинает с именем создателя на момент `clone`.
+        comm: comm(),
     });
     handoff.ready.store(1, SeqCst);
     futex_wake(&handoff.ready);
@@ -303,6 +316,7 @@ fn clone_entry(handoff: Arc<CloneBootstrap>) -> u32 {
 
     let tid = payload.record.tid();
     CLEAR_TID.set(payload.clear_tid_address);
+    set_comm(payload.comm);
     let stack_bottom = payload.join.stack().addr().get();
     *CURRENT.borrow_mut() = Some(Holder {
         record: payload.record,

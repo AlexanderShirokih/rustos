@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use filesystem_abi::{DirCursor, DirEntry, FileSystemError, IO_TRANSFER_MAX, NodeDescriptor};
+use filesystem_abi::{
+    DirCursor, DirEntry, FileSystemError, IO_TRANSFER_MAX, NodeDescriptor, NodeInfo,
+};
 
 use crate::{environment::Environment, error::Result, node::OpenNode, session::Session};
 
@@ -33,6 +35,16 @@ impl<E: Environment> Listing<E> {
         let Self { node, walk } = self;
         walk.next_entry(node.session(), node.descriptor())
     }
+
+    /// Возвращает метаданные каталога.
+    pub fn metadata(&self) -> Result<NodeInfo> {
+        self.node.metadata()
+    }
+
+    /// Возвращает обход к началу каталога.
+    pub fn rewind(&mut self) {
+        self.walk.rewind();
+    }
 }
 
 impl Walk {
@@ -51,6 +63,14 @@ impl Walk {
             cursor: DirCursor::START,
             end: false,
         })
+    }
+
+    fn rewind(&mut self) {
+        self.offset = 0;
+        self.initialized = 0;
+        self.remaining = 0;
+        self.cursor = DirCursor::START;
+        self.end = false;
     }
 
     pub(crate) fn next_entry<E: Environment>(

@@ -5,15 +5,15 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use ::linux_process::{
-    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, Device, ENAMETOOLONG, NodeClass, Opening, Stat, errno,
-    is_current_directory, open_options, whence,
+    AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, Device, ENAMETOOLONG, ERANGE, NodeClass,
+    Opening, Stat, errno, is_current_directory, open_options, whence,
 };
-use filesystem_abi::{NodeInfo, NodeKind, OpenFlags, Path};
-use posix::{Creation, Description, Errno};
-use syscall::PAGE_SIZE;
+use filesystem_abi::{AccessMode, NodeInfo, NodeKind, OpenFlags, Path};
+use posix::{Creation, Description, Errno, Whence};
 
 use crate::{
-    descriptors::{self, File, Open},
+    descriptors::{self, File, Open, Status},
+    directory::Directory,
     filesystem,
     guest::Guest,
     memory,
@@ -21,7 +21,7 @@ use crate::{
 
 const PATH_MAX_BYTES: usize = 4096;
 
-const PAGE_BYTES: u64 = PAGE_SIZE as u64;
+const ROOT_DIRECTORY: &[u8] = b"/\0";
 
 #[inline(never)]
 pub(super) fn openat(guest: &Guest, dirfd: u64, address: u64, flags: u64) -> Result<u64, u64> {
@@ -29,10 +29,60 @@ pub(super) fn openat(guest: &Guest, dirfd: u64, address: u64, flags: u64) -> Res
     let path = absolute_path(dirfd, address)?;
     let open = match Device::of_path(path.as_bytes()) {
         Some(device) => open_device(device, opening)?,
-        None => Open::File(Arc::new(open_file(guest, &path, opening)?)),
+        None => open_file(guest, &path, opening)?,
     };
 
-    descriptors::insert(open)
+    descriptors::insert(open, opening.close_on_exec)
+}
+
+#[inline(never)]
+pub(super) fn getdents64(descriptor: u64, address: u64, length: u64) -> Result<u64, u64> {
+    let Open::Directory(directory) = descriptors::get(descriptor)? else {
+        return Err(errno(Errno::NotADirectory));
+    };
+    let buffer = memory::writable(address, length)?;
+
+    u64::try_from(directory.read_entries(buffer).map_err(errno)?)
+        .map_err(|_| errno(Errno::InvalidArgument))
+}
+
+pub(super) fn getcwd(address: u64, length: u64) -> Result<u64, u64> {
+    if length < ROOT_DIRECTORY.len() as u64 {
+        return Err(ERANGE);
+    }
+    memory::write_bytes(address, ROOT_DIRECTORY)?;
+
+    Ok(ROOT_DIRECTORY.len() as u64)
+}
+
+pub(super) fn mkdirat(guest: &Guest, dirfd: u64, address: u64) -> Result<u64, u64> {
+    let path = absolute_path(dirfd, address)?;
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::DIRECTORY;
+    filesystem::with_root(guest, |root| {
+        root.open(parsed(&path)?, AccessMode::Read, flags).map(drop)
+    })
+    .map_err(errno)?;
+
+    Ok(0)
+}
+
+pub(super) fn unlinkat(guest: &Guest, dirfd: u64, address: u64, flags: u64) -> Result<u64, u64> {
+    let flags = flags & u64::from(u32::MAX);
+    if flags & !AT_REMOVEDIR != 0 {
+        return Err(errno(Errno::InvalidArgument));
+    }
+    let path = absolute_path(dirfd, address)?;
+    filesystem::with_root(guest, |root| {
+        let path = parsed(&path)?;
+        if flags & AT_REMOVEDIR != 0 {
+            root.remove_directory(path)
+        } else {
+            root.remove_file(path)
+        }
+    })
+    .map_err(errno)?;
+
+    Ok(0)
 }
 
 pub(super) fn lseek(descriptor: u64, offset: u64, from: u64) -> Result<u64, u64> {
@@ -40,6 +90,7 @@ pub(super) fn lseek(descriptor: u64, offset: u64, from: u64) -> Result<u64, u64>
     match open {
         Open::Input | Open::Output(_) => Err(errno(Errno::IllegalSeek)),
         Open::Device(..) => Ok(0),
+        Open::Directory(directory) => seek_directory(&directory, offset, from),
         Open::File(file) => {
             let position = file
                 .description
@@ -49,6 +100,19 @@ pub(super) fn lseek(descriptor: u64, offset: u64, from: u64) -> Result<u64, u64>
 
             Ok(position.cast_unsigned())
         }
+    }
+}
+
+fn seek_directory(directory: &Directory, offset: u64, from: u64) -> Result<u64, u64> {
+    let invalid = errno(Errno::InvalidArgument);
+    match (whence(from).map_err(errno)?, offset.cast_signed()) {
+        (Whence::Start, skip) if skip >= 0 => {
+            directory.seek(skip.cast_unsigned()).map_err(errno)?;
+
+            Ok(skip.cast_unsigned())
+        }
+        (Whence::Current, 0) => Ok(directory.position()),
+        _ => Err(invalid),
     }
 }
 
@@ -95,10 +159,10 @@ fn open_device(device: Device, opening: Opening) -> Result<Open, u64> {
         return Err(errno(Errno::Exists));
     }
 
-    Ok(Open::Device(device, opening.options.access))
+    Ok(Open::Device(device, Status::of(opening.options)))
 }
 
-fn open_file(guest: &Guest, path: &str, opening: Opening) -> Result<File, u64> {
+fn open_file(guest: &Guest, path: &str, opening: Opening) -> Result<Open, u64> {
     let options = opening.options;
     let flags = if opening.directory {
         options.flags() | OpenFlags::DIRECTORY
@@ -110,16 +174,26 @@ fn open_file(guest: &Guest, path: &str, opening: Opening) -> Result<File, u64> {
     })
     .map_err(errno)?;
 
-    Ok(File {
+    if node.kind().is_directory() {
+        let listing = node.entries().map_err(Errno::from).map_err(errno)?;
+
+        return Ok(Open::Directory(Arc::new(Directory::new(
+            listing,
+            Status::of(options),
+        ))));
+    }
+
+    Ok(Open::File(Arc::new(File {
         description: runtime::Mutex::new(Description::new(node, options.append)),
         access: options.access,
-    })
+    })))
 }
 
 fn stat_of(open: &Open) -> Result<Stat, u64> {
     match open {
         Open::Input | Open::Output(_) => Ok(Stat::new(NodeClass::Character { device: 0 }, 0, 0, 0)),
         Open::Device(device, _) => Ok(device_stat(*device)),
+        Open::Directory(directory) => directory.metadata().map(node_stat).map_err(errno),
         Open::File(file) => file
             .description
             .lock()
@@ -186,26 +260,7 @@ fn absolute(dirfd: u64, path: Vec<u8>) -> Result<String, u64> {
 }
 
 fn guest_path(address: u64) -> Result<Vec<u8>, u64> {
-    let mut path = Vec::new();
-    let mut page = [0_u8; PAGE_SIZE];
-    let mut cursor = address;
-    while path.len() < PATH_MAX_BYTES {
-        // Чтение не выходит за страницу с завершающим нулём, и следующая страница может быть
-        // не отображена.
-        let page_rest = PAGE_BYTES - cursor % PAGE_BYTES;
-        let wanted = u64::try_from(PATH_MAX_BYTES - path.len()).unwrap_or(page_rest);
-        let chunk_len =
-            usize::try_from(page_rest.min(wanted)).map_err(|_| ::linux_process::EFAULT)?;
-        let chunk = page.get_mut(..chunk_len).ok_or(::linux_process::EFAULT)?;
-        memory::copy_from_guest(cursor, chunk)?;
-        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            path.extend_from_slice(chunk.get(..end).unwrap_or_default());
+    let (path, terminated) = memory::read_c_string(address, PATH_MAX_BYTES)?;
 
-            return Ok(path);
-        }
-        path.extend_from_slice(chunk);
-        cursor = cursor.saturating_add(page_rest.min(wanted));
-    }
-
-    Err(ENAMETOOLONG)
+    terminated.then_some(path).ok_or(ENAMETOOLONG)
 }

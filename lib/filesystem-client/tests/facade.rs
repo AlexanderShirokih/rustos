@@ -27,7 +27,7 @@ use filesystem_abi::{
     OpenFlags, Opened, PATH_MAX, Path, ResolvedPair, Written, common_directory, file_system,
     namespace, node_slot,
 };
-use filesystem_client::{Environment, Failure, FileSystem, IoContext, SharedRegion};
+use filesystem_client::{Environment, Failure, FileSystem, IoContext, Listing, SharedRegion};
 use ipc::{
     Channel, Incoming, Listener, Outgoing, Timeout, Unsent,
     wire::{Cap, HEADER_SIZE, IpcError, MESSAGE_INLINE_MAX},
@@ -2524,6 +2524,32 @@ fn an_unfinished_listing_closes_its_directory() {
 
     assert_eq!(world.transports(), held - 1);
     assert_eq!(world.descriptors(), 0);
+}
+
+#[test]
+fn a_rewound_listing_yields_the_entries_again_and_reports_its_node() {
+    let world = World::new(&[
+        ("/data", Node::Directory),
+        ("/data/first", file("one")),
+        ("/data/second", file("two")),
+    ]);
+    let mut filesystem = routed(&world);
+    let mut listing = filesystem.read_directory(path("/data")).expect("listing");
+    let names = |listing: &mut Listing<_>| {
+        let mut names = Vec::new();
+        while let Some(entry) = listing.next_entry().expect("entry") {
+            names.push(String::from(entry.name));
+        }
+        names
+    };
+
+    let first = names(&mut listing);
+    listing.rewind();
+    let second = names(&mut listing);
+
+    assert_eq!(first.len(), 2);
+    assert_eq!(first, second);
+    assert!(listing.metadata().expect("metadata").kind.is_directory());
 }
 
 #[test]

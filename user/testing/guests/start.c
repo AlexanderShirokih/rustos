@@ -1,6 +1,7 @@
 /* Проверка начального состояния Linux-процесса: аргументы, окружение, auxv и вызов без
  * реализации. Каждая непройденная проверка даёт свой код выхода, успех - 42. Первый аргумент
- * `fault` переводит гостя в чтение нулевого адреса, `spin` - в бесконечный цикл. */
+ * `fault` переводит гостя в чтение нулевого адреса, `spin` - в бесконечный цикл, `credentials`
+ * сверяет идентификаторы пользователя и группы с auxv и читает родителя. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,10 +17,18 @@ enum {
     RANDOM_FAILED,
     UNKNOWN_CALL_FAILED,
     FAULT_SURVIVED,
+    CREDENTIALS_FAILED,
     PASSED = 42,
 };
 
 #define UNKNOWN_CALL_NUMBER 4095L
+
+static int credentials(void)
+{
+    int matches = getuid() == getauxval(AT_UID) && geteuid() == getauxval(AT_EUID) &&
+                  getgid() == getauxval(AT_GID) && getegid() == getauxval(AT_EGID);
+    return matches && getppid() == 0 ? PASSED : CREDENTIALS_FAILED;
+}
 
 int main(int argc, char **argv)
 {
@@ -32,6 +41,8 @@ int main(int argc, char **argv)
         for (volatile int turn = 0;; turn++) {
         }
     }
+    if (argc > 1 && strcmp(argv[1], "credentials") == 0)
+        return credentials();
     if (argc != 3)
         return ARGUMENT_COUNT_FAILED;
     if (strcmp(argv[1], "first") != 0)

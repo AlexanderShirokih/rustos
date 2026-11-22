@@ -17,7 +17,7 @@ use ipc::wire::{Header, IpcError, MessageBuf};
 use kernel_objects::{Port, Session};
 use log_abi::{LOG_MESSAGE_MAX, LOG_SOURCE_MAX, LogBuffer, log};
 use log_relay::{KernelLogSink, LogRelayThread, LogSink, SourceNames};
-use rootkeeper::relay::LogSessions;
+use rootkeeper::relay::{ComponentNames, LogSessions};
 use runtime::{PortTransport, Timeout, port_send};
 use spin::Mutex;
 use syscall::{HANDLE_TABLE_CAPACITY, Rights, SyscallError};
@@ -64,6 +64,8 @@ const SHARED_SOURCES: [(NonZeroU64, &str); 8] = [
 
 pub(crate) struct SharedSourceNames;
 
+pub(crate) struct JoinedNames(pub(crate) ComponentNames);
+
 struct TestSourceNames;
 
 impl SourceNames for SharedSourceNames {
@@ -72,6 +74,12 @@ impl SourceNames for SharedSourceNames {
             .iter()
             .find(|(selftest, _)| selftest.get() == badge)
             .map(|(_, name)| source(name))
+    }
+}
+
+impl SourceNames for JoinedNames {
+    fn name(&self, badge: u64) -> Option<LogBuffer<LOG_SOURCE_MAX>> {
+        SharedSourceNames.name(badge).or_else(|| self.0.name(badge))
     }
 }
 

@@ -22,6 +22,7 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 | `cmake` | Сборка рантаймов C++ и builtins гостевых программ из архива релиза LLVM |
 | GNU `make` | Сборка библиотеки C гостевых программ из архива релиза |
 | `unzip` | Распаковка архивов стороннего кода |
+| `bzip2` | Распаковка архивов `.tar.bz2` стороннего кода |
 | `mkbootimg` | Сборка Android boot image |
 | `dtc` | Наложение оверлея на дерево платы (`dtc`, `fdtoverlay`, `fdtput`) |
 | `similarity-rs` | Проверка дублирования |
@@ -34,7 +35,7 @@ Toolchain, компоненты и bare-таргет зафиксированы 
 cargo install cargo-binutils
 echo "deb http://deb.debian.org/debian bookworm-backports main" | sudo tee /etc/apt/sources.list.d/bookworm-backports.list
 sudo apt-get update
-sudo apt-get install -y gcc g++ libc6-dev make meson ninja-build cmake unzip xz-utils e2fsprogs
+sudo apt-get install -y gcc g++ libc6-dev make meson ninja-build cmake unzip xz-utils e2fsprogs bzip2
 sudo apt-get install -y -t bookworm-backports qemu-system-arm
 ```
 

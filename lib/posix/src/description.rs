@@ -26,6 +26,11 @@ impl<E: Environment> Description<E> {
         Self { node, append }
     }
 
+    /// Возвращает признак дописывания в конец файла.
+    pub fn appends(&self) -> bool {
+        self.append
+    }
+
     /// Читает с позиции и продвигает её на число прочитанных байт.
     pub fn read(&mut self, dst: &mut [u8]) -> Result<usize, Errno> {
         Ok(self.node.read(dst)?)

@@ -19,7 +19,7 @@ use syscall::{PageAlignedU64, UserExceptionHandler};
 
 use crate::{
     arch::{self, GuestFrame},
-    descriptors, guest,
+    comm, descriptors, guest,
     layout::{self, Areas, Backing, PAGE_BYTES, Pages},
     stubs::{self, Stubs, Text},
     threads,
@@ -30,6 +30,9 @@ const BRK_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MMAP_RESERVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const HANDLER_STACK_BYTES: u64 = 64 * 1024;
 const CLOCK_TICKS_PER_SECOND: u64 = 100;
+
+pub(crate) const USER_ID: u64 = 0;
+pub(crate) const GROUP_ID: u64 = 0;
 
 pub(crate) struct Failed;
 
@@ -68,6 +71,7 @@ fn launch(server: &Port) -> Result<GuestFrame, Failed> {
         heap: reserve(BRK_RESERVE_BYTES)?,
         mappings: reserve(MMAP_RESERVE_BYTES)?,
     };
+    comm::install(block.path());
     descriptors::open_standard().map_err(|_| Failed)?;
     threads::install_main(block.pid()).map_err(|()| Failed)?;
     guest::install(server.as_raw(), block.pid());
@@ -208,10 +212,10 @@ fn guest_stack(
         // свою базу по `PT_DYNAMIC`.
         (auxv::AT_BASE, 0),
         (auxv::AT_ENTRY, entry),
-        (auxv::AT_UID, 0),
-        (auxv::AT_EUID, 0),
-        (auxv::AT_GID, 0),
-        (auxv::AT_EGID, 0),
+        (auxv::AT_UID, USER_ID),
+        (auxv::AT_EUID, USER_ID),
+        (auxv::AT_GID, GROUP_ID),
+        (auxv::AT_EGID, GROUP_ID),
         (auxv::AT_SECURE, 0),
         (auxv::AT_HWCAP, auxv::HWCAP_FP_ASIMD),
         (auxv::AT_CLKTCK, CLOCK_TICKS_PER_SECOND),

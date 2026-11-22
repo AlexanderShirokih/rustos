@@ -42,7 +42,7 @@ pub(crate) fn run(args: BuildArgs) -> Result<()> {
         &[],
         &args.files,
     )?;
-    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage)?;
+    ext4_images::build_storage(&ctx.project_root, &ctx.spec.storage, &ctx.arch.name)?;
 
     let output = build_boot_artifact(&ctx)?;
     println!("Done: {}", output.display());

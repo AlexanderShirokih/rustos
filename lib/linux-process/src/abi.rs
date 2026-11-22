@@ -16,12 +16,30 @@ pub const ENAMETOOLONG: u64 = 36;
 /// Номер `errno` операции терминала над объектом, который терминалом не является.
 pub const ENOTTY: u64 = 25;
 
+/// Номер `errno` результата, который не поместился в буфер вызывающего.
+pub const ERANGE: u64 = 34;
+
+/// Опция `prctl`: задать имя процесса.
+pub const PR_SET_NAME: u64 = 15;
+
+/// Опция `prctl`: прочитать имя процесса.
+pub const PR_GET_NAME: u64 = 16;
+
+/// Размер имени процесса (`comm`) вместе с завершающим нулём.
+pub const COMM_BYTES: usize = 16;
+
 /// Предел элементов `iovec` одного вызова.
 pub const IO_VECTORS_MAX: usize = 1024;
 
+const AARCH64_GETCWD: u64 = 17;
+const AARCH64_DUP3: u64 = 24;
+const AARCH64_FCNTL: u64 = 25;
 const AARCH64_IOCTL: u64 = 29;
+const AARCH64_MKDIRAT: u64 = 34;
+const AARCH64_UNLINKAT: u64 = 35;
 const AARCH64_OPENAT: u64 = 56;
 const AARCH64_CLOSE: u64 = 57;
+const AARCH64_GETDENTS64: u64 = 61;
 const AARCH64_LSEEK: u64 = 62;
 const AARCH64_READ: u64 = 63;
 const AARCH64_WRITE: u64 = 64;
@@ -48,6 +66,12 @@ const AARCH64_RT_SIGPENDING: u64 = 136;
 const AARCH64_RT_SIGRETURN: u64 = 139;
 const AARCH64_GETTIMEOFDAY: u64 = 169;
 const AARCH64_GETPID: u64 = 172;
+const AARCH64_PRCTL: u64 = 167;
+const AARCH64_GETPPID: u64 = 173;
+const AARCH64_GETUID: u64 = 174;
+const AARCH64_GETEUID: u64 = 175;
+const AARCH64_GETGID: u64 = 176;
+const AARCH64_GETEGID: u64 = 177;
 const AARCH64_GETTID: u64 = 178;
 const AARCH64_BRK: u64 = 214;
 const AARCH64_MUNMAP: u64 = 215;
@@ -82,9 +106,15 @@ pub mod auxv {
 /// Вызов Linux, который исполняет обработчик.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
+    Getcwd,
+    Dup3,
+    Fcntl,
     Ioctl,
+    Mkdirat,
+    Unlinkat,
     Openat,
     Close,
+    Getdents64,
     Lseek,
     Read,
     Write,
@@ -111,6 +141,12 @@ pub enum Call {
     RtSigreturn,
     Gettimeofday,
     Getpid,
+    Prctl,
+    Getppid,
+    Getuid,
+    Geteuid,
+    Getgid,
+    Getegid,
     Gettid,
     Getrandom,
     Brk,
@@ -142,9 +178,15 @@ impl Call {
     /// Вызов по номеру из таблицы AArch64. `None` означает вызов без реализации.
     pub const fn from_number(number: u64) -> Option<Self> {
         match number {
+            AARCH64_GETCWD => Some(Self::Getcwd),
+            AARCH64_DUP3 => Some(Self::Dup3),
+            AARCH64_FCNTL => Some(Self::Fcntl),
             AARCH64_IOCTL => Some(Self::Ioctl),
+            AARCH64_MKDIRAT => Some(Self::Mkdirat),
+            AARCH64_UNLINKAT => Some(Self::Unlinkat),
             AARCH64_OPENAT => Some(Self::Openat),
             AARCH64_CLOSE => Some(Self::Close),
+            AARCH64_GETDENTS64 => Some(Self::Getdents64),
             AARCH64_LSEEK => Some(Self::Lseek),
             AARCH64_READ => Some(Self::Read),
             AARCH64_WRITE => Some(Self::Write),
@@ -171,6 +213,12 @@ impl Call {
             AARCH64_RT_SIGRETURN => Some(Self::RtSigreturn),
             AARCH64_GETTIMEOFDAY => Some(Self::Gettimeofday),
             AARCH64_GETPID => Some(Self::Getpid),
+            AARCH64_PRCTL => Some(Self::Prctl),
+            AARCH64_GETPPID => Some(Self::Getppid),
+            AARCH64_GETUID => Some(Self::Getuid),
+            AARCH64_GETEUID => Some(Self::Geteuid),
+            AARCH64_GETGID => Some(Self::Getgid),
+            AARCH64_GETEGID => Some(Self::Getegid),
             AARCH64_GETTID => Some(Self::Gettid),
             AARCH64_BRK => Some(Self::Brk),
             AARCH64_MUNMAP => Some(Self::Munmap),
@@ -310,6 +358,23 @@ mod tests {
         assert_eq!(Call::from_number(62), Some(Call::Lseek));
         assert_eq!(Call::from_number(79), Some(Call::Newfstatat));
         assert_eq!(Call::from_number(80), Some(Call::Fstat));
+        let added = [
+            (17, Call::Getcwd),
+            (24, Call::Dup3),
+            (25, Call::Fcntl),
+            (34, Call::Mkdirat),
+            (35, Call::Unlinkat),
+            (61, Call::Getdents64),
+            (167, Call::Prctl),
+            (173, Call::Getppid),
+            (174, Call::Getuid),
+            (175, Call::Geteuid),
+            (176, Call::Getgid),
+            (177, Call::Getegid),
+        ];
+        for (number, call) in added {
+            assert_eq!(Call::from_number(number), Some(call));
+        }
         assert_eq!(Call::from_number(133), None);
     }
 

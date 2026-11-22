@@ -16,7 +16,9 @@ extern crate alloc;
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 mod calls;
+mod comm;
 mod descriptors;
+mod directory;
 mod filesystem;
 mod guest;
 mod layout;

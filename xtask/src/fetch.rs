@@ -43,6 +43,7 @@ pub(crate) enum Pin {
 pub(crate) enum Format {
     TarXz,
     TarGz,
+    TarBz2,
     Zip,
 }
 
@@ -115,6 +116,7 @@ fn unpack(
     let mut command = match format {
         Format::TarXz => untar("-xJf", &archive, dir, members),
         Format::TarGz => untar("-xzf", &archive, dir, members),
+        Format::TarBz2 => untar("-xjf", &archive, dir, members),
         Format::Zip => {
             let mut command = Command::new("unzip");
             command
@@ -328,5 +330,10 @@ mod tests {
     #[test]
     fn a_gzip_archive_unpacks_like_an_xz_one() {
         unpacks_only_named_members("-czf", "entry.tar.gz", Format::TarGz);
+    }
+
+    #[test]
+    fn a_bzip2_archive_unpacks_like_an_xz_one() {
+        unpacks_only_named_members("-cjf", "entry.tar.bz2", Format::TarBz2);
     }
 }

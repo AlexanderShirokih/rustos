@@ -20,7 +20,7 @@ use runtime::{JoinHandle, MemoryAccess, PortTransport, Timeout, UserMemFlags, sp
 use syscall::{Rights, kind};
 
 use crate::{
-    composition::pause,
+    composition::{pause, view},
     filesystem::{connect, ram_session, root_view},
     fixture::{process_bytes, program},
     log_relay::{
@@ -28,6 +28,7 @@ use crate::{
         await_component_lines_with_prefix, start_component_relay, stop_component_relay,
     },
     parent::{Answer, Child, Parent},
+    rootkeeper_system::{DISK_MOUNT_TIMEOUT, PLATFORM, ROUTER, finish, indexed, resolve},
     selftest_clock::{RTC_REQUIREMENT, SelftestClock},
 };
 
@@ -44,9 +45,13 @@ const THREADS: &str = "/boot/testrunner/guests/threads";
 const CALLS: &str = "/boot/testrunner/guests/calls";
 const NATIVE_PROGRAM: &str = "/boot/cxx-exit/exec";
 const MISSING: &str = "/boot/testrunner/guests/missing";
+const BUSYBOX: &str = "/data/bin/busybox";
+const BUSYBOX_VIEW: &str = "busybox-root";
 const GUEST_FILE: &str = "/linux-guest-file";
+const GUEST_DIRECTORY: &str = "/linux-guest-directory";
 
-const GUEST_ENVIRONMENT: &str = "GUEST_NAME=start";
+const GUEST_ENVIRONMENT: &[&str] = &["GUEST_NAME=start"];
+const BUSYBOX_ENVIRONMENT: &[&str] = &["GUEST_NAME=start", "PATH=/data/bin"];
 const UNKNOWN_CALL_NUMBER: u64 = 4095;
 const PASSED_EXIT_CODE: i32 = 42;
 const ABRT_EXIT_CODE: i32 = 134;
@@ -70,6 +75,8 @@ const BUDGET_POLL_PAUSE: Timeout = Timeout::from_millis(20);
 struct ImageService;
 
 struct Stand {
+    environment: &'static [&'static str],
+    owns_relay: bool,
     _parent: Parent,
     importer: Option<Port>,
     session: Option<Session<linux::Protocol>>,
@@ -96,6 +103,20 @@ impl Stand {
 
     fn start_with(rtc: Option<Answer>) -> Self {
         start_component_relay(SharedSourceNames);
+
+        Self::launch(root_view(), rtc, true, GUEST_ENVIRONMENT)
+    }
+
+    fn start_in(namespace: Port) -> Self {
+        Self::launch(namespace, None, false, BUSYBOX_ENVIRONMENT)
+    }
+
+    fn launch(
+        namespace: Port,
+        rtc: Option<Answer>,
+        owns_relay: bool,
+        environment: &'static [&'static str],
+    ) -> Self {
         let log = ScenarioLogSessions
             .session(LINUX_PERSONALITY_BADGE)
             .expect("server log session");
@@ -113,7 +134,7 @@ impl Stand {
                     "namespace",
                     Answer::Transfer {
                         protocol: namespace::Protocol::ID,
-                        source: Some(root_view()),
+                        source: Some(namespace),
                     },
                 )
                 .requirement(
@@ -130,6 +151,8 @@ impl Stand {
         let session = Self::open(&importer);
 
         Self {
+            environment,
+            owns_relay,
             _parent: parent,
             importer: Some(importer),
             session: Some(session),
@@ -153,7 +176,7 @@ impl Stand {
     }
 
     fn spawn(&self, path: &str, arguments: &[&str]) -> Result<i32, CallError<SpawnError>> {
-        spawn_with(self.session(), path, arguments)
+        spawn_with(self.session(), self.environment, path, arguments)
     }
 
     fn spawn_when_free(&self, path: &str, arguments: &[&str]) -> i32 {
@@ -180,7 +203,11 @@ impl Stand {
     }
 
     fn server_lines(prefix: &str) -> Vec<String> {
-        await_component_lines_with_prefix(SERVER_NAME, prefix, 1)
+        Self::server_lines_at_least(prefix, 1)
+    }
+
+    fn server_lines_at_least(prefix: &str, count: usize) -> Vec<String> {
+        await_component_lines_with_prefix(SERVER_NAME, prefix, count)
             .into_iter()
             .filter(|line| line.starts_with(prefix))
             .collect()
@@ -194,12 +221,15 @@ impl Drop for Stand {
         if let Some(image) = self.image.take() {
             let _ = image.join(IMAGE_REQUEST_TIMEOUT);
         }
-        stop_component_relay();
+        if self.owns_relay {
+            stop_component_relay();
+        }
     }
 }
 
 fn spawn_with(
     session: &Session<linux::Protocol>,
+    environment: &[&str],
     path: &str,
     arguments: &[&str],
 ) -> Result<i32, CallError<SpawnError>> {
@@ -207,8 +237,12 @@ fn spawn_with(
         .iter()
         .map(|argument| argument.as_bytes())
         .collect();
-    let block = encode_request(path.as_bytes(), &arguments, &[GUEST_ENVIRONMENT.as_bytes()])
-        .expect("launch request encodes");
+    let environment: Vec<&[u8]> = environment
+        .iter()
+        .map(|variable| variable.as_bytes())
+        .collect();
+    let block =
+        encode_request(path.as_bytes(), &arguments, &environment).expect("launch request encodes");
 
     Stand::client(session).spawn(launch_region(&block)).wait()
 }
@@ -266,6 +300,16 @@ fn linux_guest_sees_its_arguments_and_exits_with_its_code() {
 }
 
 #[test_harness::test]
+fn linux_guest_reads_its_credentials_and_parent() {
+    let stand = Stand::start();
+    let pid = stand
+        .spawn(GUEST, &["credentials"])
+        .expect("spawn the guest");
+
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+}
+
+#[test_harness::test]
 fn linux_guest_reading_address_zero_exits_by_segmentation_fault() {
     let stand = Stand::start();
     let pid = stand.spawn(GUEST, &["fault"]).expect("spawn the guest");
@@ -298,7 +342,7 @@ fn linux_process_ends_when_its_client_leaves() {
     let stand = Stand::start();
     let importer = stand.importer.as_ref().expect("importer is open");
     let leaving = Stand::open(importer);
-    spawn_with(&leaving, GUEST, &["spin"]).expect("spawn the spinning guest");
+    spawn_with(&leaving, GUEST_ENVIRONMENT, GUEST, &["spin"]).expect("spawn the spinning guest");
 
     test_harness::check_eq!(
         stand.spawn(GUEST, &["spin"]),
@@ -466,13 +510,40 @@ fn linux_files_answer_like_linux() {
         "random",
         "zero",
         "null",
+        "listing",
+        "listing-small",
+        "listing-file",
+        "listing-rewind",
+        "listing-seek",
+        "listing-seek-end",
+        "mkdir-image",
+        "dupfd",
+        "dup-position",
+        "getfd",
+        "getfl",
+        "getfl-device",
+        "getfl-directory",
+        "cloexec-flags",
+        "cloexec-copies",
+        "cloexec-open",
+        "fcntl-unknown",
+        "getcwd",
+        "directory-stat",
     ] {
         let pid = stand.spawn_when_free(FILES, &[mode]);
         test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
     }
 
     let path = format!("/tmp{GUEST_FILE}");
-    for mode in ["write", "end", "vectors", "write-only"] {
+    for mode in [
+        "write",
+        "end",
+        "vectors",
+        "write-only",
+        "dup3-output",
+        "getfl-append",
+        "getfl-redirect",
+    ] {
         let pid = stand.spawn_when_free(FILES, &[mode, &path]);
         test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
     }
@@ -480,6 +551,18 @@ fn linux_files_answer_like_linux() {
         .unlink(GUEST_FILE, NodeKind::File)
         .wait()
         .expect("guest file removed");
+
+    let directory = format!("/tmp{GUEST_DIRECTORY}");
+    for mode in ["rmdir", "rmdir-nonempty"] {
+        let pid = stand.spawn_when_free(FILES, &[mode, &directory]);
+        test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
+    }
+    let pid = stand.spawn_when_free(FILES, &["mkdir", &directory]);
+    test_harness::check_eq!(stand.wait(pid), Ok(PASSED_EXIT_CODE));
+    connect(ram_session())
+        .unlink(GUEST_DIRECTORY, NodeKind::Directory)
+        .wait()
+        .expect("guest directory removed");
 }
 
 #[test_harness::test]
@@ -541,6 +624,9 @@ fn linux_threads_futex_and_cross_thread_signals_answer_like_linux() {
         "kill-mask",
         "futex-eintr",
         "sleep-eintr",
+        "comm",
+        "comm-memory",
+        "comm-threads",
     ] {
         let pid = stand.spawn_when_free(THREADS, &[mode]);
         test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(PASSED_EXIT_CODE)));
@@ -554,4 +640,118 @@ fn linux_threads_futex_and_cross_thread_signals_answer_like_linux() {
         let pid = stand.spawn_when_free(THREADS, &[mode]);
         test_harness::check_eq!((mode, stand.wait(pid)), (mode, Ok(expected)));
     }
+}
+
+fn guest_lines(pid: i32, stream: &str, count: usize) -> Vec<String> {
+    let prefix = format!("pid {pid} {stream}: ");
+
+    Stand::server_lines_at_least(&prefix, count)
+        .into_iter()
+        .map(|line| String::from(line.trim_start_matches(prefix.as_str())))
+        .collect()
+}
+
+fn busybox(stand: &Stand, arguments: &[&str]) -> (i32, i32) {
+    let pid = stand.spawn_when_free(BUSYBOX, arguments);
+    let code = stand.wait(pid).expect("the BusyBox process ends");
+
+    (pid, code)
+}
+
+#[test_harness::test]
+fn linux_busybox_runs_applets_and_the_shell_without_fork() {
+    let (composition, _) = indexed(&[PLATFORM, ROUTER]);
+    let importer = composition.importer(&[view(BUSYBOX_VIEW, "/")]);
+    let root = importer.port::<namespace::Protocol>(BUSYBOX_VIEW);
+    for mount in ["/data", "/tmp"] {
+        resolve(&root, mount, DISK_MOUNT_TIMEOUT).expect("the mount of the BusyBox stand");
+    }
+    let stand = Stand::start_in(root);
+    let mut pids = Vec::new();
+    let mut run = |arguments: &[&str]| {
+        let (pid, code) = busybox(&stand, arguments);
+        pids.push(pid);
+
+        (pid, code)
+    };
+
+    let (pid, code) = run(&["cat", "/data/hello.txt"]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 1), ["hello from the ext4 disk"]);
+
+    let (pid, code) = run(&["ls", "/data"]);
+    let names = guest_lines(pid, "stdout", 4);
+    test_harness::check_eq!(code, 0);
+    for name in ["bin", "dir", "hello.txt", "large.bin"] {
+        test_harness::check!(names.iter().any(|listed| listed == name));
+    }
+
+    let (pid, code) = run(&["wc", "-c", "/data/hello.txt"]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 1), ["25 /data/hello.txt"]);
+
+    let (pid, code) = run(&["cat", "/data/missing"]);
+    test_harness::check_eq!(code, 1);
+    test_harness::check!(
+        guest_lines(pid, "stderr", 1)
+            .iter()
+            .any(|line| line.contains("can't open '/data/missing'"))
+    );
+
+    let script = "x=4; if [ \"$x\" -eq 4 ]; then echo \"x is $x\"; fi; \
+                  for w in a b; do printf '%s\\n' \"$w\"; done; exit 7";
+    let (pid, code) = run(&["sh", "-c", script]);
+    test_harness::check_eq!(code, 7);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 3), ["x is 4", "a", "b"]);
+
+    let script = "basename /data/bin/busybox; dirname /data/dir/nested.txt";
+    let (pid, code) = run(&["sh", "-c", script]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 2), ["busybox", "/data/dir"]);
+
+    let script = "mkdir /tmp/busybox-dir && [ -d /tmp/busybox-dir ] && rmdir /tmp/busybox-dir \
+                  && [ ! -e /tmp/busybox-dir ] && echo removed";
+    let (pid, code) = run(&["sh", "-c", script]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 1), ["removed"]);
+
+    let (pid, code) = run(&["sh", "-c", "echo \"$PPID\""]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 1), ["0"]);
+
+    let (pid, code) = run(&["sh", "-c", "nosuch-command"]);
+    test_harness::check_eq!(code, 127);
+    test_harness::check!(
+        guest_lines(pid, "stderr", 1)
+            .iter()
+            .any(|line| line.contains("nosuch-command: not found"))
+    );
+
+    let (_, code) = run(&["sh", "-c", "echo written by sh > /tmp/busybox-file"]);
+    test_harness::check_eq!(code, 0);
+    let (pid, code) = run(&["cat", "/tmp/busybox-file"]);
+    test_harness::check_eq!(code, 0);
+    test_harness::check_eq!(guest_lines(pid, "stdout", 1), ["written by sh"]);
+
+    let (pid, code) = run(&["sh", "-c", "echo lost > /data/new"]);
+    test_harness::check_eq!(code, 1);
+    test_harness::check!(
+        guest_lines(pid, "stderr", 1)
+            .iter()
+            .any(|line| line.contains("Read-only file system"))
+    );
+
+    let journal = Stand::server_lines_at_least("pid ", 0);
+    for pid in pids {
+        let prefix = format!("pid {pid}: unknown call");
+        test_harness::check_eq!(
+            journal
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new()
+        );
+    }
+    drop(stand);
+    finish(composition);
 }

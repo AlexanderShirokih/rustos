@@ -29,11 +29,13 @@ mod thread;
 mod time;
 
 pub use abi::{
-    Call, EFAULT, ENAMETOOLONG, ENOSYS, ENOTTY, Fault, IO_VECTORS_MAX, IoVector, auxv, errno,
+    COMM_BYTES, Call, EFAULT, ENAMETOOLONG, ENOSYS, ENOTTY, ERANGE, Fault, IO_VECTORS_MAX,
+    IoVector, PR_GET_NAME, PR_SET_NAME, auxv, errno,
 };
 pub use files::{
-    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, Device, NodeClass, Opening, Stat, is_current_directory,
-    open_options, whence,
+    AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, Device, Dirent, DirentKind, F_DUPFD,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, NodeClass, O_CLOEXEC, Opening, Stat,
+    dup3_close_on_exec, is_current_directory, open_options, status_flags, whence,
 };
 pub use load::{AlignedLoad, aligned_load};
 pub use mapping::{Mapping, MappingError, MappingTable};

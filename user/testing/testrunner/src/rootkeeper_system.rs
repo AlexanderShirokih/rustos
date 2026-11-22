@@ -44,7 +44,7 @@ use crate::{
         WATCHED_SOURCE,
     },
     log_relay::{
-        ScenarioLogSessions, await_component_lines, await_component_lines_with_prefix,
+        JoinedNames, ScenarioLogSessions, await_component_lines, await_component_lines_with_prefix,
         await_component_sources, start_component_relay, stop_component_relay,
     },
     probe_protocol::{Pairs, probe},
@@ -112,7 +112,7 @@ const WATCH_WAIT_TIMEOUT: Timeout = Timeout::from_millis(300);
 const RTC_REPLY_TIMEOUT: Timeout = Timeout::from_secs(15);
 pub(crate) const POLL_INTERVAL: Timeout = Timeout::from_millis(10);
 const RESOLVE_TIMEOUT: Timeout = Timeout::from_secs(5);
-const DISK_MOUNT_TIMEOUT: Timeout = Timeout::from_secs(20);
+pub(crate) const DISK_MOUNT_TIMEOUT: Timeout = Timeout::from_secs(20);
 const FREED_PREFIX_TIMEOUT: Timeout = Timeout::from_millis(100);
 
 pub(crate) const POLL_ATTEMPTS: usize = 300;
@@ -206,7 +206,7 @@ const IRQ: ComponentSpec<'static> = ComponentSpec {
     ..fixture("/irq-fixture", "irq-fixture")
 };
 
-const ROUTER: ComponentSpec<'static> = ComponentSpec {
+pub(crate) const ROUTER: ComponentSpec<'static> = ComponentSpec {
     executable: "/mounts",
     name: ROUTER_NAME,
     memory_limit: 2 * MIB,
@@ -319,7 +319,7 @@ fn started(
 ) -> (Composition, ComponentNames) {
     let plan = encoded(records);
     let names = ComponentNames::of(&plan);
-    start_component_relay(names.clone());
+    start_component_relay(JoinedNames(names.clone()));
     let composition = Composition::start(
         plan,
         index,
@@ -695,7 +695,7 @@ fn budget_scenario() -> (Composition, Importer) {
     (composition, importer)
 }
 
-fn resolve(
+pub(crate) fn resolve(
     view: &Port,
     text: &str,
     wait: Timeout,

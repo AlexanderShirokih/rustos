@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use ::linux_process::{Device, ENOTTY, IO_VECTORS_MAX, IoVector, errno};
+use ::linux_process::{
+    Device, ENOTTY, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC,
+    IO_VECTORS_MAX, IoVector, dup3_close_on_exec, errno,
+};
 use linux_personality_abi::{OUTPUT_FRAME_MAX, OutputStream};
 use posix::Errno;
 use runtime::random;
@@ -65,6 +68,38 @@ pub(super) fn close(descriptor: u64) -> Result<u64, u64> {
     Ok(0)
 }
 
+pub(super) fn dup3(old: u64, new: u64, flags: u64) -> Result<u64, u64> {
+    let close_on_exec = dup3_close_on_exec(flags).map_err(errno)?;
+    if old & u64::from(u32::MAX) == new & u64::from(u32::MAX) {
+        return Err(errno(Errno::InvalidArgument));
+    }
+
+    descriptors::duplicate_onto(old, new, close_on_exec)
+}
+
+pub(super) fn fcntl(descriptor: u64, command: u64, argument: u64) -> Result<u64, u64> {
+    match command & u64::from(u32::MAX) {
+        F_DUPFD => descriptors::duplicate_from(descriptor, argument, false),
+        F_DUPFD_CLOEXEC => descriptors::duplicate_from(descriptor, argument, true),
+        F_GETFD => Ok(if descriptors::close_on_exec(descriptor)? {
+            FD_CLOEXEC
+        } else {
+            0
+        }),
+        F_GETFL => Ok(descriptors::get(descriptor)?.status_flags()),
+        F_SETFD => {
+            descriptors::set_close_on_exec(descriptor, argument & FD_CLOEXEC != 0)?;
+
+            Ok(0)
+        }
+        _ => {
+            let _ = descriptors::get(descriptor)?;
+
+            Err(errno(Errno::InvalidArgument))
+        }
+    }
+}
+
 fn allows(open: &Open, direction: Direction) -> Result<(), u64> {
     let access = open.access();
     let allowed = match direction {
@@ -79,6 +114,7 @@ fn read_into(open: &Open, buffer: &mut [u8]) -> Result<usize, u64> {
     match open {
         Open::Output(_) => Err(errno(Errno::BadDescriptor)),
         Open::File(file) => file.description.lock().read(buffer).map_err(errno),
+        Open::Directory(_) => Err(errno(Errno::IsADirectory)),
         Open::Input | Open::Device(Device::Null, _) => Ok(0),
         Open::Device(Device::Zero, _) => {
             buffer.fill(0);
@@ -102,6 +138,7 @@ fn write_from(guest: &Guest, open: &Open, bytes: &[u8]) -> Result<usize, u64> {
             Ok(bytes.len())
         }
         Open::File(file) => file.description.lock().write(bytes).map_err(errno),
+        Open::Directory(_) => Err(errno(Errno::IsADirectory)),
         Open::Device(..) => Ok(bytes.len()),
     }
 }

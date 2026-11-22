@@ -11,7 +11,7 @@ use userland_image_tool::ExtraFile;
 use super::Sysroot;
 use crate::shell;
 
-const OUTPUT_DIR: &str = "target/guests";
+pub(super) const OUTPUT_DIR: &str = "target/guests";
 
 const COMPILE_FLAGS: &[&str] = &["-O2", "-Wall", "-Wextra", "-Werror"];
 
@@ -162,7 +162,7 @@ fn object_path(output: &Path, index: usize) -> OsString {
     object
 }
 
-fn check_program(path: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn check_program(path: &str, bytes: &[u8]) -> Result<()> {
     linux_process::decode(bytes)
         .map(drop)
         .map_err(|error| anyhow!("guest '{path}' is not a Linux program: {error:?}"))

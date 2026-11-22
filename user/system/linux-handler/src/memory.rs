@@ -6,6 +6,7 @@
 //! Слово futex проверяется на выравнивание и отображение перед атомарным обращением.
 #![allow(unsafe_code)]
 
+use alloc::vec::Vec;
 use core::{ptr, sync::atomic::AtomicU32};
 
 use ::linux_process::{EFAULT, errno};
@@ -64,6 +65,30 @@ pub(crate) fn copy_from_guest(address: u64, out: &mut [u8]) -> Result<(), u64> {
         Ok(())
     })
     .unwrap_or(Err(EFAULT))
+}
+
+pub(crate) fn read_c_string(address: u64, limit: usize) -> Result<(Vec<u8>, bool), u64> {
+    // Чтение идёт по страницам и не выходит за нуль и за `limit`: следующая страница читается,
+    // только если на текущей нет ни нуля, ни предела. Недоступная страница до нуля даёт `EFAULT`.
+    let mut text = Vec::new();
+    let mut cursor = address;
+    while text.len() < limit {
+        let page_rest = layout::PAGE_BYTES - cursor % layout::PAGE_BYTES;
+        let wanted = limit - text.len();
+        let chunk_len = usize::try_from(page_rest).map_or(wanted, |rest| rest.min(wanted));
+        let start = text.len();
+        text.resize(start + chunk_len, 0);
+        let chunk = text.get_mut(start..).ok_or(EFAULT)?;
+        copy_from_guest(cursor, chunk)?;
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            text.truncate(start + end);
+
+            return Ok((text, true));
+        }
+        cursor = cursor.saturating_add(u64::try_from(chunk_len).map_err(|_| EFAULT)?);
+    }
+
+    Ok((text, false))
 }
 
 pub(crate) fn write_bytes(address: u64, bytes: &[u8]) -> Result<(), u64> {

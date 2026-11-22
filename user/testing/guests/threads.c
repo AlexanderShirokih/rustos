@@ -1,4 +1,4 @@
-/* Проверка потоков, futex и сигналов между потоками Linux-процесса.
+/* Проверка потоков, futex, сигналов между потоками и имени потока (`prctl`) Linux-процесса.
  * Первый аргумент выбирает режим; успех режима - код 42, кроме режимов со своим кодом выхода. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -443,6 +445,101 @@ static int mode_sleep_eintr(void)
                    sleep_rem.tv_sec >= 9);
 }
 
+#define COMM_BYTES 16
+#define COMM_PAGE 4096
+
+static volatile int comm_go, comm_inherited, comm_own;
+
+/* Имя потока читается целиком: 16 байт, имя и нули до конца. */
+static int comm_is(const char *expected)
+{
+    char name[COMM_BYTES];
+    memset(name, '#', sizeof name);
+    return prctl(PR_GET_NAME, name, 0, 0, 0) == 0 && name[COMM_BYTES - 1] == 0 &&
+           strncmp(name, expected, COMM_BYTES) == 0;
+}
+
+static int comm_set(const void *address)
+{
+    return prctl(PR_SET_NAME, address, 0, 0, 0);
+}
+
+static int mode_comm(void)
+{
+    static const char embedded[] = {'a', 'b', 0, 'c', 'd', 0};
+    /* Начальное имя - последний компонент пути программы. */
+    if (!comm_is("threads") || comm_set("renamed") != 0 || !comm_is("renamed"))
+        return CHECK_FAILED;
+    /* Имя длиннее 15 байт усекается, нуль обрывает имя. */
+    if (comm_set("0123456789abcdefghij") != 0 || !comm_is("0123456789abcde"))
+        return CHECK_FAILED;
+    if (comm_set(embedded) != 0 || !comm_is("ab"))
+        return CHECK_FAILED;
+    return checked(prctl(0x7fff, 0, 0, 0, 0) == -1 && errno == EINVAL);
+}
+
+/* Имя читается не дальше нуля и не дальше 15 байт, следующая страница читается только при
+ * необходимости. */
+static int mode_comm_memory(void)
+{
+    char *pages = mmap(NULL, 2 * COMM_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED || mprotect(pages + COMM_PAGE, COMM_PAGE, PROT_NONE) != 0)
+        return CHECK_FAILED;
+    char *edge = pages + COMM_PAGE;
+    /* Нуль на этой странице: следующая страница не читается. */
+    memcpy(edge - 3, "ab", 3);
+    if (comm_set(edge - 3) != 0 || !comm_is("ab"))
+        return CHECK_FAILED;
+    /* Ровно 15 байт до границы: читать дальше не нужно. */
+    memset(edge - 15, 'x', 15);
+    if (comm_set(edge - 15) != 0 || !comm_is("xxxxxxxxxxxxxxx"))
+        return CHECK_FAILED;
+    /* Пять байт без нуля и недоступная страница: отказ без смены имени. */
+    memset(edge - 5, 'z', 5);
+    if (comm_set(edge - 5) != -1 || errno != EFAULT || !comm_is("xxxxxxxxxxxxxxx"))
+        return CHECK_FAILED;
+    if (comm_set(NULL) != -1 || errno != EFAULT || !comm_is("xxxxxxxxxxxxxxx"))
+        return CHECK_FAILED;
+    /* Запись имени в буфер, часть которого недоступна. */
+    if (prctl(PR_GET_NAME, edge - 8, 0, 0, 0) != -1 || errno != EFAULT)
+        return CHECK_FAILED;
+    /* Имя через границу доступных страниц читается целиком до предела 15 байт. */
+    if (mprotect(pages + COMM_PAGE, COMM_PAGE, PROT_READ | PROT_WRITE) != 0)
+        return CHECK_FAILED;
+    memset(edge - 5, 'y', 20);
+    if (comm_set(edge - 5) != 0 || !comm_is("yyyyyyyyyyyyyyy"))
+        return CHECK_FAILED;
+    /* Нуль на второй странице обрывает имя. */
+    memcpy(edge - 2, "ab", 2);
+    memcpy(edge, "cd", 3);
+    return checked(comm_set(edge - 2) == 0 && comm_is("abcd"));
+}
+
+static void *worker_comm(void *arg)
+{
+    (void)arg;
+    __atomic_store_n(&spin_ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&comm_go, __ATOMIC_ACQUIRE))
+        sched_yield();
+    /* Имя создателя на момент `clone`, а не на момент чтения. */
+    comm_inherited = comm_is("parent");
+    comm_own = comm_set("child") == 0 && comm_is("child");
+    return NULL;
+}
+
+static int mode_comm_threads(void)
+{
+    pthread_t th;
+    comm_go = 0;
+    if (comm_set("parent") != 0 || spawn_ready_worker(&th, worker_comm, NULL) != 0)
+        return CHECK_FAILED;
+    if (comm_set("late") != 0 || !comm_is("late"))
+        return CHECK_FAILED;
+    __atomic_store_n(&comm_go, 1, __ATOMIC_RELEASE);
+    /* Имя потока не влияет на имя создателя. */
+    return checked(pthread_join(th, NULL) == 0 && comm_inherited && comm_own && comm_is("late"));
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -465,6 +562,9 @@ int main(int argc, char **argv)
         {"futex-eintr", mode_futex_eintr},
         {"sigterm-waiter", mode_sigterm_waiter},
         {"sleep-eintr", mode_sleep_eintr},
+        {"comm", mode_comm},
+        {"comm-memory", mode_comm_memory},
+        {"comm-threads", mode_comm_threads},
     };
     if (argc != 2)
         return UNKNOWN_MODE;
