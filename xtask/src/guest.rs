@@ -32,6 +32,11 @@ const MUSL_RELEASE: Pin = Pin::Archive {
     members: &[],
 };
 
+const MUSL_MIRRORS: &[&str] = &[
+    "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.6.orig.tar.gz",
+    "https://sources.buildroot.net/musl/musl-1.2.6.tar.gz",
+];
+
 const MUSL_TREE: &str = "musl-1.2.6";
 
 const SOURCE_DIR: &str = "target/musl-src";
@@ -145,8 +150,14 @@ fn build_sysroot(
     prefix: &Path,
     force: bool,
 ) -> Result<()> {
-    let musl =
-        fetch::materialize("musl", &root.join(SOURCE_DIR), &MUSL_RELEASE, force)?.join(MUSL_TREE);
+    let musl = fetch::materialize_with_mirrors(
+        "musl",
+        &root.join(SOURCE_DIR),
+        &MUSL_RELEASE,
+        force,
+        MUSL_MIRRORS,
+    )?
+    .join(MUSL_TREE);
     // Дерево LLVM читает сборка `libc-src` под своим замком, и здесь оно не пересоздаётся.
     let llvm = libc_src::llvm_sources(root, false)?;
 
